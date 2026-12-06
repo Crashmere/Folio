@@ -228,7 +228,15 @@ interface BookmarkContextMenu {
 interface ActiveFootnote {
   label: string;
   text: string;
+  html?: string;
+  hasMedia?: boolean;
+  blobUrls?: string[];
   href?: string;
+}
+
+interface FootnoteLightboxImage {
+  src: string;
+  alt?: string;
 }
 
 const FOOTNOTE_INLINE_SELECTOR = 'a, span, sup, sub, em, strong, i, b, small, big';
@@ -292,11 +300,59 @@ function isFootnoteReference(a: HTMLAnchorElement, href: string): boolean {
   return isSup && label.length <= 8;
 }
 
-function extractFootnoteContent(
+const FOOTNOTE_SAFE_HTML_TAGS = new Set([
+  'div', 'p', 'span', 'br', 'hr',
+  'strong', 'b', 'em', 'i', 'u', 's', 'del', 'ins', 'sub', 'sup', 'small', 'mark', 'code', 'pre',
+  'blockquote', 'ul', 'ol', 'li', 'dl', 'dt', 'dd',
+  'figure', 'figcaption',
+  'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'caption',
+  'ruby', 'rt', 'rp',
+  'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+  'img', 'a',
+]);
+
+const FOOTNOTE_SAFE_SVG_TAGS = new Set([
+  'svg', 'g', 'path', 'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon',
+  'text', 'tspan', 'defs', 'symbol', 'use', 'image', 'clippath', 'mask',
+  'lineargradient', 'radialgradient', 'stop', 'title', 'desc',
+]);
+
+const FOOTNOTE_SAFE_SVG_ATTRS = new Set([
+  'viewbox', 'width', 'height', 'preserveaspectratio', 'xmlns',
+  'fill', 'fill-opacity', 'fill-rule', 'stroke', 'stroke-width', 'stroke-linecap', 'stroke-linejoin',
+  'stroke-dasharray', 'stroke-opacity', 'opacity', 'transform',
+  'd', 'x', 'y', 'x1', 'y1', 'x2', 'y2', 'cx', 'cy', 'r', 'rx', 'ry', 'points', 'offset',
+  'stop-color', 'stop-opacity', 'text-anchor', 'font-size', 'font-weight', 'font-family',
+  'clip-path', 'mask', 'id', 'href', 'xlink:href',
+]);
+
+const FOOTNOTE_DROP_TAGS = new Set([
+  'script', 'style', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'link', 'meta', 'foreignobject',
+]);
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const XLINK_NS = 'http://www.w3.org/1999/xlink';
+
+function isSafeFootnoteMediaUrl(url: string): boolean {
+  const trimmed = url.trim();
+  return /^(?:blob:|data:image\/|https?:\/\/)/i.test(trimmed);
+}
+
+function guessImageMimeFromPath(path: string): string | undefined {
+  const lower = path.split(/[?#]/)[0].toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
+  if (lower.endsWith('.avif')) return 'image/avif';
+  return undefined;
+}
+
+function resolveFootnoteContainer(
   targetDoc: Document,
-  anchorFn: (doc: Document) => Element | Range | null | undefined,
-  markerLabel: string
-): string | null {
+  anchorFn: (doc: Document) => Element | Range | null | undefined
+): Element | null {
   const raw = anchorFn(targetDoc);
   let el: Element | null =
     raw instanceof Element
@@ -309,6 +365,22 @@ function extractFootnoteContent(
   if (!el) return null;
 
   const target = el;
+  if (target.matches('aside, li, dd, figure, img, svg, table')) {
+    return target;
+  }
+
+  const semanticBox = target.closest(
+    'aside, li, dd, figure, [role="doc-footnote"], [role="doc-endnote"], [role="doc-rearnote"]'
+  );
+  if (
+    semanticBox &&
+    semanticBox !== targetDoc.body &&
+    (semanticBox.textContent ?? '').trim().length <= 2400 &&
+    semanticBox.querySelectorAll('p[id], div[id], li[id], aside[id]').length <= 1
+  ) {
+    return semanticBox;
+  }
+
   while (el && el.matches(FOOTNOTE_INLINE_SELECTOR)) {
     const parent: Element | null = el.parentElement;
     if (!parent || parent === targetDoc.body) break;
@@ -320,15 +392,282 @@ function extractFootnoteContent(
     else return null;
   }
 
-  let text = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
-  if (!text || text.length > 1200) return null;
-
-  const cleanMarker = markerLabel.trim();
-  if (cleanMarker && text.startsWith(cleanMarker)) {
-    const stripped = text.slice(cleanMarker.length).replace(/^[\s:：、.．-]+/, '').trim();
-    if (stripped) text = stripped;
+  // If the anchor landed on a paragraph inside a dedicated footnote wrapper, include the wrapper (e.g. text + figure)
+  const parent = el.parentElement;
+  if (
+    parent &&
+    parent !== targetDoc.body &&
+    (parent.matches('aside, li, dd, figure') ||
+      /(?:footnote|endnote|rearnote|duokan-footnote-item|note-content|note-body)/i.test(
+        `${parent.className ?? ''} ${parent.getAttribute('epub:type') ?? ''}`
+      )) &&
+    (parent.textContent ?? '').trim().length <= 2400
+  ) {
+    return parent;
   }
-  return text;
+
+  // Collect immediately following media-only sibling (common pattern: <p id="fn1">[1] 图注</p><figure><img></figure>)
+  const next = el.nextElementSibling;
+  if (
+    next &&
+    !next.id &&
+    (next.matches('figure, img, svg') ||
+      (next.matches('p, div') &&
+        Boolean(next.querySelector('img, svg')) &&
+        (next.textContent ?? '').trim().length <= 160))
+  ) {
+    const wrapper = targetDoc.createElement('div');
+    wrapper.appendChild(el.cloneNode(true));
+    wrapper.appendChild(next.cloneNode(true));
+    return wrapper;
+  }
+
+  return el;
+}
+
+function isRedundantBacklinkElement(el: Element): boolean {
+  if (el.tagName.toLowerCase() !== 'a') return false;
+  const types = getAnchorTypes(el);
+  const roles = new Set((el.getAttribute('role') ?? '').toLowerCase().split(/\s+/).filter(Boolean));
+  if (types.has('backlink') || roles.has('doc-backlink')) return true;
+  const txt = (el.textContent ?? '').trim();
+  if (/^[↩↵↑⬆▲▴↺⤾]+$/.test(txt)) return true;
+  return false;
+}
+
+function stripLeadingMarkerFromDom(root: HTMLElement, markerLabel: string): void {
+  const cleanMarker = markerLabel.trim();
+  if (!cleanMarker) return;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  while (walker.nextNode()) {
+    const node = walker.currentNode as Text;
+    const raw = node.nodeValue ?? '';
+    const trimmedStart = raw.replace(/^\s+/, '');
+    if (!trimmedStart) continue;
+    if (trimmedStart.startsWith(cleanMarker)) {
+      const rest = trimmedStart.slice(cleanMarker.length).replace(/^[\s:：、.．-]+/, '');
+      node.nodeValue = rest;
+    }
+    break;
+  }
+}
+
+async function resolveFootnoteMediaUrls(
+  root: Element,
+  view: FoliateView,
+  targetSection: any
+): Promise<{ blobUrls: string[]; unresolvedCount: number }> {
+  const blobUrls: string[] = [];
+  let unresolvedCount = 0;
+  const mediaEls: Element[] = [];
+  const rootTag = root.tagName.toLowerCase();
+  if (rootTag === 'img' || rootTag === 'image') mediaEls.push(root);
+  mediaEls.push(...Array.from(root.querySelectorAll('img, image')));
+
+  for (const mediaEl of mediaEls) {
+    const isSvgImage = mediaEl.tagName.toLowerCase() === 'image';
+    const rawUrl = isSvgImage
+      ? mediaEl.getAttribute('href') || mediaEl.getAttributeNS(XLINK_NS, 'href') || mediaEl.getAttribute('xlink:href')
+      : mediaEl.getAttribute('src');
+    if (!rawUrl) continue;
+    const trimmed = rawUrl.trim();
+    if (!trimmed || isSafeFootnoteMediaUrl(trimmed)) continue;
+
+    let resolvedUrl: string | null = null;
+    try {
+      const resolvedPath = (targetSection?.resolveHref?.(trimmed) ?? trimmed).split('#')[0];
+      const decodedPath = decodeURI(resolvedPath);
+      const book = view.book;
+      if (typeof book?.loadBlob === 'function') {
+        const rawBlob =
+          (await book.loadBlob(decodedPath).catch(() => null)) ??
+          (decodedPath !== resolvedPath ? await book.loadBlob(resolvedPath).catch(() => null) : null);
+        if (rawBlob) {
+          const manifestItem = book?.resources?.getItemByHref?.(decodedPath) ?? book?.resources?.getItemByHref?.(resolvedPath);
+          const mime = rawBlob.type || manifestItem?.mediaType || guessImageMimeFromPath(decodedPath);
+          const typedBlob = mime && rawBlob.type !== mime ? new Blob([rawBlob], { type: mime }) : rawBlob;
+          resolvedUrl = URL.createObjectURL(typedBlob);
+          blobUrls.push(resolvedUrl);
+        }
+      }
+    } catch {
+      // Fallback handled by caller via targetSection.load()
+    }
+
+    if (resolvedUrl) {
+      if (isSvgImage) {
+        mediaEl.setAttribute('href', resolvedUrl);
+        mediaEl.removeAttribute('xlink:href');
+      } else {
+        mediaEl.setAttribute('src', resolvedUrl);
+      }
+    } else {
+      unresolvedCount++;
+    }
+  }
+
+  return { blobUrls, unresolvedCount };
+}
+
+function sanitizeFootnoteNode(node: Node, inSvg: boolean): Node | null {
+  if (node.nodeType === Node.TEXT_NODE) {
+    return document.createTextNode(node.nodeValue ?? '');
+  }
+  if (node.nodeType !== Node.ELEMENT_NODE) return null;
+
+  const srcEl = node as Element;
+  const tag = srcEl.tagName.toLowerCase();
+  if (FOOTNOTE_DROP_TAGS.has(tag)) return null;
+  if (!inSvg && isRedundantBacklinkElement(srcEl)) return null;
+
+  const enteringSvg = inSvg || tag === 'svg';
+  if (enteringSvg) {
+    if (!FOOTNOTE_SAFE_SVG_TAGS.has(tag)) return null;
+    const svgEl = document.createElementNS(SVG_NS, srcEl.localName || tag);
+    for (const attr of Array.from(srcEl.attributes)) {
+      const name = attr.name.toLowerCase();
+      if (name.startsWith('on') || name === 'style') continue;
+      if (!FOOTNOTE_SAFE_SVG_ATTRS.has(name)) continue;
+      if (name === 'href' || name === 'xlink:href') {
+        const val = attr.value.trim();
+        if (!val.startsWith('#') && !isSafeFootnoteMediaUrl(val)) continue;
+        svgEl.setAttribute('href', val);
+        continue;
+      }
+      svgEl.setAttribute(attr.name, attr.value);
+    }
+    for (const child of Array.from(srcEl.childNodes)) {
+      const cleanChild = sanitizeFootnoteNode(child, true);
+      if (cleanChild) svgEl.appendChild(cleanChild);
+    }
+    return svgEl;
+  }
+
+  if (tag === 'img') {
+    const src = srcEl.getAttribute('src')?.trim() ?? '';
+    if (!isSafeFootnoteMediaUrl(src)) return null;
+    const img = document.createElement('img');
+    img.src = src;
+    const alt = srcEl.getAttribute('alt')?.trim();
+    if (alt) img.alt = alt;
+    const title = srcEl.getAttribute('title')?.trim();
+    if (title) img.title = title;
+    img.loading = 'eager';
+    return img;
+  }
+
+  // Convert links to spans inside popup so clicks never navigate away from the reader
+  const outTag = tag === 'a' ? 'span' : /^h[1-6]$/.test(tag) ? 'p' : FOOTNOTE_SAFE_HTML_TAGS.has(tag) ? tag : 'span';
+  const outEl = document.createElement(outTag);
+  if (/^h[1-6]$/.test(tag)) {
+    outEl.className = 'ab-fn-heading';
+  }
+  if (outTag === 'td' || outTag === 'th') {
+    const colspan = srcEl.getAttribute('colspan');
+    const rowspan = srcEl.getAttribute('rowspan');
+    if (colspan && /^\d+$/.test(colspan)) outEl.setAttribute('colspan', colspan);
+    if (rowspan && /^\d+$/.test(rowspan)) outEl.setAttribute('rowspan', rowspan);
+  }
+  for (const child of Array.from(srcEl.childNodes)) {
+    const cleanChild = sanitizeFootnoteNode(child, false);
+    if (cleanChild) outEl.appendChild(cleanChild);
+  }
+  return outEl;
+}
+
+function buildSanitizedFootnote(
+  containerEl: Element,
+  markerLabel: string
+): { html: string; text: string; hasMedia: boolean } | null {
+  const root = document.createElement('div');
+  const tag = containerEl.tagName.toLowerCase();
+  if (tag === 'img' || tag === 'svg' || tag === 'figure' || tag === 'table') {
+    const clean = sanitizeFootnoteNode(containerEl, false);
+    if (clean) root.appendChild(clean);
+  } else {
+    for (const child of Array.from(containerEl.childNodes)) {
+      const clean = sanitizeFootnoteNode(child, false);
+      if (clean) root.appendChild(clean);
+    }
+  }
+  stripLeadingMarkerFromDom(root, markerLabel);
+
+  // Drop empty paragraphs/spans left over after stripping backlink markers
+  for (const el of Array.from(root.querySelectorAll('p, div, span'))) {
+    if (!el.querySelector('img, svg, br, hr, table') && !(el.textContent ?? '').trim()) {
+      el.remove();
+    }
+  }
+
+  const hasMedia = Boolean(root.querySelector('img, svg'));
+  const text = (root.textContent ?? '').replace(/\s+/g, ' ').trim();
+  if (!hasMedia && !text) return null;
+  if (text.length > 2400) return null;
+
+  return {
+    html: root.innerHTML,
+    text,
+    hasMedia,
+  };
+}
+
+async function extractFootnotePayload(
+  view: FoliateView,
+  sectionIndex: number,
+  targetSection: any,
+  anchorFn: (doc: Document) => Element | Range | null | undefined,
+  markerLabel: string
+): Promise<{ html: string; text: string; hasMedia: boolean; blobUrls: string[] } | null> {
+  // Fast path: reuse already-loaded live document when the footnote lives in a mounted section
+  const liveContent = view.renderer?.getContents?.()?.find((c) => c.index === sectionIndex);
+  if (liveContent?.doc) {
+    const liveContainer = resolveFootnoteContainer(liveContent.doc, anchorFn);
+    if (liveContainer) {
+      const cloned = liveContainer.cloneNode(true) as Element;
+      const { blobUrls } = await resolveFootnoteMediaUrls(cloned, view, targetSection);
+      const built = buildSanitizedFootnote(cloned, markerLabel);
+      if (built) return { ...built, blobUrls };
+      blobUrls.forEach((u) => URL.revokeObjectURL(u));
+    }
+  }
+
+  // Cross-section path: parse raw document and resolve only the media referenced by this footnote
+  if (typeof targetSection?.createDocument === 'function') {
+    const rawDoc: Document = await targetSection.createDocument();
+    const rawContainer = resolveFootnoteContainer(rawDoc, anchorFn);
+    if (rawContainer) {
+      const cloned = rawContainer.cloneNode(true) as Element;
+      const { blobUrls, unresolvedCount } = await resolveFootnoteMediaUrls(cloned, view, targetSection);
+      if (unresolvedCount === 0) {
+        const built = buildSanitizedFootnote(cloned, markerLabel);
+        if (built) return { ...built, blobUrls };
+        blobUrls.forEach((u) => URL.revokeObjectURL(u));
+        return null;
+      }
+      // Fallback for formats without book.loadBlob (e.g. MOBI/AZW3): use section.load() with replaced resource URLs
+      blobUrls.forEach((u) => URL.revokeObjectURL(u));
+    }
+  }
+
+  if (typeof targetSection?.load === 'function') {
+    const sectionUrl = await targetSection.load();
+    if (typeof sectionUrl === 'string') {
+      const resp = await fetch(sectionUrl);
+      const htmlStr = await resp.text();
+      const mime = resp.headers.get('content-type')?.includes('xml') ? 'application/xhtml+xml' : 'text/html';
+      let parsed = new DOMParser().parseFromString(htmlStr, mime);
+      if (parsed.querySelector('parsererror')) {
+        parsed = new DOMParser().parseFromString(htmlStr, 'text/html');
+      }
+      const loadedContainer = resolveFootnoteContainer(parsed, anchorFn);
+      if (loadedContainer) {
+        const built = buildSanitizedFootnote(loadedContainer, markerLabel);
+        if (built) return { ...built, blobUrls: [] };
+      }
+    }
+  }
+
+  return null;
 }
 
 const HIGHLIGHT_SWATCHES: Array<{ id: HighlightColor; label: string; color: string }> = [
@@ -483,7 +822,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   // Footnote & illustration modal (kept for EPUB rich content)
   const [activeFootnote, setActiveFootnote] = useState<ActiveFootnote | null>(null);
+  const [footnoteLightbox, setFootnoteLightbox] = useState<FootnoteLightboxImage | null>(null);
   const [lightboxOpen, setLightboxOpen] = useState(false);
+
+  // Release any on-demand blob URLs created for cross-section footnote images
+  useEffect(() => {
+    setFootnoteLightbox(null);
+    const urls = activeFootnote?.blobUrls;
+    return () => {
+      urls?.forEach((u) => URL.revokeObjectURL(u));
+    };
+  }, [activeFootnote]);
   const [isExiting, setIsExiting] = useState(false);
 
   // Real EPUB state (populated when opening a real .epub via foliate-js)
@@ -876,6 +1225,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     selectionMenu,
     bookmarkMenu,
     activeFootnote,
+    footnoteLightbox,
     lightboxOpen,
     chapterIndex,
     sectionPage,
@@ -900,6 +1250,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       selectionMenu,
       bookmarkMenu,
       activeFootnote,
+      footnoteLightbox,
       lightboxOpen,
       chapterIndex,
       sectionPage,
@@ -922,6 +1273,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     selectionMenu,
     bookmarkMenu,
     activeFootnote,
+    footnoteLightbox,
     lightboxOpen,
     chapterIndex,
     sectionPage,
@@ -984,6 +1336,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         if (h.customizeOpen) {
           lastEscTimeRef.current = 0;
           setCustomizeOpen(false);
+          return;
+        }
+        if (h.footnoteLightbox) {
+          lastEscTimeRef.current = 0;
+          setFootnoteLightbox(null);
           return;
         }
         if (h.lightboxOpen) {
@@ -1487,19 +1844,27 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
       if (isFootnoteReference(a, href)) {
         const resolved = view.resolveNavigation?.(href);
-        const targetSection =
-          typeof resolved?.index === 'number' ? view.book?.sections?.[resolved.index] : null;
-        if (targetSection?.createDocument && typeof resolved?.anchor === 'function') {
+        const targetIndex = typeof resolved?.index === 'number' ? resolved.index : -1;
+        const targetSection = targetIndex >= 0 ? view.book?.sections?.[targetIndex] : null;
+        if (targetSection && typeof resolved?.anchor === 'function') {
           e.preventDefault();
           const rawLabel = (a.textContent ?? '').trim();
           const label = rawLabel && rawLabel.length <= 12 ? `注释 ${rawLabel}` : '注释';
-          void targetSection
-            .createDocument()
-            .then((targetDoc: Document) => {
-              if (cancelled) return;
-              const text = extractFootnoteContent(targetDoc, resolved.anchor, rawLabel);
-              if (text) {
-                setActiveFootnote({ label, text, href });
+          void extractFootnotePayload(view, targetIndex, targetSection, resolved.anchor, rawLabel)
+            .then((payload) => {
+              if (cancelled) {
+                payload?.blobUrls.forEach((u) => URL.revokeObjectURL(u));
+                return;
+              }
+              if (payload) {
+                setActiveFootnote({
+                  label,
+                  text: payload.text,
+                  html: payload.html,
+                  hasMedia: payload.hasMedia,
+                  blobUrls: payload.blobUrls,
+                  href,
+                });
               } else {
                 recordLinkJump(href);
                 void view.goTo(href);
@@ -3115,11 +3480,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       {/* Footnote card */}
       {activeFootnote && (
         <div
-          className="ab-footnote-card"
+          className={`ab-footnote-card ${activeFootnote.hasMedia ? 'has-media' : ''}`}
           style={{ background: palette.cardBg, color: palette.fg, borderColor: palette.border }}
           onClick={(e) => e.stopPropagation()}
         >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginBottom: 6 }}>
+          <div className="ab-footnote-head">
             <strong style={{ fontSize: 12 }}>{activeFootnote.label}</strong>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
               {activeFootnote.href && (
@@ -3156,7 +3521,41 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               </button>
             </div>
           </div>
-          <div style={{ fontSize: 13, lineHeight: 1.65 }}>{activeFootnote.text}</div>
+          {activeFootnote.html ? (
+            <div
+              className="ab-footnote-body"
+              dangerouslySetInnerHTML={{ __html: activeFootnote.html }}
+              onClick={(e) => {
+                const target = e.target as HTMLElement | null;
+                if (target?.tagName === 'IMG') {
+                  const img = target as HTMLImageElement;
+                  if (img.src) {
+                    setFootnoteLightbox({ src: img.src, alt: img.alt || undefined });
+                  }
+                }
+              }}
+            />
+          ) : (
+            <div className="ab-footnote-body">{activeFootnote.text}</div>
+          )}
+        </div>
+      )}
+
+      {/* Footnote Image Lightbox */}
+      {footnoteLightbox && (
+        <div
+          className="lightbox-backdrop ab-footnote-lightbox"
+          onClick={() => setFootnoteLightbox(null)}
+        >
+          <div className="ab-footnote-lightbox-card" onClick={(e) => e.stopPropagation()}>
+            <img src={footnoteLightbox.src} alt={footnoteLightbox.alt ?? '注释图片'} />
+            <div className="ab-footnote-lightbox-bar">
+              <span>{footnoteLightbox.alt || '按 Esc 或点击空白关闭'}</span>
+              <button type="button" onClick={() => setFootnoteLightbox(null)}>
+                关闭
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

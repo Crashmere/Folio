@@ -4049,12 +4049,158 @@ button.stat-card:active {
   bottom: 54px;
   transform: translateX(-50%);
   width: min(440px, calc(100% - 32px));
+  max-height: min(68vh, 520px);
+  display: flex;
+  flex-direction: column;
   border-radius: 16px;
   border: 0.5px solid;
-  padding: 14px 16px;
+  padding: 13px 16px 14px;
   z-index: 30;
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.22);
   animation: toastRise 180ms ease both;
+}
+
+.ab-footnote-card.has-media {
+  width: min(520px, calc(100% - 32px));
+}
+
+.ab-footnote-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+  flex-shrink: 0;
+}
+
+.ab-footnote-body {
+  font-size: 13px;
+  line-height: 1.65;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-height: 0;
+  word-break: break-word;
+}
+
+.ab-footnote-body p {
+  margin: 0 0 8px;
+}
+
+.ab-footnote-body p:last-child,
+.ab-footnote-body figure:last-child,
+.ab-footnote-body blockquote:last-child,
+.ab-footnote-body ul:last-child,
+.ab-footnote-body ol:last-child,
+.ab-footnote-body table:last-child {
+  margin-bottom: 0;
+}
+
+.ab-footnote-body .ab-fn-heading {
+  font-weight: 600;
+  font-size: 13.5px;
+  margin-bottom: 6px;
+}
+
+.ab-footnote-body figure {
+  margin: 8px 0;
+  text-align: center;
+}
+
+.ab-footnote-body figcaption {
+  margin-top: 5px;
+  font-size: 11.5px;
+  opacity: 0.72;
+  line-height: 1.45;
+}
+
+.ab-footnote-body img {
+  display: block;
+  max-width: 100%;
+  max-height: min(44vh, 360px);
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  margin: 8px auto;
+  border-radius: 8px;
+  cursor: zoom-in;
+}
+
+.ab-footnote-body svg {
+  display: block;
+  max-width: 100%;
+  max-height: min(44vh, 360px);
+  width: auto;
+  height: auto;
+  margin: 8px auto;
+}
+
+.ab-footnote-body blockquote {
+  margin: 6px 0 8px;
+  padding-left: 10px;
+  border-left: 2px solid currentColor;
+  opacity: 0.86;
+}
+
+.ab-footnote-body ul,
+.ab-footnote-body ol {
+  margin: 6px 0 8px;
+  padding-left: 18px;
+}
+
+.ab-footnote-body table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 8px 0;
+  font-size: 12px;
+}
+
+.ab-footnote-body th,
+.ab-footnote-body td {
+  border: 0.5px solid color-mix(in srgb, currentColor 22%, transparent);
+  padding: 4px 7px;
+  text-align: left;
+}
+
+.ab-footnote-lightbox {
+  z-index: 70;
+}
+
+.ab-footnote-lightbox-card {
+  max-width: min(92vw, 960px);
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+  border-radius: 16px;
+  overflow: hidden;
+  background: #1C1C1E;
+  color: #F5F5F7;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.52);
+}
+
+.ab-footnote-lightbox-card img {
+  display: block;
+  max-width: min(92vw, 960px);
+  max-height: calc(90vh - 44px);
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  background: #121214;
+}
+
+.ab-footnote-lightbox-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 16px;
+  font-size: 12px;
+  color: #A1A1A6;
+}
+
+.ab-footnote-lightbox-bar button {
+  color: #FFFFFF;
+  font-weight: 500;
+  flex-shrink: 0;
 }
 
 @media (max-width: 639px) {
