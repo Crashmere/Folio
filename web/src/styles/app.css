@@ -275,9 +275,11 @@ button {
   transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
 }
 
-.icon-btn:hover {
-  background: var(--ui-surface-subtle);
-  color: var(--ui-text-primary);
+@media (hover: hover) and (pointer: fine) {
+  .icon-btn:hover {
+    background: var(--ui-surface-subtle);
+    color: var(--ui-text-primary);
+  }
 }
 
 .icon-btn:active {
@@ -318,9 +320,11 @@ button {
   width: 100%;
 }
 
-.nav-item:hover {
-  background: var(--ui-surface-subtle);
-  color: var(--ui-text-primary);
+@media (hover: hover) and (pointer: fine) {
+  .nav-item:hover {
+    background: var(--ui-surface-subtle);
+    color: var(--ui-text-primary);
+  }
 }
 
 .nav-item.active {
@@ -364,10 +368,16 @@ button {
   transition: all 140ms ease;
 }
 
-.tag-pill:hover,
 .tag-pill.active {
   background: var(--ui-accent);
   color: #ffffff;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .tag-pill:hover {
+    background: var(--ui-accent);
+    color: #ffffff;
+  }
 }
 
 .sidebar-footer {
@@ -452,8 +462,10 @@ button {
   color: #ffffff;
 }
 
-.btn-primary:hover {
-  filter: brightness(1.06);
+@media (hover: hover) and (pointer: fine) {
+  .btn-primary:hover {
+    filter: brightness(1.06);
+  }
 }
 
 .btn-secondary {
@@ -462,8 +474,10 @@ button {
   color: var(--ui-text-primary);
 }
 
-.btn-secondary:hover {
-  background: var(--ui-surface-subtle);
+@media (hover: hover) and (pointer: fine) {
+  .btn-secondary:hover {
+    background: var(--ui-surface-subtle);
+  }
 }
 
 .btn-danger {
@@ -535,10 +549,12 @@ button {
   text-align: left;
 }
 
-.continue-card:hover {
-  transform: translateY(-2px);
-  box-shadow: var(--ui-shadow-md);
-  border-color: color-mix(in srgb, var(--ui-accent) 32%, var(--ui-border));
+@media (hover: hover) and (pointer: fine) {
+  .continue-card:hover {
+    transform: translateY(-2px);
+    box-shadow: var(--ui-shadow-md);
+    border-color: color-mix(in srgb, var(--ui-accent) 32%, var(--ui-border));
+  }
 }
 
 .continue-card:active {
@@ -617,9 +633,11 @@ button {
   margin-bottom: 10px;
 }
 
-.book-card:hover .book-cover-wrap {
-  transform: translateY(-4px);
-  box-shadow: 0 14px 26px rgba(20, 18, 14, 0.18), inset 3px 0 0 rgba(255, 255, 255, 0.24);
+@media (hover: hover) and (pointer: fine) {
+  .book-card:hover .book-cover-wrap {
+    transform: translateY(-4px);
+    box-shadow: 0 14px 26px rgba(20, 18, 14, 0.18), inset 3px 0 0 rgba(255, 255, 255, 0.24);
+  }
 }
 
 .book-card:active .book-cover-wrap {
@@ -741,9 +759,11 @@ button {
   );
 }
 
-.book-card:hover .lib-progress-fill,
-.book-list-row:hover .lib-progress-fill {
-  filter: brightness(1.08);
+@media (hover: hover) and (pointer: fine) {
+  .book-card:hover .lib-progress-fill,
+  .book-list-row:hover .lib-progress-fill {
+    filter: brightness(1.08);
+  }
 }
 
 .lib-progress-card {
@@ -870,8 +890,10 @@ button {
   border-bottom: none;
 }
 
-.book-list-row:hover {
-  background: var(--ui-surface-subtle);
+@media (hover: hover) and (pointer: fine) {
+  .book-list-row:hover {
+    background: var(--ui-surface-subtle);
+  }
 }
 
 .book-list-header {
@@ -969,9 +991,11 @@ button {
   transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
 }
 
-.filter-pill:hover:not(.active) {
-  background: var(--ui-surface-subtle);
-  color: var(--ui-text-primary);
+@media (hover: hover) and (pointer: fine) {
+  .filter-pill:hover:not(.active) {
+    background: var(--ui-surface-subtle);
+    color: var(--ui-text-primary);
+  }
 }
 
 .filter-pill:active {
@@ -1097,10 +1121,12 @@ button {
   transition: transform var(--dur-base) var(--ease-out), box-shadow var(--dur-base) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
 }
 
-button.stat-card:hover {
-  transform: translateY(-2px);
-  box-shadow: var(--ui-shadow-md);
-  border-color: color-mix(in srgb, var(--ui-accent) 30%, var(--ui-border));
+@media (hover: hover) and (pointer: fine) {
+  button.stat-card:hover {
+    transform: translateY(-2px);
+    box-shadow: var(--ui-shadow-md);
+    border-color: color-mix(in srgb, var(--ui-accent) 30%, var(--ui-border));
+  }
 }
 
 button.stat-card:active {
@@ -1155,14 +1181,21 @@ button.stat-card:active {
   position: relative;
 }
 
-.bar-col:hover .bar-stick {
-  transform: scaleY(1.03);
-  transform-origin: bottom;
+@media (hover: hover) and (pointer: fine) {
+  .bar-col:hover .bar-stick {
+    transform: scaleY(1.03);
+    transform-origin: bottom;
+  }
 }
 
-.bar-col:hover .bar-stick,
 .bar-col.active .bar-stick {
   background: var(--ui-accent);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .bar-col:hover .bar-stick {
+    background: var(--ui-accent);
+  }
 }
 
 /* Reader Shell */
@@ -1212,8 +1245,10 @@ button.stat-card:active {
   transition: background-color var(--dur-fast) ease;
 }
 
-.resize-handle:hover {
-  background: color-mix(in srgb, var(--ui-accent) 32%, transparent);
+@media (hover: hover) and (pointer: fine) {
+  .resize-handle:hover {
+    background: color-mix(in srgb, var(--ui-accent) 32%, transparent);
+  }
 }
 
 .reader-main {
@@ -1333,13 +1368,17 @@ button.stat-card:active {
   right: 10px;
 }
 
-.reader-canvas:hover .edge-turn-btn {
-  opacity: 0.42;
+@media (hover: hover) and (pointer: fine) {
+  .reader-canvas:hover .edge-turn-btn {
+    opacity: 0.42;
+  }
 }
 
-.edge-turn-btn:hover {
-  opacity: 0.92 !important;
-  transform: translateY(-50%) scale(1.04);
+@media (hover: hover) and (pointer: fine) {
+  .edge-turn-btn:hover {
+    opacity: 0.92 !important;
+    transform: translateY(-50%) scale(1.04);
+  }
 }
 
 .edge-turn-btn:active {
@@ -1423,8 +1462,10 @@ button.stat-card:active {
   transition: opacity var(--dur-fast) ease;
 }
 
-.reader-status-footer:hover {
-  opacity: 0.85;
+@media (hover: hover) and (pointer: fine) {
+  .reader-status-footer:hover {
+    opacity: 0.85;
+  }
 }
 
 .reader-bottom-bar {
@@ -1808,12 +1849,16 @@ button.stat-card:active {
   cursor: pointer;
 }
 
-.ab-glass-circle:hover {
-  background: rgba(255, 255, 255, 0.92);
+@media (hover: hover) and (pointer: fine) {
+  .ab-glass-circle:hover {
+    background: rgba(255, 255, 255, 0.92);
+  }
 }
 
-.ab-reader-shell.theme-dark .ab-glass-circle:hover {
-  background: rgba(62, 62, 68, 0.9);
+@media (hover: hover) and (pointer: fine) {
+  .ab-reader-shell.theme-dark .ab-glass-circle:hover {
+    background: rgba(62, 62, 68, 0.9);
+  }
 }
 
 .ab-glass-circle:active {
@@ -1833,16 +1878,20 @@ button.stat-card:active {
   transition: background-color 140ms ease, transform 120ms ease;
 }
 
-.ab-pill-btn:hover {
-  background: rgba(0, 0, 0, 0.055);
+@media (hover: hover) and (pointer: fine) {
+  .ab-pill-btn:hover {
+    background: rgba(0, 0, 0, 0.055);
+  }
 }
 
 .ab-pill-btn.active {
   background: rgba(0, 0, 0, 0.095);
 }
 
-.ab-reader-shell.theme-dark .ab-pill-btn:hover {
-  background: rgba(255, 255, 255, 0.1);
+@media (hover: hover) and (pointer: fine) {
+  .ab-reader-shell.theme-dark .ab-pill-btn:hover {
+    background: rgba(255, 255, 255, 0.1);
+  }
 }
 
 .ab-reader-shell.theme-dark .ab-pill-btn.active {
@@ -1931,9 +1980,11 @@ button.stat-card:active {
   opacity: 0.52;
 }
 
-.ab-edge-chevron:hover {
-  opacity: 0.92 !important;
-  transform: translateY(-50%) scale(1.06);
+@media (hover: hover) and (pointer: fine) {
+  .ab-edge-chevron:hover {
+    opacity: 0.92 !important;
+    transform: translateY(-50%) scale(1.06);
+  }
 }
 
 .ab-edge-chevron:active {
@@ -2019,8 +2070,10 @@ button.stat-card:active {
   transition: opacity 140ms ease, transform 120ms ease;
 }
 
-.ab-jump-back-btn:hover {
-  opacity: 0.72;
+@media (hover: hover) and (pointer: fine) {
+  .ab-jump-back-btn:hover {
+    opacity: 0.72;
+  }
 }
 
 .ab-jump-back-btn:active {
@@ -2051,8 +2104,10 @@ button.stat-card:active {
   background: rgba(255, 255, 255, 0.14);
 }
 
-.ab-scrubber-track:hover::before {
-  opacity: 1;
+@media (hover: hover) and (pointer: fine) {
+  .ab-scrubber-track:hover::before {
+    opacity: 1;
+  }
 }
 
 .ab-scrubber-pill {
@@ -2069,13 +2124,17 @@ button.stat-card:active {
   background: rgba(255, 255, 255, 0.42);
 }
 
-.ab-scrubber-track:hover .ab-scrubber-pill {
-  background: rgba(0, 0, 0, 0.56);
-  transform: scaleY(1.15);
+@media (hover: hover) and (pointer: fine) {
+  .ab-scrubber-track:hover .ab-scrubber-pill {
+    background: rgba(0, 0, 0, 0.56);
+    transform: scaleY(1.15);
+  }
 }
 
-.ab-reader-shell.theme-dark .ab-scrubber-track:hover .ab-scrubber-pill {
-  background: rgba(255, 255, 255, 0.68);
+@media (hover: hover) and (pointer: fine) {
+  .ab-reader-shell.theme-dark .ab-scrubber-track:hover .ab-scrubber-pill {
+    background: rgba(255, 255, 255, 0.68);
+  }
 }
 
 .ab-scrubber-input {
@@ -2217,10 +2276,12 @@ button.stat-card:active {
   transition: opacity 150ms ease, background-color 150ms ease, color 150ms ease, transform 120ms ease;
 }
 
-.ab-toc-locate-btn:hover {
-  opacity: 1;
-  background: rgba(var(--toc-accent-rgb), 0.12);
-  color: var(--toc-accent);
+@media (hover: hover) and (pointer: fine) {
+  .ab-toc-locate-btn:hover {
+    opacity: 1;
+    background: rgba(var(--toc-accent-rgb), 0.12);
+    color: var(--toc-accent);
+  }
 }
 
 .ab-toc-locate-btn:active {
@@ -2280,8 +2341,10 @@ button.stat-card:active {
   background: rgba(255, 255, 255, 0.08);
 }
 
-.ab-toc-row:hover {
-  background: rgba(0, 0, 0, 0.05);
+@media (hover: hover) and (pointer: fine) {
+  .ab-toc-row:hover {
+    background: rgba(0, 0, 0, 0.05);
+  }
 }
 
 .ab-toc-row.active {
@@ -2295,8 +2358,10 @@ button.stat-card:active {
   display: none;
 }
 
-.ab-reader-shell.theme-dark .ab-toc-row:hover {
-  background: rgba(255, 255, 255, 0.08);
+@media (hover: hover) and (pointer: fine) {
+  .ab-reader-shell.theme-dark .ab-toc-row:hover {
+    background: rgba(255, 255, 255, 0.08);
+  }
 }
 
 .ab-reader-shell.theme-dark .ab-toc-row.active {
@@ -2598,14 +2663,24 @@ button.stat-card:active {
   border-bottom-color: rgba(255, 255, 255, 0.09);
 }
 
-.ab-bookmark-row:hover,
 .ab-bookmark-row.context-active {
   background: rgba(0, 0, 0, 0.055);
 }
 
-.ab-reader-shell.theme-dark .ab-bookmark-row:hover,
+@media (hover: hover) and (pointer: fine) {
+  .ab-bookmark-row:hover {
+    background: rgba(0, 0, 0, 0.055);
+  }
+}
+
 .ab-reader-shell.theme-dark .ab-bookmark-row.context-active {
   background: rgba(255, 255, 255, 0.09);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ab-reader-shell.theme-dark .ab-bookmark-row:hover {
+    background: rgba(255, 255, 255, 0.09);
+  }
 }
 
 .ab-bookmark-top {
@@ -2668,14 +2743,21 @@ button.stat-card:active {
   transition: opacity 120ms ease, background-color 120ms ease;
 }
 
-.ab-bookmark-row:hover .ab-bookmark-more,
 .ab-bookmark-row.context-active .ab-bookmark-more {
   opacity: 1;
 }
 
-.ab-bookmark-more:hover {
-  background: rgba(0, 0, 0, 0.08);
-  color: inherit;
+@media (hover: hover) and (pointer: fine) {
+  .ab-bookmark-row:hover .ab-bookmark-more {
+    opacity: 1;
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ab-bookmark-more:hover {
+    background: rgba(0, 0, 0, 0.08);
+    color: inherit;
+  }
 }
 
 /* Exact macOS Bookmark Context Menu (选择 / 删除) */
@@ -2712,14 +2794,18 @@ button.stat-card:active {
   transition: background-color 100ms ease, color 100ms ease;
 }
 
-.ab-context-item:hover {
-  background: #2C2C2E;
-  color: #FFFFFF;
+@media (hover: hover) and (pointer: fine) {
+  .ab-context-item:hover {
+    background: #2C2C2E;
+    color: #FFFFFF;
+  }
 }
 
-.ab-reader-shell.theme-dark .ab-context-item:hover {
-  background: rgba(255, 255, 255, 0.2);
-  color: #FFFFFF;
+@media (hover: hover) and (pointer: fine) {
+  .ab-reader-shell.theme-dark .ab-context-item:hover {
+    background: rgba(255, 255, 255, 0.2);
+    color: #FFFFFF;
+  }
 }
 
 /* Highlights & Notes List */
@@ -2742,8 +2828,10 @@ button.stat-card:active {
   background: rgba(255, 255, 255, 0.06);
 }
 
-.ab-note-item:hover {
-  background: rgba(0, 0, 0, 0.06);
+@media (hover: hover) and (pointer: fine) {
+  .ab-note-item:hover {
+    background: rgba(0, 0, 0, 0.06);
+  }
 }
 
 .ab-note-head {
@@ -2825,8 +2913,10 @@ button.stat-card:active {
   cursor: pointer;
 }
 
-.ab-note-actions button:hover {
-  text-decoration: underline;
+@media (hover: hover) and (pointer: fine) {
+  .ab-note-actions button:hover {
+    text-decoration: underline;
+  }
 }
 
 .ab-note-actions button.danger {
@@ -2883,12 +2973,16 @@ button.stat-card:active {
   font-size: 17px;
 }
 
-.ab-size-btn:hover:not(:disabled) {
-  background: rgba(0, 0, 0, 0.06);
+@media (hover: hover) and (pointer: fine) {
+  .ab-size-btn:hover:not(:disabled) {
+    background: rgba(0, 0, 0, 0.06);
+  }
 }
 
-.ab-reader-shell.theme-dark .ab-size-btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.1);
+@media (hover: hover) and (pointer: fine) {
+  .ab-reader-shell.theme-dark .ab-size-btn:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.1);
+  }
 }
 
 .ab-size-btn:disabled {
@@ -2924,8 +3018,10 @@ button.stat-card:active {
   color: #F5F5F7;
 }
 
-.ab-appearance-btn:hover {
-  filter: brightness(0.95);
+@media (hover: hover) and (pointer: fine) {
+  .ab-appearance-btn:hover {
+    filter: brightness(0.95);
+  }
 }
 
 .ab-appearance-btn:active {
@@ -2956,8 +3052,10 @@ button.stat-card:active {
   border-color: rgba(255, 255, 255, 0.12);
 }
 
-.ab-theme-tile:hover {
-  transform: translateY(-1px);
+@media (hover: hover) and (pointer: fine) {
+  .ab-theme-tile:hover {
+    transform: translateY(-1px);
+  }
 }
 
 .ab-theme-tile:active {
@@ -3022,12 +3120,16 @@ button.stat-card:active {
   background: rgba(255, 255, 255, 0.12);
 }
 
-.ab-customize-trigger:hover {
-  background: #DCDCE0;
+@media (hover: hover) and (pointer: fine) {
+  .ab-customize-trigger:hover {
+    background: #DCDCE0;
+  }
 }
 
-.ab-reader-shell.theme-dark .ab-customize-trigger:hover {
-  background: rgba(255, 255, 255, 0.18);
+@media (hover: hover) and (pointer: fine) {
+  .ab-reader-shell.theme-dark .ab-customize-trigger:hover {
+    background: rgba(255, 255, 255, 0.18);
+  }
 }
 
 .ab-customize-trigger:active {
@@ -3091,12 +3193,16 @@ button.stat-card:active {
   transition: background-color 120ms ease;
 }
 
-.ab-search-row:hover {
-  background: rgba(0, 0, 0, 0.06);
+@media (hover: hover) and (pointer: fine) {
+  .ab-search-row:hover {
+    background: rgba(0, 0, 0, 0.06);
+  }
 }
 
-.ab-reader-shell.theme-dark .ab-search-row:hover {
-  background: rgba(255, 255, 255, 0.09);
+@media (hover: hover) and (pointer: fine) {
+  .ab-reader-shell.theme-dark .ab-search-row:hover {
+    background: rgba(255, 255, 255, 0.09);
+  }
 }
 
 .ab-search-row-head {
@@ -3412,12 +3518,16 @@ button.stat-card:active {
   cursor: pointer;
 }
 
-.ab-settings-row.clickable:hover {
-  background: rgba(0, 0, 0, 0.035);
+@media (hover: hover) and (pointer: fine) {
+  .ab-settings-row.clickable:hover {
+    background: rgba(0, 0, 0, 0.035);
+  }
 }
 
-.ab-customize-modal.theme-dark .ab-settings-row.clickable:hover {
-  background: rgba(255, 255, 255, 0.06);
+@media (hover: hover) and (pointer: fine) {
+  .ab-customize-modal.theme-dark .ab-settings-row.clickable:hover {
+    background: rgba(255, 255, 255, 0.06);
+  }
 }
 
 .ab-row-left {
@@ -3658,8 +3768,10 @@ button.stat-card:active {
   transition: opacity 180ms ease, transform 120ms ease;
 }
 
-.ab-segmented-btn:hover {
-  opacity: 0.88;
+@media (hover: hover) and (pointer: fine) {
+  .ab-segmented-btn:hover {
+    opacity: 0.88;
+  }
 }
 
 .ab-segmented-btn.active {
@@ -3875,8 +3987,10 @@ button.stat-card:active {
   transition: background-color 120ms ease;
 }
 
-.ab-reset-theme-btn:hover {
-  background: rgba(255, 59, 48, 0.08);
+@media (hover: hover) and (pointer: fine) {
+  .ab-reset-theme-btn:hover {
+    background: rgba(255, 59, 48, 0.08);
+  }
 }
 
 /* Floating Text Selection Highlight Popover */
@@ -3979,8 +4093,10 @@ button.stat-card:active {
   transition: transform 110ms ease;
 }
 
-.ab-hl-dot:hover {
-  transform: scale(1.16);
+@media (hover: hover) and (pointer: fine) {
+  .ab-hl-dot:hover {
+    transform: scale(1.16);
+  }
 }
 
 .ab-hl-underline-btn {
@@ -4015,8 +4131,10 @@ button.stat-card:active {
   cursor: pointer;
 }
 
-.ab-sel-text-btn:hover {
-  background: rgba(0, 0, 0, 0.07);
+@media (hover: hover) and (pointer: fine) {
+  .ab-sel-text-btn:hover {
+    background: rgba(0, 0, 0, 0.07);
+  }
 }
 
 .ab-sel-note-box {
@@ -4234,8 +4352,10 @@ button.stat-card:active {
   border: 1px solid color-mix(in srgb, var(--ui-accent) 28%, transparent);
 }
 
-.btn-accent-soft:hover {
-  background: color-mix(in srgb, var(--ui-accent) 18%, transparent);
+@media (hover: hover) and (pointer: fine) {
+  .btn-accent-soft:hover {
+    background: color-mix(in srgb, var(--ui-accent) 18%, transparent);
+  }
 }
 
 .book-card-series {
@@ -4268,8 +4388,10 @@ button.stat-card:active {
   text-overflow: ellipsis;
 }
 
-.book-card-series:hover {
-  background: color-mix(in srgb, var(--ui-accent) 20%, transparent);
+@media (hover: hover) and (pointer: fine) {
+  .book-card-series:hover {
+    background: color-mix(in srgb, var(--ui-accent) 20%, transparent);
+  }
 }
 
 .detail-edit-series-row {
@@ -4297,8 +4419,10 @@ button.stat-card:active {
   transition: background-color var(--dur-fast) var(--ease-out);
 }
 
-.detail-series-chip:hover {
-  background: color-mix(in srgb, var(--ui-accent) 20%, transparent);
+@media (hover: hover) and (pointer: fine) {
+  .detail-series-chip:hover {
+    background: color-mix(in srgb, var(--ui-accent) 20%, transparent);
+  }
 }
 
 .detail-series-strip {
@@ -4351,9 +4475,11 @@ button.stat-card:active {
   transition: border-color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
 }
 
-.detail-series-item:hover:not(.active) {
-  border-color: color-mix(in srgb, var(--ui-accent) 45%, var(--ui-border));
-  background: var(--ui-surface-subtle);
+@media (hover: hover) and (pointer: fine) {
+  .detail-series-item:hover:not(.active) {
+    border-color: color-mix(in srgb, var(--ui-accent) 45%, var(--ui-border));
+    background: var(--ui-surface-subtle);
+  }
 }
 
 .detail-series-item.active {
@@ -4549,8 +4675,10 @@ button.stat-card:active {
   transition: color var(--dur-fast) var(--ease-out);
 }
 
-.series-card-title:hover {
-  color: var(--ui-accent);
+@media (hover: hover) and (pointer: fine) {
+  .series-card-title:hover {
+    color: var(--ui-accent);
+  }
 }
 
 .series-card-stats {
@@ -4728,8 +4856,10 @@ button.stat-card:active {
   color: var(--ui-text-secondary);
 }
 
-.series-remove-btn:hover {
-  color: var(--ui-danger);
+@media (hover: hover) and (pointer: fine) {
+  .series-remove-btn:hover {
+    color: var(--ui-danger);
+  }
 }
 
 /* Series Create / Add Book Picker Modal */
@@ -4841,8 +4971,10 @@ button.stat-card:active {
   transition: border-color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
 }
 
-.series-picker-item:hover {
-  background: var(--ui-surface-subtle);
+@media (hover: hover) and (pointer: fine) {
+  .series-picker-item:hover {
+    background: var(--ui-surface-subtle);
+  }
 }
 
 .series-picker-item.selected {
@@ -5022,9 +5154,11 @@ button.stat-card:active {
   font-size: 13.5px;
 }
 
-.detail-toc-item:hover {
-  background: var(--ui-surface-subtle);
-  color: var(--ui-text-primary);
+@media (hover: hover) and (pointer: fine) {
+  .detail-toc-item:hover {
+    background: var(--ui-surface-subtle);
+    color: var(--ui-text-primary);
+  }
 }
 
 .detail-toc-item.active {
@@ -5071,8 +5205,10 @@ button.stat-card:active {
   transition: opacity var(--dur-fast) var(--ease-out);
 }
 
-.detail-toc-item:hover .detail-toc-hint {
-  opacity: 0.85;
+@media (hover: hover) and (pointer: fine) {
+  .detail-toc-item:hover .detail-toc-hint {
+    opacity: 0.85;
+  }
 }
 
 .detail-toc-footer {
@@ -5131,6 +5267,25 @@ button.stat-card:active {
   }
   .series-next-hint {
     max-width: 100%;
+  }
+}
+
+/* Touch devices: keep hover-revealed controls directly usable and eliminate double-tap delays */
+@media (hover: none), (pointer: coarse) {
+  .ab-bookmark-more {
+    opacity: 0.82;
+  }
+
+  .detail-toc-hint {
+    display: none;
+  }
+
+  .ab-scrubber-track::before {
+    opacity: 0.65;
+  }
+
+  .edge-turn-btn {
+    display: none;
   }
 }
 

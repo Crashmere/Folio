@@ -1674,6 +1674,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
       // Reveal Apple Books floating pills when cursor moves near top/bottom/edges inside iframe
       doc.addEventListener('mousemove', (ev: MouseEvent) => {
+        if (!window.matchMedia('(hover: hover) and (pointer: fine)').matches) return;
         const iframeEl = doc.defaultView?.frameElement as HTMLElement | null;
         const rect = iframeEl?.getBoundingClientRect();
         const globalY = rect ? rect.top + ev.clientY : ev.clientY;
@@ -2447,6 +2448,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         ['--ab-jump-arrow' as string]: palette.isDark ? '#1C1C1E' : '#FFFFFF',
       }}
       onMouseMove={(e) => {
+        if (!window.matchMedia('(hover: hover) and (pointer: fine)').matches) return;
         const inZone =
           e.clientY < 76 ||
           e.clientY > window.innerHeight - 72 ||

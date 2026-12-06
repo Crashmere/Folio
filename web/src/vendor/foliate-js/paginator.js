@@ -641,14 +641,17 @@ export class Paginator extends HTMLElement {
             onScrolledSettle()
         })
 
-        const opts = { passive: false }
-        this.addEventListener('touchstart', this.#onTouchStart.bind(this), opts)
-        this.addEventListener('touchmove', this.#onTouchMove.bind(this), opts)
+        const touchMoveOpts = { passive: false }
+        const touchStartOpts = { passive: true }
+        this.addEventListener('touchstart', this.#onTouchStart.bind(this), touchStartOpts)
+        this.addEventListener('touchmove', this.#onTouchMove.bind(this), touchMoveOpts)
         this.addEventListener('touchend', this.#onTouchEnd.bind(this))
+        this.addEventListener('touchcancel', this.#onTouchCancel.bind(this))
         this.addEventListener('load', ({ detail: { doc } }) => {
-            doc.addEventListener('touchstart', this.#onTouchStart.bind(this), opts)
-            doc.addEventListener('touchmove', this.#onTouchMove.bind(this), opts)
+            doc.addEventListener('touchstart', this.#onTouchStart.bind(this), touchStartOpts)
+            doc.addEventListener('touchmove', this.#onTouchMove.bind(this), touchMoveOpts)
             doc.addEventListener('touchend', this.#onTouchEnd.bind(this))
+            doc.addEventListener('touchcancel', this.#onTouchCancel.bind(this))
         })
 
         this.addEventListener('relocate', ({ detail }) => {
@@ -1238,45 +1241,136 @@ export class Paginator extends HTMLElement {
     }
     #onTouchStart(e) {
         const touch = e.changedTouches[0]
+        if (!touch) return
+        const multi = e.touches.length > 1 || (globalThis.visualViewport?.scale ?? 1) > 1
         this.#touchState = {
-            x: touch?.screenX, y: touch?.screenY,
+            startX: touch.screenX,
+            startY: touch.screenY,
+            x: touch.screenX,
+            y: touch.screenY,
             t: e.timeStamp,
-            vx: 0, xy: 0,
+            vx: 0,
+            vy: 0,
+            pinched: multi,
+            mode: multi ? 'ignore' : 'pending',
+            samples: [],
         }
     }
     #onTouchMove(e) {
         const state = this.#touchState
-        if (state.pinched) return
-        state.pinched = globalThis.visualViewport.scale > 1
-        if (this.scrolled || state.pinched) return
+        if (!state || state.pinched || state.mode === 'ignore') return
+        const zoomed = (globalThis.visualViewport?.scale ?? 1) > 1
+        if (this.scrolled || zoomed) {
+            state.pinched = zoomed
+            if (state.mode === 'apple-swipe') {
+                state.mode = 'ignore'
+                this.#touchScrolled = false
+                this.swipeEnd(0, 1)
+            }
+            return
+        }
         if (e.touches.length > 1) {
+            state.pinched = true
+            if (state.mode === 'apple-swipe') {
+                state.mode = 'ignore'
+                this.#touchScrolled = false
+                this.swipeEnd(0, 1)
+            }
             if (this.#touchScrolled) e.preventDefault()
             return
         }
-        e.preventDefault()
         const touch = e.changedTouches[0]
+        if (!touch) return
         const x = touch.screenX, y = touch.screenY
         const dx = state.x - x, dy = state.y - y
-        const dt = e.timeStamp - state.t
+        const dt = Math.max(1, e.timeStamp - state.t)
         state.x = x
         state.y = y
         state.t = e.timeStamp
         state.vx = dx / dt
         state.vy = dy / dt
+
+        if (state.mode === 'pending') {
+            const totalDx = state.startX - x
+            const totalDy = state.startY - y
+            if (Math.hypot(totalDx, totalDy) < 6) return
+            const useAppleSheet =
+                !this.scrolled &&
+                !this.#vertical &&
+                !this.#rtl &&
+                this.hasAttribute('apple-sheet-turn')
+            if (useAppleSheet) {
+                if (Math.abs(totalDx) < Math.abs(totalDy) * 1.05) {
+                    state.mode = 'ignore'
+                    return
+                }
+                if (this.swipeStart()) {
+                    state.mode = 'apple-swipe'
+                    this.#touchScrolled = true
+                    if (e.cancelable) e.preventDefault()
+                    state.samples.push({ dx: totalDx, t: e.timeStamp })
+                    this.swipeMove(totalDx, 1)
+                    return
+                }
+            }
+            state.mode = 'legacy'
+        }
+
+        if (state.mode === 'apple-swipe') {
+            if (e.cancelable) e.preventDefault()
+            if (dx !== 0) {
+                state.samples.push({ dx, t: e.timeStamp })
+                const cutoff = e.timeStamp - 85
+                while (state.samples.length > 0 && state.samples[0].t < cutoff) {
+                    state.samples.shift()
+                }
+            }
+            this.swipeMove(dx, 1)
+            return
+        }
+
+        if (e.cancelable) e.preventDefault()
         this.#touchScrolled = true
         this.scrollBy(dx, dy)
     }
-    #onTouchEnd() {
+    #onTouchEnd(e) {
+        const state = this.#touchState
+        const wasScrolled = this.#touchScrolled
         this.#touchScrolled = false
-        if (this.scrolled) return
+        if (!state || this.scrolled) return
+
+        if (state.mode === 'apple-swipe') {
+            state.mode = 'ignore'
+            const now = e?.timeStamp || performance.now()
+            const cutoff = now - 85
+            const recent = state.samples.filter(s => s.t >= cutoff)
+            let vx = 0
+            if (recent.length > 0 && now - recent[recent.length - 1].t <= 70) {
+                const sumDx = recent.reduce((acc, s) => acc + s.dx, 0)
+                const span = Math.max(16, recent[recent.length - 1].t - recent[0].t)
+                vx = sumDx / span
+            }
+            this.swipeEnd(vx, 1)
+            return
+        }
+
+        if (state.mode !== 'legacy' || !wasScrolled) return
 
         // XXX: Firefox seems to report scale as 1... sometimes...?
         // at this point I'm basically throwing `requestAnimationFrame` at
         // anything that doesn't work
         requestAnimationFrame(() => {
-            if (globalThis.visualViewport.scale === 1)
-                this.snap(this.#touchState.vx, this.#touchState.vy)
+            if ((globalThis.visualViewport?.scale ?? 1) === 1)
+                this.snap(state.vx, state.vy)
         })
+    }
+    #onTouchCancel() {
+        const state = this.#touchState
+        this.#touchScrolled = false
+        if (state?.mode === 'apple-swipe') {
+            state.mode = 'ignore'
+            this.swipeEnd(0, 1)
+        }
     }
     // allows one to process rects as if they were LTR and horizontal
     #getRectMapper(viewSizeOverride) {
@@ -2143,12 +2237,11 @@ export class Paginator extends HTMLElement {
             if (s.activeSheet) s.activeSheet.style.transform = `translate3d(${-rb}px, 0, 0)`
         }
     }
-    swipeMove(deltaX) {
+    swipeMove(deltaX, gain = 1.1) {
         const s = this.#swipe
         if (!s || s.settled) return
         const W = s.width
-        const GAIN = 1.1
-        let nextX = s.dragX + deltaX * GAIN
+        let nextX = s.dragX + deltaX * gain
 
         // If a cross-chapter load already mutated #container for one direction, clamp opposite side at 0
         if (s.loadedSection) {
@@ -2166,7 +2259,7 @@ export class Paginator extends HTMLElement {
 
         if (s.mode) this.#applySwipeVisuals(s)
     }
-    swipeEnd(velocityX = 0) {
+    swipeEnd(velocityX = 0, gain = 1.1) {
         const s = this.#swipe
         if (!s || s.settled) return
 
@@ -2176,7 +2269,7 @@ export class Paginator extends HTMLElement {
 
         const W = s.width
         const distThreshold = Math.min(W * 0.25, 280)
-        const vx = velocityX * 1.1
+        const vx = velocityX * gain
         let targetX = 0
         let commitTarget = 'cancel'
 
@@ -2303,9 +2396,9 @@ export class Paginator extends HTMLElement {
         }
 
         const frac = Math.min(1, rem / Math.max(1, W))
-        const baseDur = 140 + frac * 180
-        const speedBoost = Math.max(0.58, 1 - Math.min(0.42, Math.abs(vx) * 0.22))
-        const duration = Math.round(Math.max(110, Math.min(320, baseDur * speedBoost)))
+        const baseDur = 180 + frac * 160
+        const speedBoost = Math.max(0.72, 1 - Math.min(0.28, Math.abs(vx) * 0.16))
+        const duration = Math.round(Math.max(160, Math.min(340, baseDur * speedBoost)))
         let startTs = 0
 
         const step = now => {

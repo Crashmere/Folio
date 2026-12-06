@@ -41,9 +41,11 @@
   transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
 }
 
-.series-close-btn:hover {
-  background: var(--ui-surface-subtle);
-  color: var(--ui-text-primary);
+@media (hover: hover) and (pointer: fine) {
+  .series-close-btn:hover {
+    background: var(--ui-surface-subtle);
+    color: var(--ui-text-primary);
+  }
 }
 
 .library-unified-header {
@@ -170,9 +172,11 @@
   transition: transform 220ms var(--ease-out), box-shadow 220ms var(--ease-out);
 }
 
-.card-solo:hover .solo-cover-frame {
-  transform: translateY(-4px);
-  box-shadow: var(--ui-shadow-md);
+@media (hover: hover) and (pointer: fine) {
+  .card-solo:hover .solo-cover-frame {
+    transform: translateY(-4px);
+    box-shadow: var(--ui-shadow-md);
+  }
 }
 
 .card-solo-meta-btn {
@@ -224,17 +228,23 @@
   box-shadow: 0 6px 16px rgba(28, 27, 24, 0.14);
 }
 
-.card-slipcase:hover .slip-layer-0 {
-  transform: translate(-1px, -4px);
-  box-shadow: 0 12px 24px rgba(28, 27, 24, 0.19);
+@media (hover: hover) and (pointer: fine) {
+  .card-slipcase:hover .slip-layer-0 {
+    transform: translate(-1px, -4px);
+    box-shadow: 0 12px 24px rgba(28, 27, 24, 0.19);
+  }
 }
 
-.card-slipcase:hover .slip-layer-1 {
-  transform: translate(8px, -1px) rotate(1.5deg) scale(0.978);
+@media (hover: hover) and (pointer: fine) {
+  .card-slipcase:hover .slip-layer-1 {
+    transform: translate(8px, -1px) rotate(1.5deg) scale(0.978);
+  }
 }
 
-.card-slipcase:hover .slip-layer-2 {
-  transform: translate(15px, 2px) rotate(3deg) scale(0.955);
+@media (hover: hover) and (pointer: fine) {
+  .card-slipcase:hover .slip-layer-2 {
+    transform: translate(15px, 2px) rotate(3deg) scale(0.955);
+  }
 }
 
 .card-slipcase.is-open .slip-layer-0 {
@@ -312,8 +322,10 @@
   transition: background-color var(--dur-fast) var(--ease-out);
 }
 
-.series-capsule-btn:hover {
-  background: color-mix(in srgb, var(--ui-accent) 18%, transparent);
+@media (hover: hover) and (pointer: fine) {
+  .series-capsule-btn:hover {
+    background: color-mix(in srgb, var(--ui-accent) 18%, transparent);
+  }
 }
 
 .series-capsule-btn span {
@@ -442,10 +454,12 @@
   transition: transform 160ms var(--ease-out), border-color 160ms ease, box-shadow 160ms ease;
 }
 
-.drawer-vol-card:hover {
-  transform: translateY(-2px);
-  border-color: var(--ui-accent-border);
-  box-shadow: var(--ui-shadow-sm);
+@media (hover: hover) and (pointer: fine) {
+  .drawer-vol-card:hover {
+    transform: translateY(-2px);
+    border-color: var(--ui-accent-border);
+    box-shadow: var(--ui-shadow-sm);
+  }
 }
 
 .drawer-vol-card.is-next {
@@ -462,8 +476,10 @@
   opacity: 0.56;
 }
 
-.drawer-vol-card.is-dim:hover {
-  opacity: 1;
+@media (hover: hover) and (pointer: fine) {
+  .drawer-vol-card.is-dim:hover {
+    opacity: 1;
+  }
 }
 
 .drawer-vol-cover {
@@ -595,9 +611,11 @@
   transition: background-color var(--dur-fast) ease, border-color var(--dur-fast) ease;
 }
 
-.sm-dissolve-btn:hover {
-  background: color-mix(in srgb, var(--ui-danger) 14%, var(--ui-surface));
-  border-color: color-mix(in srgb, var(--ui-danger) 48%, var(--ui-border));
+@media (hover: hover) and (pointer: fine) {
+  .sm-dissolve-btn:hover {
+    background: color-mix(in srgb, var(--ui-danger) 14%, var(--ui-surface));
+    border-color: color-mix(in srgb, var(--ui-danger) 48%, var(--ui-border));
+  }
 }
 
 .sm-vol-list {
@@ -623,8 +641,10 @@
   border-bottom: none;
 }
 
-.sm-vol-row:hover {
-  background: color-mix(in srgb, var(--ui-surface-subtle) 42%, transparent);
+@media (hover: hover) and (pointer: fine) {
+  .sm-vol-row:hover {
+    background: color-mix(in srgb, var(--ui-surface-subtle) 42%, transparent);
+  }
 }
 
 .sm-vol-index-col {
@@ -728,9 +748,11 @@
   border-left: 1px solid var(--ui-border);
 }
 
-.sm-stepper-btn:hover:not(:disabled) {
-  background: var(--ui-surface);
-  color: var(--ui-text-primary);
+@media (hover: hover) and (pointer: fine) {
+  .sm-stepper-btn:hover:not(:disabled) {
+    background: var(--ui-surface);
+    color: var(--ui-text-primary);
+  }
 }
 
 .sm-stepper-btn:disabled {
@@ -748,9 +770,11 @@
   transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease;
 }
 
-.sm-remove-btn:hover {
-  color: var(--ui-danger);
-  background: color-mix(in srgb, var(--ui-danger) 10%, transparent);
+@media (hover: hover) and (pointer: fine) {
+  .sm-remove-btn:hover {
+    color: var(--ui-danger);
+    background: color-mix(in srgb, var(--ui-danger) 10%, transparent);
+  }
 }
 
 /* =========================================================================
@@ -929,9 +953,11 @@
   transition: color var(--dur-fast) ease, background-color var(--dur-fast) ease;
 }
 
-.spine-tool-link:hover {
-  color: var(--ui-accent);
-  background: var(--ui-accent-soft);
+@media (hover: hover) and (pointer: fine) {
+  .spine-tool-link:hover {
+    color: var(--ui-accent);
+    background: var(--ui-accent-soft);
+  }
 }
 
 .spine-rack {
@@ -959,11 +985,12 @@
   flex-shrink: 0;
 }
 
-.book-spine:hover,
-.book-spine.is-selected {
-  transform: translateY(-13px);
-  z-index: 5;
-  box-shadow: 0 12px 20px rgba(0, 0, 0, 0.28), inset 2px 0 4px rgba(255, 255, 255, 0.22);
+@media (hover: hover) and (pointer: fine) {
+  .book-spine:hover {
+    transform: translateY(-13px);
+    z-index: 5;
+    box-shadow: 0 12px 20px rgba(0, 0, 0, 0.28), inset 2px 0 4px rgba(255, 255, 255, 0.22);
+  }
 }
 
 .spine-band {
@@ -1026,8 +1053,10 @@
   transition: transform 160ms var(--ease-out);
 }
 
-.spine-flipped-card:hover {
-  transform: translateY(-5px);
+@media (hover: hover) and (pointer: fine) {
+  .spine-flipped-card:hover {
+    transform: translateY(-5px);
+  }
 }
 
 .spine-flipped-cover {
@@ -1061,8 +1090,10 @@
   transition: transform 200ms var(--ease-out);
 }
 
-.shelf-solo-stand:hover {
-  transform: translateY(-8px);
+@media (hover: hover) and (pointer: fine) {
+  .shelf-solo-stand:hover {
+    transform: translateY(-8px);
+  }
 }
 
 .shelf-solo-cover {
@@ -1120,8 +1151,10 @@
   border-bottom: none;
 }
 
-.ul-row:hover {
-  background: color-mix(in srgb, var(--ui-surface-subtle) 50%, transparent);
+@media (hover: hover) and (pointer: fine) {
+  .ul-row:hover {
+    background: color-mix(in srgb, var(--ui-surface-subtle) 50%, transparent);
+  }
 }
 
 .ul-row.is-expanded {
@@ -1263,8 +1296,10 @@
   font-weight: 600;
 }
 
-.ul-series-pill:hover {
-  background: color-mix(in srgb, var(--ui-accent) 18%, transparent);
+@media (hover: hover) and (pointer: fine) {
+  .ul-series-pill:hover {
+    background: color-mix(in srgb, var(--ui-accent) 18%, transparent);
+  }
 }
 
 .ul-col-text {
@@ -1319,8 +1354,10 @@
   background: var(--ui-border);
 }
 
-.ul-sub-row:hover {
-  background: color-mix(in srgb, var(--ui-surface) 75%, transparent);
+@media (hover: hover) and (pointer: fine) {
+  .ul-sub-row:hover {
+    background: color-mix(in srgb, var(--ui-surface) 75%, transparent);
+  }
 }
 
 .ul-sub-row.is-hit {

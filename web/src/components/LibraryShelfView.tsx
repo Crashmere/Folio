@@ -27,8 +27,10 @@ export const LibraryShelfView: React.FC<LibraryShelfViewProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [containerWidth, setContainerWidth] = useState(1040);
   const [inspectedBookId, setInspectedBookId] = useState<string | null>(null);
-  const [mobileSelectedBookId, setMobileSelectedBookId] = useState<string | null>(null);
   const [flippedClusters, setFlippedClusters] = useState<Record<string, boolean>>({});
+  const canHover = () =>
+    typeof window !== 'undefined' &&
+    window.matchMedia('(hover: hover) and (pointer: fine)').matches;
 
   useEffect(() => {
     const el = containerRef.current;
@@ -79,12 +81,6 @@ export const LibraryShelfView: React.FC<LibraryShelfViewProps> = ({
   };
 
   const handleSpineClick = (book: Book) => {
-    if (isMobile && mobileSelectedBookId !== book.id) {
-      setInspectedBookId(book.id);
-      setMobileSelectedBookId(book.id);
-      return;
-    }
-    setMobileSelectedBookId(null);
     onOpenDetail(book.id);
   };
 
@@ -115,9 +111,6 @@ export const LibraryShelfView: React.FC<LibraryShelfViewProps> = ({
               {' · '}
               {pct >= 100 ? '已读完' : pct > 0 ? `已读 ${pct}%` : '未读'}
             </div>
-            {isMobile && (
-              <div className="shelf-mobile-tip">再次轻点该书脊进入详情，或点右侧按钮</div>
-            )}
           </div>
         </div>
         <div className="shelf-inspector-actions">
@@ -176,7 +169,7 @@ export const LibraryShelfView: React.FC<LibraryShelfViewProps> = ({
                       key={book.id}
                       type="button"
                       className="shelf-solo-stand"
-                      onMouseEnter={() => setInspectedBookId(book.id)}
+                      onMouseEnter={() => { if (canHover()) setInspectedBookId(book.id); }}
                       onClick={() => onOpenDetail(book.id)}
                     >
                       <span className="shelf-solo-badge">
@@ -238,7 +231,7 @@ export const LibraryShelfView: React.FC<LibraryShelfViewProps> = ({
                       key={b.id}
                       type="button"
                       className="shelf-solo-stand"
-                      onMouseEnter={() => setInspectedBookId(b.id)}
+                      onMouseEnter={() => { if (canHover()) setInspectedBookId(b.id); }}
                       onClick={() => onOpenDetail(b.id)}
                     >
                       <span className="shelf-solo-badge">
@@ -303,7 +296,7 @@ export const LibraryShelfView: React.FC<LibraryShelfViewProps> = ({
                             key={b.id}
                             type="button"
                             className="spine-flipped-card"
-                            onMouseEnter={() => setInspectedBookId(b.id)}
+                            onMouseEnter={() => { if (canHover()) setInspectedBookId(b.id); }}
                             onClick={() => onOpenDetail(b.id)}
                           >
                             <div className="spine-flipped-cover">
@@ -321,17 +314,16 @@ export const LibraryShelfView: React.FC<LibraryShelfViewProps> = ({
                         {item.books.map((b) => {
                           const [bg, accent, fg] = b.coverPalette ?? ['#2f5d50', '#88c9b7', '#faf9f6'];
                           const pct = b.shelfStatus === 'finished' ? 100 : Math.round(b.progressPercent);
-                          const isSelected = isMobile && mobileSelectedBookId === b.id;
                           return (
                             <button
                               key={b.id}
                               type="button"
-                              className={`book-spine ${isSelected ? 'is-selected' : ''}`}
+                              className="book-spine"
                               style={{
                                 background: `linear-gradient(90deg, color-mix(in srgb, ${bg} 86%, #000) 0%, ${bg} 45%, color-mix(in srgb, ${bg} 82%, #000) 100%)`,
                                 color: fg,
                               }}
-                              onMouseEnter={() => setInspectedBookId(b.id)}
+                              onMouseEnter={() => { if (canHover()) setInspectedBookId(b.id); }}
                               onClick={() => handleSpineClick(b)}
                               title={b.title}
                             >
