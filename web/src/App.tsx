@@ -184,6 +184,8 @@ export const App: React.FC = () => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const nextImportId = useRef(0);
+  const pendingUploadsRef = useRef<Array<{ file: File; taskId: string }>>([]);
+  const activeUploadsRef = useRef(0);
   const dragDepth = useRef(0);
   const dragIdleTimer = useRef<number | undefined>(undefined);
   const internalDragRef = useRef(false);
@@ -626,24 +628,16 @@ export const App: React.FC = () => {
     }));
   };
 
-  const importFiles = (files: FileList) => {
-    const batch = Array.from(files, (file) => ({
-      file,
-      task: {
-        id: `up-${++nextImportId.current}`,
-        filename: file.name,
-        sizeBytes: file.size,
-        progress: 10,
-        stage: 'hashing',
-      } satisfies UploadTask,
-    }));
-    setCatalog((prev) => ({ ...prev, uploadTasks: [...prev.uploadTasks, ...batch.map(({ task }) => task)] }));
-
-    for (const { file, task } of batch) {
+  const drainUploadQueue = () => {
+    const MAX_CONCURRENT_UPLOADS = 2;
+    while (activeUploadsRef.current < MAX_CONCURRENT_UPLOADS && pendingUploadsRef.current.length > 0) {
+      const next = pendingUploadsRef.current.shift()!;
+      activeUploadsRef.current += 1;
+      updateUploadTask(next.taskId, { stage: 'hashing', progress: 10 });
       void (async () => {
         try {
-          const { book, duplicate } = await uploadBookChunked(file, (stage, progress) => {
-            updateUploadTask(task.id, { stage, progress });
+          const { book, duplicate } = await uploadBookChunked(next.file, (stage, progress) => {
+            updateUploadTask(next.taskId, { stage, progress });
           });
           setCatalog((prev) => {
             const exists = prev.books.some((b) => b.id === book.id);
@@ -652,21 +646,40 @@ export const App: React.FC = () => {
                 ? prev.books.map((b) => (b.id === book.id ? mergeServerBook(b, book) : b))
                 : [book, ...prev.books],
               uploadTasks: prev.uploadTasks.map((item) =>
-                item.id === task.id
+                item.id === next.taskId
                   ? { ...item, progress: 100, stage: duplicate ? 'duplicate' : 'done', bookId: book.id }
                   : item
               ),
             };
           });
         } catch (error) {
-          updateUploadTask(task.id, {
+          updateUploadTask(next.taskId, {
             progress: 0,
             stage: 'error',
             error: error instanceof Error ? error.message : '无法导入此文件，请重试。',
           });
+        } finally {
+          activeUploadsRef.current = Math.max(0, activeUploadsRef.current - 1);
+          drainUploadQueue();
         }
       })();
     }
+  };
+
+  const importFiles = (files: FileList) => {
+    const batch = Array.from(files, (file) => ({
+      file,
+      task: {
+        id: `up-${++nextImportId.current}`,
+        filename: file.name,
+        sizeBytes: file.size,
+        progress: 0,
+        stage: 'queued',
+      } satisfies UploadTask,
+    }));
+    setCatalog((prev) => ({ ...prev, uploadTasks: [...prev.uploadTasks, ...batch.map(({ task }) => task)] }));
+    pendingUploadsRef.current.push(...batch.map(({ file, task }) => ({ file, taskId: task.id })));
+    drainUploadQueue();
   };
 
   const readerBook = reader ? books.find((b) => b.id === reader.bookId) : null;

@@ -61,8 +61,9 @@ Folio 采用 **Go 1.24 + 嵌入式 React 19 前端**编译为单个静态 Linux 
 
 - **`book_chapters`**：`id INTEGER PK`, `book_id TEXT NOT NULL`, `chapter_index INTEGER NOT NULL`, `title TEXT NOT NULL`, `content TEXT NOT NULL`。保存按章节切分后的纯文本，供 TXT/MD 阅读器按章拉取与短词兜底检索。
 - **`book_fts`**：`CREATE VIRTUAL TABLE book_fts USING fts5(book_id UNINDEXED, chapter_index UNINDEXED, title, content, tokenize='trigram')`。
-  - 查询词长度 `>= 3` 字符时走 `book_fts` 倒排检索。
-  - 查询词为 `1～2` 个字符（如短中文词）时，服务端自动对该书的 `book_chapters` 退化为 `LIKE '%词%'` 扫描并截取上下文片段。
+  - 章节文本总量 `<= 512 KiB` 的书籍在入库事务内同步构建 `book_fts` 并置 `index_status = 'ready'`；超出阈值的大体积书籍先同步提交 `book_chapters` 并置 `index_status = 'indexing'`，由后台单协程按小事务分批写入 `book_fts` 并在完成后切换为 `ready`（进程重启时自动恢复未完成条目）。
+  - 查询词长度 `>= 3` 字符且 `index_status = 'ready'` 时走 `book_fts` 倒排检索。
+  - 查询词为 `1～2` 个字符（如短中文词）或后台索引尚未就绪时，服务端自动对该书的 `book_chapters` 退化为 `LIKE '%词%'` 扫描并截取上下文片段。
 
 ---
 

@@ -39,7 +39,7 @@
 | `POST /folio/api/books/{id}/highlights` | 新增或更新划线 | 传入 `chapterIndex`、`cfi`、`chapterTitle`、`pageNumber`、`text`、`note`、`color`（同书同 `cfi` 原地更新） |
 | `PATCH /folio/api/books/{id}/highlights/{hid}` | 修改划线笔记 | 更新指定划线的 `note` 字段 |
 | `DELETE /folio/api/books/{id}/highlights/{hid}` | 删除划线 | 移除指定划线批注 |
-| `GET /folio/api/books/{id}/search?q=...` | 书内全文检索 | 返回命中列表（`chapterIndex`、`chapterTitle`、`snippet`）；`>=3` 字符走 FTS5 trigram，`<3` 字符自动回退 `LIKE` |
+| `GET /folio/api/books/{id}/search?q=...` | 书内全文检索 | 返回命中列表（`chapterIndex`、`chapterTitle`、`snippet`）；`>=3` 字符且 `indexStatus='ready'` 时走 FTS5 trigram，短词或索引构建中自动回退 `book_chapters` `LIKE` 检索 |
 | `POST /folio/api/stats/sessions` | 上报阅读时长 | 按会话 UUID 幂等更新 `activeSeconds` 与完读标记，并返回最新近 7 天统计 |
 | `GET /folio/api/stats?range=7d\|30d\|all` | 获取阅读统计 | 返回按日分布、年度目标、已读书籍数与累计时长 |
 | `PUT /folio/api/settings/goal` | 设置年度目标 | 更新 `kv_settings` 中的 `annual_goal`（1–365 本） |
@@ -51,5 +51,5 @@
 | `GET /folio/api/uploads` | 查询未完成上传 | 返回服务端持久偏移 `uploadedOffset` |
 | `POST /folio/api/uploads` | 初始化上传 | 校验完整 `sha256`、`filename` 与 `totalSize`；若书库已存在同字节原件直接返回既有书籍 |
 | `PATCH /folio/api/uploads/{id}` | 上传分片 | 单片上限 32 MiB，落盘 `fsync` 后返回最新权威偏移 |
-| `POST /folio/api/uploads/{id}/complete` | 提交入库 / 原地替换 | 校验总大小与服务端 SHA-256，移入 `originals/` 并完成元数据、封面与章节/FTS5 索引构建；可选 JSON 请求体传入 `replaceBookId`、`preserveCustomCover`、`preserveTags` 以原地升级既有书籍原件（保留 `book_id`、书架状态、阅读进度、书签、划线与阅读时长统计，并清理无其他引用的旧原件与旧封面） |
+| `POST /folio/api/uploads/{id}/complete` | 提交入库 / 原地替换 | 校验总大小与服务端 SHA-256，移入 `originals/` 并同步写入元数据、封面与章节文本；中小体量书籍同步构建 FTS5 索引，大体积书籍（章节文本 `> 512 KiB`）立即入库并由后台队列分批构建 FTS5 索引（`indexStatus='indexing' -> 'ready'`）；可选 JSON 请求体传入 `replaceBookId`、`preserveCustomCover`、`preserveTags` 以原地升级既有书籍原件（保留 `book_id`、书架状态、阅读进度、书签、划线与阅读时长统计，并清理无其他引用的旧原件与旧封面） |
 | `DELETE /folio/api/uploads/{id}` | 丢弃未完成上传 | 清理暂存分片与上传记录，不影响已入库原件 |

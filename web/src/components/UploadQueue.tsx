@@ -65,10 +65,11 @@ export const UploadQueue: React.FC<UploadQueueProps> = ({ tasks, onDismiss, onOp
             <div style={{ color: 'var(--ui-text-secondary)', margin: '4px 0 6px', display: 'flex', justifyContent: 'space-between' }}>
               <span>{formatBytes(t.sizeBytes)}</span>
               <span>
+                {t.stage === 'queued' && <span>排队等待</span>}
                 {(t.stage === 'hashing' || t.stage === 'uploading' || t.stage === 'indexing') && (
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                     <Loader2 size={11} className="spin-icon" />
-                    {t.stage === 'hashing' ? '校验文件内容' : t.stage === 'uploading' ? '分片上传中' : '解析与建立索引'}
+                    {t.stage === 'hashing' ? '校验文件内容' : t.stage === 'uploading' ? '分片上传中' : '解析与入库'}
                   </span>
                 )}
                 {t.stage === 'done' && (

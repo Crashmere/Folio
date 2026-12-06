@@ -19,6 +19,7 @@
 | `^~ /folio/` | 继承 ServerPortal 认证；`client_max_body_size 2m;` | 常规接口与前端静态资源 |
 | `~ ^/folio/(?:favicon\.ico\|favicon\.svg\|apple-touch-icon\.png)$` | 仅放行匿名 `GET`/`HEAD` | 满足桌面与 iPhone 主屏幕图标合规 |
 | `~ "^/folio/api/uploads/u_[0-9a-f]{32}$"` | `client_max_body_size 33m; proxy_request_buffering off;` | 32 MiB 分片直传，读写超时 `660s` |
+| `~ "^/folio/api/uploads/u_[0-9a-f]{32}/complete$"` | `client_max_body_size 2m;` | 大体积电子书校验、解析与提交入库，读写超时 `660s` |
 | `~ "^/folio/api/books/b_[0-9a-f]{32}/cover$"` | `client_max_body_size 20m; proxy_request_buffering off;` | 封面上传直传，读写超时 `120s` |
 | `~ "^/folio/api/books/b_[0-9a-f]{32}/(?:file\|download)$"` | `proxy_buffering off;` | 保证 `Range` 分片流式直出与大文件下载 |
 

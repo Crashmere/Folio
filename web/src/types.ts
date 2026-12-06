@@ -129,7 +129,7 @@ export interface UploadTask {
   filename: string;
   sizeBytes: number;
   progress: number;
-  stage: 'hashing' | 'uploading' | 'indexing' | 'done' | 'duplicate' | 'error';
+  stage: 'queued' | 'hashing' | 'uploading' | 'indexing' | 'done' | 'duplicate' | 'error';
   bookId?: string;
   error?: string;
 }

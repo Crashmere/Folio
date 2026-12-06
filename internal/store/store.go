@@ -10,11 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -25,6 +27,11 @@ import (
 const (
 	MaxChunkBytes = 32 << 20 // 32 MiB
 	MaxBookBytes  = 2 << 30  // 2 GiB
+
+	syncFTSMaxBytes       = 512 << 10 // <= 512 KiB chapter text: index synchronously in upload tx
+	ftsBatchMaxChapters   = 25
+	ftsBatchMaxBytes      = 150 << 10 // ~150 KiB (~50k CJK chars) per mini-tx (~100-200ms)
+	ftsBatchYieldDuration = 15 * time.Millisecond
 )
 
 var validFormats = map[string]bool{
@@ -43,9 +50,21 @@ type Store struct {
 	db      *sql.DB
 	dataDir string
 	prefix  string
+
+	bgCtx      context.Context
+	bgCancel   context.CancelFunc
+	bgDone     chan struct{}
+	indexMu    sync.Mutex
+	indexQueue []string
+	indexSet   map[string]struct{}
+	indexWake  chan struct{}
 }
 
 func Open(dataDir, prefix string) (*Store, error) {
+	return openStore(dataDir, prefix, true)
+}
+
+func openStore(dataDir, prefix string, startIndexer bool) (*Store, error) {
 	if dataDir == "" {
 		return nil, fmt.Errorf("data directory is required")
 	}
@@ -72,10 +91,21 @@ func Open(dataDir, prefix string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	if startIndexer {
+		s.bgCtx, s.bgCancel = context.WithCancel(context.Background())
+		s.bgDone = make(chan struct{})
+		s.indexSet = make(map[string]struct{})
+		s.indexWake = make(chan struct{}, 1)
+		go s.runFTSIndexer()
+	}
 	return s, nil
 }
 
 func (s *Store) Close() error {
+	if s.bgCancel != nil {
+		s.bgCancel()
+		<-s.bgDone
+	}
 	if s.db != nil {
 		return s.db.Close()
 	}
@@ -92,7 +122,7 @@ func (s *Store) Ping(ctx context.Context) error {
 }
 
 func Check(ctx context.Context, dataDir string) (map[string]any, error) {
-	st, err := Open(dataDir, "/folio/")
+	st, err := openStore(dataDir, "/folio/", false)
 	if err != nil {
 		return nil, err
 	}
@@ -644,9 +674,18 @@ func (s *Store) scanBookRow(sc rowScanner, tagMap map[string][]string, secMap ma
 	return b, nil
 }
 
+type sqlQueryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
 func (s *Store) GetBook(ctx context.Context, id string) (*Book, error) {
+	return s.getBookWith(ctx, s.db, id)
+}
+
+func (s *Store) getBookWith(ctx context.Context, q sqlQueryer, id string) (*Book, error) {
 	var tags []string
-	tRows, err := s.db.QueryContext(ctx, `
+	tRows, err := q.QueryContext(ctx, `
 		SELECT t.name FROM book_tags bt JOIN tags t ON t.id = bt.tag_id
 		WHERE bt.book_id = ? ORDER BY t.name ASC`, id)
 	if err != nil {
@@ -660,12 +699,16 @@ func (s *Store) GetBook(ctx context.Context, id string) (*Book, error) {
 		}
 		tags = append(tags, n)
 	}
+	if err := tRows.Err(); err != nil {
+		tRows.Close()
+		return nil, err
+	}
 	tRows.Close()
 
 	var secs int
-	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(active_seconds), 0) FROM reading_sessions WHERE book_id = ?`, id).Scan(&secs)
+	_ = q.QueryRowContext(ctx, `SELECT COALESCE(SUM(active_seconds), 0) FROM reading_sessions WHERE book_id = ?`, id).Scan(&secs)
 
-	row := s.db.QueryRowContext(ctx, `
+	row := q.QueryRowContext(ctx, `
 		SELECT
 			b.id, b.sha256, b.format, b.original_filename, b.file_size,
 			b.title, b.author, b.series, b.series_index, b.publisher, b.published_date,
@@ -1296,21 +1339,22 @@ func (s *Store) DeleteHighlight(ctx context.Context, bookID, highlightID string)
 	return nil
 }
 
-// Full-text search inside a book: FTS5 trigram for >= 3 runes, LIKE fallback for 1-2 runes.
+// Full-text search inside a book: FTS5 trigram for >= 3 runes when index_status='ready',
+// with transparent LIKE fallback on book_chapters for short queries (< 3 runes) or while indexing.
 func (s *Store) SearchBook(ctx context.Context, bookID, query string) ([]SearchMatch, error) {
 	q := strings.TrimSpace(query)
 	if q == "" {
 		return []SearchMatch{}, nil
 	}
-	var exists int
-	if err := s.db.QueryRowContext(ctx, `SELECT 1 FROM books WHERE id = ?`, bookID).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+	var indexStatus string
+	if err := s.db.QueryRowContext(ctx, `SELECT index_status FROM books WHERE id = ?`, bookID).Scan(&indexStatus); errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	} else if err != nil {
 		return nil, err
 	}
 
 	matches := make([]SearchMatch, 0)
-	if utf8.RuneCountInString(q) >= 3 {
+	if indexStatus == "ready" && utf8.RuneCountInString(q) >= 3 {
 		// Quote query for literal FTS5 phrase matching
 		escaped := `"` + strings.ReplaceAll(q, `"`, `""`) + `"`
 		rows, err := s.db.QueryContext(ctx, `
@@ -1814,9 +1858,27 @@ func (s *Store) CompleteUploadWithOptions(ctx context.Context, id string, opts C
 		}
 	}
 
+	cleanupNewFiles := func() {
+		if createdNewOrig {
+			_ = os.Remove(origDst)
+		}
+		if coverRel != "" {
+			if p := s.CoverFilePath(coverRel); p != "" {
+				_ = os.Remove(p)
+			}
+		}
+	}
+
+	syncFTS := shouldIndexFTSSync(parsed.Chapters)
+	indexStatus := "ready"
+	if !syncFTS {
+		indexStatus = "indexing"
+	}
+
 	now := nowUTC()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
+		cleanupNewFiles()
 		return nil, false, err
 	}
 	defer tx.Rollback()
@@ -1848,35 +1910,48 @@ func (s *Store) CompleteUploadWithOptions(ctx context.Context, id string, opts C
 			title, author, series, series_index, publisher, published_date, language,
 			description, shelf_status, cover_source, cover_path, cover_palette,
 			page_count, word_count, toc_json, index_status, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unread', ?, ?, ?, ?, ?, ?, 'ready', ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unread', ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		bookID, u.SHA256, u.Format, u.Filename, u.TotalSize,
 		parsed.Title, parsed.Author, seriesArg, seriesIdxArg, pubArg, dateArg, langArg,
 		parsed.Description, coverSource, coverPathArg, string(palJSON),
-		parsed.PageCount, parsed.WordCount, tocJSON, now, now,
+		parsed.PageCount, parsed.WordCount, tocJSON, indexStatus, now, now,
 	); err != nil {
+		cleanupNewFiles()
 		return nil, false, err
 	}
 
 	if len(parsed.Tags) > 0 {
 		if err := replaceBookTagsTx(ctx, tx, bookID, parsed.Tags); err != nil {
+			cleanupNewFiles()
 			return nil, false, err
 		}
 	}
 
-	if err := insertBookChaptersTx(ctx, tx, bookID, parsed.Chapters); err != nil {
+	if err := insertBookChaptersTx(ctx, tx, bookID, parsed.Chapters, syncFTS); err != nil {
+		cleanupNewFiles()
 		return nil, false, err
 	}
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM uploads WHERE id = ?`, u.ID); err != nil {
-		return nil, false, err
-	}
-	if err := tx.Commit(); err != nil {
+		cleanupNewFiles()
 		return nil, false, err
 	}
 
-	bk, err := s.GetBook(ctx, bookID)
-	return bk, false, err
+	bk, err := s.getBookWith(ctx, tx, bookID)
+	if err != nil {
+		cleanupNewFiles()
+		return nil, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		cleanupNewFiles()
+		return nil, false, err
+	}
+
+	if !syncFTS {
+		s.enqueueFTSIndex(bookID)
+	}
+	return bk, false, nil
 }
 
 func (s *Store) completeReplaceUpload(ctx context.Context, u Upload, partPath, replaceID string, opts CompleteUploadOptions) (*Book, bool, error) {
@@ -2013,6 +2088,12 @@ func (s *Store) completeReplaceUpload(ctx context.Context, u Upload, partPath, r
 		coverPathArg = newCoverRel
 	}
 
+	syncFTS := shouldIndexFTSSync(parsed.Chapters)
+	indexStatus := "ready"
+	if !syncFTS {
+		indexStatus = "indexing"
+	}
+
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE books SET
 			sha256 = ?, format = ?, original_filename = ?, file_size = ?,
@@ -2020,14 +2101,14 @@ func (s *Store) completeReplaceUpload(ctx context.Context, u Upload, partPath, r
 			published_date = ?, language = ?, description = ?,
 			cover_source = ?, cover_path = ?, cover_palette = ?,
 			page_count = ?, word_count = ?, toc_json = ?,
-			index_status = 'ready', index_error = NULL, updated_at = ?
+			index_status = ?, index_error = NULL, updated_at = ?
 		WHERE id = ?
 	`,
 		u.SHA256, u.Format, u.Filename, u.TotalSize,
 		parsed.Title, parsed.Author, seriesArg, seriesIdxArg, pubArg,
 		dateArg, langArg, parsed.Description,
 		newCoverSource, coverPathArg, newPalJSON,
-		parsed.PageCount, parsed.WordCount, tocJSON, now, replaceID,
+		parsed.PageCount, parsed.WordCount, tocJSON, indexStatus, now, replaceID,
 	); err != nil {
 		cleanupNewFiles()
 		return nil, false, err
@@ -2049,12 +2130,25 @@ func (s *Store) completeReplaceUpload(ctx context.Context, u Upload, partPath, r
 		cleanupNewFiles()
 		return nil, false, err
 	}
-	if err := insertBookChaptersTx(ctx, tx, replaceID, parsed.Chapters); err != nil {
+	if err := insertBookChaptersTx(ctx, tx, replaceID, parsed.Chapters, syncFTS); err != nil {
 		cleanupNewFiles()
 		return nil, false, err
 	}
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM uploads WHERE id = ?`, u.ID); err != nil {
+		cleanupNewFiles()
+		return nil, false, err
+	}
+
+	oldSHARefs := 1
+	if oldSHA != u.SHA256 {
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM books WHERE sha256 = ?`, oldSHA).Scan(&oldSHARefs); err != nil {
+			oldSHARefs = 1
+		}
+	}
+
+	bk, err := s.getBookWith(ctx, tx, replaceID)
+	if err != nil {
 		cleanupNewFiles()
 		return nil, false, err
 	}
@@ -2064,11 +2158,8 @@ func (s *Store) completeReplaceUpload(ctx context.Context, u Upload, partPath, r
 	}
 
 	// Clean up unreferenced old original and old derived cover after commit
-	if oldSHA != u.SHA256 {
-		var refs int
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM books WHERE sha256 = ?`, oldSHA).Scan(&refs); err == nil && refs == 0 {
-			_ = os.Remove(s.OriginalPath(oldSHA, oldFormat))
-		}
+	if oldSHA != u.SHA256 && oldSHARefs == 0 {
+		_ = os.Remove(s.OriginalPath(oldSHA, oldFormat))
 	}
 	if oldCoverPath.Valid && oldCoverPath.String != "" && oldCoverPath.String != newCoverRel {
 		if p := s.CoverFilePath(oldCoverPath.String); p != "" {
@@ -2076,11 +2167,24 @@ func (s *Store) completeReplaceUpload(ctx context.Context, u Upload, partPath, r
 		}
 	}
 
-	bk, err := s.GetBook(ctx, replaceID)
-	return bk, false, err
+	if !syncFTS {
+		s.enqueueFTSIndex(replaceID)
+	}
+	return bk, false, nil
 }
 
-func insertBookChaptersTx(ctx context.Context, tx *sql.Tx, bookID string, chapters []ingest.ChapterData) error {
+func shouldIndexFTSSync(chapters []ingest.ChapterData) bool {
+	total := 0
+	for _, ch := range chapters {
+		total += len(ch.Title) + len(ch.Content)
+		if total > syncFTSMaxBytes {
+			return false
+		}
+	}
+	return true
+}
+
+func insertBookChaptersTx(ctx context.Context, tx *sql.Tx, bookID string, chapters []ingest.ChapterData, includeFTS bool) error {
 	if len(chapters) == 0 {
 		return nil
 	}
@@ -2089,20 +2193,255 @@ func insertBookChaptersTx(ctx context.Context, tx *sql.Tx, bookID string, chapte
 		return err
 	}
 	defer chStmt.Close()
-	ftsStmt, err := tx.PrepareContext(ctx, `INSERT INTO book_fts (book_id, chapter_index, title, content) VALUES (?, ?, ?, ?)`)
-	if err != nil {
-		return err
+	var ftsStmt *sql.Stmt
+	if includeFTS {
+		ftsStmt, err = tx.PrepareContext(ctx, `INSERT INTO book_fts (book_id, chapter_index, title, content) VALUES (?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer ftsStmt.Close()
 	}
-	defer ftsStmt.Close()
 	for _, ch := range chapters {
 		if _, err := chStmt.ExecContext(ctx, bookID, ch.Index, ch.Title, ch.Content); err != nil {
 			return err
 		}
-		if _, err := ftsStmt.ExecContext(ctx, bookID, ch.Index, ch.Title, ch.Content); err != nil {
-			return err
+		if ftsStmt != nil {
+			if _, err := ftsStmt.ExecContext(ctx, bookID, ch.Index, ch.Title, ch.Content); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
+}
+
+func (s *Store) enqueueFTSIndex(bookID string) {
+	if bookID == "" || s.indexWake == nil {
+		return
+	}
+	s.indexMu.Lock()
+	if _, exists := s.indexSet[bookID]; !exists {
+		s.indexSet[bookID] = struct{}{}
+		s.indexQueue = append(s.indexQueue, bookID)
+	}
+	s.indexMu.Unlock()
+	select {
+	case s.indexWake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Store) popFTSIndex() (string, bool) {
+	s.indexMu.Lock()
+	defer s.indexMu.Unlock()
+	if len(s.indexQueue) == 0 {
+		return "", false
+	}
+	bookID := s.indexQueue[0]
+	s.indexQueue = s.indexQueue[1:]
+	delete(s.indexSet, bookID)
+	return bookID, true
+}
+
+func (s *Store) runFTSIndexer() {
+	defer close(s.bgDone)
+
+	// Recover any books whose background FTS indexing was interrupted before restart.
+	if rows, err := s.db.QueryContext(s.bgCtx, `SELECT id FROM books WHERE index_status IN ('pending', 'indexing') ORDER BY created_at ASC`); err == nil {
+		var pending []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err == nil {
+				pending = append(pending, id)
+			}
+		}
+		rows.Close()
+		for _, id := range pending {
+			s.enqueueFTSIndex(id)
+		}
+	} else if !errors.Is(err, context.Canceled) {
+		log.Printf("background FTS recovery scan error: %v", err)
+	}
+
+	for {
+		bookID, ok := s.popFTSIndex()
+		if !ok {
+			select {
+			case <-s.bgCtx.Done():
+				return
+			case <-s.indexWake:
+				continue
+			}
+		}
+		if s.bgCtx.Err() != nil {
+			return
+		}
+		if err := s.indexBookFTS(s.bgCtx, bookID); err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("background FTS index error for %s: %v", bookID, err)
+		}
+	}
+}
+
+func (s *Store) indexBookFTS(ctx context.Context, bookID string) error {
+	expectedSHA, ok, err := s.prepareBookFTS(ctx, bookID)
+	if err != nil || !ok {
+		return err
+	}
+
+	hasCursor := false
+	lastChapterIdx := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		done, err := s.indexBookFTSBatch(ctx, bookID, expectedSHA, &hasCursor, &lastChapterIdx)
+		if err != nil {
+			if !errors.Is(err, context.Canceled) {
+				markCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_, _ = s.db.ExecContext(markCtx, `
+					UPDATE books SET index_status = 'error', index_error = ?
+					WHERE id = ? AND sha256 = ? AND index_status = 'indexing'
+				`, err.Error(), bookID, expectedSHA)
+				cancel()
+			}
+			return err
+		}
+		if done {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(ftsBatchYieldDuration):
+		}
+	}
+}
+
+func (s *Store) prepareBookFTS(ctx context.Context, bookID string) (string, bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", false, err
+	}
+	defer tx.Rollback()
+
+	var sha, status string
+	err = tx.QueryRowContext(ctx, `SELECT sha256, index_status FROM books WHERE id = ?`, bookID).Scan(&sha, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		_, _ = tx.ExecContext(ctx, `DELETE FROM book_fts WHERE book_id = ?`, bookID)
+		return "", false, tx.Commit()
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if status != "indexing" && status != "pending" {
+		return "", false, nil
+	}
+	if status == "pending" {
+		if _, err := tx.ExecContext(ctx, `UPDATE books SET index_status = 'indexing', index_error = NULL WHERE id = ?`, bookID); err != nil {
+			return "", false, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM book_fts WHERE book_id = ?`, bookID); err != nil {
+		return "", false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", false, err
+	}
+	return sha, true, nil
+}
+
+func (s *Store) indexBookFTSBatch(ctx context.Context, bookID, expectedSHA string, hasCursor *bool, lastChapterIdx *int) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	var sha, status string
+	err = tx.QueryRowContext(ctx, `SELECT sha256, index_status FROM books WHERE id = ?`, bookID).Scan(&sha, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		_, _ = tx.ExecContext(ctx, `DELETE FROM book_fts WHERE book_id = ?`, bookID)
+		return true, tx.Commit()
+	}
+	if err != nil {
+		return false, err
+	}
+	if sha != expectedSHA || status != "indexing" {
+		return true, nil
+	}
+
+	var rows *sql.Rows
+	if !*hasCursor {
+		rows, err = tx.QueryContext(ctx, `
+			SELECT chapter_index, title, content FROM book_chapters
+			WHERE book_id = ? ORDER BY chapter_index ASC LIMIT ?
+		`, bookID, ftsBatchMaxChapters)
+	} else {
+		rows, err = tx.QueryContext(ctx, `
+			SELECT chapter_index, title, content FROM book_chapters
+			WHERE book_id = ? AND chapter_index > ? ORDER BY chapter_index ASC LIMIT ?
+		`, bookID, *lastChapterIdx, ftsBatchMaxChapters)
+	}
+	if err != nil {
+		return false, err
+	}
+
+	type chapterRow struct {
+		index   int
+		title   string
+		content string
+	}
+	fetched := make([]chapterRow, 0, ftsBatchMaxChapters)
+	for rows.Next() {
+		var r chapterRow
+		if err := rows.Scan(&r.index, &r.title, &r.content); err != nil {
+			rows.Close()
+			return false, err
+		}
+		fetched = append(fetched, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return false, err
+	}
+	rows.Close()
+
+	consumed := 0
+	if len(fetched) > 0 {
+		ftsStmt, err := tx.PrepareContext(ctx, `INSERT INTO book_fts (book_id, chapter_index, title, content) VALUES (?, ?, ?, ?)`)
+		if err != nil {
+			return false, err
+		}
+		batchBytes := 0
+		for _, ch := range fetched {
+			chBytes := len(ch.title) + len(ch.content)
+			if consumed > 0 && batchBytes+chBytes > ftsBatchMaxBytes {
+				break
+			}
+			if _, err := ftsStmt.ExecContext(ctx, bookID, ch.index, ch.title, ch.content); err != nil {
+				ftsStmt.Close()
+				return false, err
+			}
+			batchBytes += chBytes
+			consumed++
+			*hasCursor = true
+			*lastChapterIdx = ch.index
+		}
+		ftsStmt.Close()
+	}
+
+	done := len(fetched) == 0 || (consumed == len(fetched) && len(fetched) < ftsBatchMaxChapters)
+	if done {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE books SET index_status = 'ready', index_error = NULL
+			WHERE id = ? AND sha256 = ? AND index_status = 'indexing'
+		`, bookID, expectedSHA); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return done, nil
 }
 
 func (s *Store) CancelUpload(ctx context.Context, id string) error {
