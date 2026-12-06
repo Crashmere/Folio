@@ -101,7 +101,7 @@ export interface ThemeTypographyConfig {
   lineHeight: number;       // 1.00 - 2.20
   letterSpacing: number;    // -6 to 20 (%)
   wordSpacing: number;      // -10 to 30 (%)
-  marginPercent: number;    // -15 to 25 (%)
+  marginPercent: number;    // -15 to 50 (%)
   columns: ColumnSetting;   // 'auto' | 1 | 2
   justifyText: boolean;     // 使文本两端对齐
   scrollMode: boolean;      // 连续滚动视图

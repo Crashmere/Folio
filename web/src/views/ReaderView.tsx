@@ -1005,14 +1005,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     // Default: fill full page width like Apple Books; `页边空白` inside 自定义 controls custom margins
     const gapPct =
       colCount === 2
-        ? Math.max(3.2, Math.min(14, 5.2 + effMarginPct * 0.28))
-        : Math.max(3.5, Math.min(18, 6.0 + effMarginPct * 0.36));
+        ? Math.max(3.2, Math.min(15, 5.2 + effMarginPct * 0.28))
+        : Math.max(3.5, Math.min(20, 6.0 + effMarginPct * 0.36));
 
-    const marginScale = effMarginPct > 0 ? Math.max(0.62, 1 - effMarginPct * 0.012) : 1;
+    const marginScale = effMarginPct > 0 ? Math.max(0.4, 1 - effMarginPct * 0.012) : 1;
     const maxInline =
       colCount === 2
-        ? Math.max(320, Math.floor((width * marginScale) / 2) - 4)
-        : Math.max(480, Math.floor(width * marginScale));
+        ? Math.max(220, Math.floor((width * marginScale) / 2) - 4)
+        : Math.max(240, Math.floor(width * marginScale));
 
     const verticalMargin = width < 640 ? 44 : 52;
 

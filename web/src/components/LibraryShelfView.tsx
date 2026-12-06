@@ -27,6 +27,7 @@ export const LibraryShelfView: React.FC<LibraryShelfViewProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [containerWidth, setContainerWidth] = useState(1040);
   const [inspectedBookId, setInspectedBookId] = useState<string | null>(null);
+  const [mobileSelectedBookId, setMobileSelectedBookId] = useState<string | null>(null);
   const [flippedClusters, setFlippedClusters] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
@@ -78,10 +79,12 @@ export const LibraryShelfView: React.FC<LibraryShelfViewProps> = ({
   };
 
   const handleSpineClick = (book: Book) => {
-    if (isMobile && inspected?.id !== book.id) {
+    if (isMobile && mobileSelectedBookId !== book.id) {
       setInspectedBookId(book.id);
+      setMobileSelectedBookId(book.id);
       return;
     }
+    setMobileSelectedBookId(null);
     onOpenDetail(book.id);
   };
 
@@ -318,7 +321,7 @@ export const LibraryShelfView: React.FC<LibraryShelfViewProps> = ({
                         {item.books.map((b) => {
                           const [bg, accent, fg] = b.coverPalette ?? ['#2f5d50', '#88c9b7', '#faf9f6'];
                           const pct = b.shelfStatus === 'finished' ? 100 : Math.round(b.progressPercent);
-                          const isSelected = inspected?.id === b.id;
+                          const isSelected = isMobile && mobileSelectedBookId === b.id;
                           return (
                             <button
                               key={b.id}

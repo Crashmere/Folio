@@ -378,7 +378,9 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
                       </button>
                     </>
                   )}
-                  {book.publisher ? ` · ${book.publisher}` : ''}
+                  {book.publisher && !/^folio\s*精排(?:典藏)?版$/i.test(book.publisher.trim())
+                    ? ` · ${book.publisher.trim()}`
+                    : ''}
                   {` · ${book.format.toUpperCase()} · ${formatWordCount(book.wordCount)} · ${formatBytes(book.fileSizeBytes)}`}
                 </div>
 

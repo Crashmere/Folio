@@ -198,7 +198,7 @@ export const AppleCustomizeThemeModal: React.FC<AppleCustomizeThemeModalProps> =
 
   const previewPaddingX = useMemo(() => {
     const base = 24;
-    return Math.max(10, Math.min(44, Math.round(base + effMargin * 0.7)));
+    return Math.max(10, Math.min(76, Math.round(base + effMargin * 1.0)));
   }, [effMargin]);
 
   const isFontSubView = subView === 'font' || subView === 'quote-font';
@@ -624,7 +624,7 @@ export const AppleCustomizeThemeModal: React.FC<AppleCustomizeThemeModalProps> =
                     <span className="ab-slider-icon"><IconPageMargin size={18} /></span>
                     <AppleRangeSlider
                       min={-15}
-                      max={25}
+                      max={50}
                       step={1}
                       value={draft.marginPercent}
                       disabled={!draft.customLayoutEnabled}
