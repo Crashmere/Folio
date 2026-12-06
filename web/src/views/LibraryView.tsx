@@ -33,6 +33,7 @@ import { useEscapeHandler } from '../utils/useEscapeHandler';
 interface LibraryViewProps {
   books: Book[];
   isTrashView: boolean;
+  isHiddenMode?: boolean;
   viewMode: LibraryViewMode;
   onChangeViewMode: (mode: LibraryViewMode) => void;
   scope: LibraryScope;
@@ -68,6 +69,7 @@ const SCOPE_OPTIONS: Array<{ value: LibraryScope; label: string }> = [
 export const LibraryView: React.FC<LibraryViewProps> = ({
   books,
   isTrashView,
+  isHiddenMode = false,
   viewMode,
   onChangeViewMode,
   scope,
@@ -551,7 +553,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         </div>
 
         {trashedBooks.length === 0 ? (
-          <div className="lib-empty-box">回收站为空。</div>
+          <div className="lib-empty-box">{isHiddenMode ? '隐藏模式回收站为空。' : '回收站为空。'}</div>
         ) : (
           <div className="book-list">
             {trashedBooks.map((b) => (
@@ -755,7 +757,13 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         </div>
       )}
 
-      {vm.penetratedBooks && scope !== 'flat' ? (
+      {books.filter((b) => !b.trashedAt).length === 0 ? (
+        <div className="lib-empty-box">
+          {isHiddenMode
+            ? '隐藏模式暂无藏书，可拖拽或点击右上角导入，或在普通模式的书籍详情页将书籍设为隐藏。'
+            : '书库暂无藏书，拖拽电子书到窗口或点击右上角导入。'}
+        </div>
+      ) : vm.penetratedBooks && scope !== 'flat' ? (
         viewMode === 'list' ? (
           <LibraryListView
             vm={vm}

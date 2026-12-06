@@ -12,6 +12,18 @@ var (
 	ErrConflict = errors.New("conflict")
 )
 
+const (
+	ScopeNormal = "normal"
+	ScopeHidden = "hidden"
+)
+
+func NormalizeScope(raw string) string {
+	if raw == ScopeHidden {
+		return ScopeHidden
+	}
+	return ScopeNormal
+}
+
 type Book struct {
 	ID                  string           `json:"id"`
 	SHA256              string           `json:"sha256"`
@@ -29,6 +41,7 @@ type Book struct {
 	Description         string           `json:"description"`
 	Tags                []string         `json:"tags"`
 	ShelfStatus         string           `json:"shelfStatus"`
+	Hidden              bool             `json:"hidden"`
 	CoverSource         string           `json:"coverSource"`
 	HasCustomCover      bool             `json:"hasCustomCover"`
 	CoverURL            string           `json:"coverUrl,omitempty"`
@@ -99,6 +112,7 @@ type Upload struct {
 	TotalSize      int64  `json:"totalSize"`
 	UploadedOffset int64  `json:"uploadedOffset"`
 	Status         string `json:"status"`
+	Scope          string `json:"scope"`
 	CreatedAt      string `json:"createdAt"`
 	UpdatedAt      string `json:"updatedAt"`
 }
@@ -153,6 +167,8 @@ type BookPatch struct {
 	Tags             []string
 	HasShelfStatus   bool
 	ShelfStatus      string
+	HasHidden        bool
+	Hidden           bool
 }
 
 type ProgressInput struct {
@@ -196,6 +212,7 @@ type SessionInput struct {
 }
 
 type BookFilter struct {
+	Scope   string
 	Query   string
 	Status  string
 	Format  string

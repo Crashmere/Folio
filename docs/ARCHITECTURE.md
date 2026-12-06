@@ -47,14 +47,14 @@ Folio 采用 **Go 1.24 + 嵌入式 React 19 前端**编译为单个静态 Linux 
 
 | 表名 | 关键字段与约束 | 说明 |
 | --- | --- | --- |
-| `books` | `id TEXT PK`, `sha256 TEXT UNIQUE NOT NULL`, `format TEXT NOT NULL`, `original_filename TEXT NOT NULL`, `file_size INTEGER NOT NULL`, `title TEXT NOT NULL`, `author TEXT NOT NULL`, `series TEXT`, `series_index REAL`, `publisher TEXT`, `published_date TEXT`, `language TEXT`, `description TEXT`, `shelf_status TEXT NOT NULL DEFAULT 'unread'`, `cover_source TEXT NOT NULL DEFAULT 'none'`, `cover_path TEXT`, `page_count INTEGER DEFAULT 0`, `word_count INTEGER DEFAULT 0`, `toc_json TEXT NOT NULL DEFAULT '[]'`, `index_status TEXT NOT NULL DEFAULT 'pending'`, `index_error TEXT`, `trashed_at TEXT`, `created_at TEXT NOT NULL`, `updated_at TEXT NOT NULL` | `format` 限定 `epub`/`pdf`/`mobi`/`azw3`/`txt`/`md`；`shelf_status` 限定 `unread`/`reading`/`finished`/`archived`；`trashed_at` 非空表示在回收站 |
+| `books` | `id TEXT PK`, `sha256 TEXT UNIQUE NOT NULL`, `format TEXT NOT NULL`, `original_filename TEXT NOT NULL`, `file_size INTEGER NOT NULL`, `title TEXT NOT NULL`, `author TEXT NOT NULL`, `series TEXT`, `series_index REAL`, `publisher TEXT`, `published_date TEXT`, `language TEXT`, `description TEXT`, `shelf_status TEXT NOT NULL DEFAULT 'unread'`, `cover_source TEXT NOT NULL DEFAULT 'none'`, `cover_path TEXT`, `page_count INTEGER DEFAULT 0`, `word_count INTEGER DEFAULT 0`, `toc_json TEXT NOT NULL DEFAULT '[]'`, `index_status TEXT NOT NULL DEFAULT 'pending'`, `index_error TEXT`, `hidden INTEGER NOT NULL DEFAULT 0`, `trashed_at TEXT`, `created_at TEXT NOT NULL`, `updated_at TEXT NOT NULL` | `format` 限定 `epub`/`pdf`/`mobi`/`azw3`/`txt`/`md`；`shelf_status` 限定 `unread`/`reading`/`finished`/`archived`；`hidden` 区分普通模式（`0`）与隐藏模式（`1`）；`trashed_at` 非空表示在回收站 |
 | `tags` | `id TEXT PK`, `name TEXT UNIQUE NOT NULL`, `created_at TEXT NOT NULL` | 书库标签 |
 | `book_tags` | `book_id TEXT`, `tag_id TEXT`, `PRIMARY KEY(book_id, tag_id)` | 书籍与标签关联，级联删除 |
 | `reading_progress` | `book_id TEXT PK`, `locator TEXT NOT NULL`, `chapter_index INTEGER DEFAULT 0`, `chapter_title TEXT`, `percent REAL NOT NULL DEFAULT 0`, `device_label TEXT`, `updated_at TEXT NOT NULL` | 每本书一条最新进度（EPUB/MOBI 存 CFI，PDF 存页码与缩放模式，TXT 存章节号与滚动比例） |
 | `bookmarks` | `id TEXT PK`, `book_id TEXT NOT NULL`, `chapter_index INTEGER DEFAULT 0`, `section_page INTEGER`, `page_number INTEGER`, `cfi TEXT`, `locator TEXT NOT NULL`, `chapter_title TEXT`, `excerpt TEXT`, `percent INTEGER DEFAULT 0`, `created_at TEXT NOT NULL` | 书签与位置摘录 |
 | `highlights` | `id TEXT PK`, `book_id TEXT NOT NULL`, `chapter_index INTEGER DEFAULT 0`, `cfi TEXT`, `chapter_title TEXT`, `page_number INTEGER DEFAULT 1`, `text TEXT NOT NULL`, `note TEXT`, `color TEXT NOT NULL DEFAULT 'gold'`, `created_at TEXT NOT NULL`, `updated_at TEXT NOT NULL` | 划线与批注笔记 |
 | `reading_sessions` | `id TEXT PK`, `book_id TEXT NOT NULL`, `started_at TEXT NOT NULL`, `ended_at TEXT NOT NULL`, `active_seconds INTEGER NOT NULL DEFAULT 0`, `completed INTEGER NOT NULL DEFAULT 0`, `updated_at TEXT NOT NULL` | 客户端按会话 UUID 幂等上报阅读时长，防止重复累加 |
-| `uploads` | `id TEXT PK`, `sha256 TEXT NOT NULL`, `filename TEXT NOT NULL`, `format TEXT NOT NULL`, `total_size INTEGER NOT NULL`, `uploaded_offset INTEGER NOT NULL DEFAULT 0`, `status TEXT NOT NULL DEFAULT 'uploading'`, `created_at TEXT NOT NULL`, `updated_at TEXT NOT NULL` | 持久化分片上传偏移与校验状态 |
+| `uploads` | `id TEXT PK`, `sha256 TEXT NOT NULL`, `filename TEXT NOT NULL`, `format TEXT NOT NULL`, `total_size INTEGER NOT NULL`, `uploaded_offset INTEGER NOT NULL DEFAULT 0`, `status TEXT NOT NULL DEFAULT 'uploading'`, `scope TEXT NOT NULL DEFAULT 'normal'`, `created_at TEXT NOT NULL`, `updated_at TEXT NOT NULL` | 持久化分片上传偏移、校验状态与目标可见性模式 |
 | `kv_settings` | `key TEXT PK`, `value TEXT NOT NULL`, `updated_at TEXT NOT NULL` | 全局设置（如年度阅读目标 `annual_goal`） |
 
 ### 4.2 章节内容与全文检索
@@ -77,6 +77,7 @@ Folio 采用 **Go 1.24 + 嵌入式 React 19 前端**编译为单个静态 Linux 
 3. **页面连续性**：切换书籍、翻章、增删书签、编辑元数据与同步进度均在单页内原地更新状态，避免整页重载或骨架屏闪烁。
 4. **导航隔离**：应用内不提供任何返回 ServerPortal 的按钮或链接。
 5. **页面 URL**：书房为 `/folio/`，全部藏书、阅读统计和回收站分别为 `/folio/library`、`/folio/stats` 和 `/folio/trash`，书籍详情为 `/folio/books/<书籍 ID>`。系列合集已并入 `/folio/library`，支持 `grid`（函套叠册 × 行间书槽）/ `shelf`（实体书脊 × 封面展台）/ `list`（折叠分组 / 单册平铺）三视图及 `scope`、`series`、`q`、`tag`、`status`、`format`、`sort` 查询参数恢复；旧链接 `/folio/series` 与 `/folio/series?name=...` 自动归并到 `/folio/library` 并定位展开对应合集。阅读器沿用全屏覆盖层，打开和关闭时保留底层页面 URL。
+6. **隐藏模式**：前端仅在内存维护 `normal` / `hidden` 可见性作用域（不写入 URL 与 `localStorage`，刷新固定回归普通模式）。可通过全局 1.5 秒内双击 `q`（兼容阅读器 `foliate-js` iframe）、桌面端长按侧栏 `Folio` 品牌 800ms（展开与收起态均可用）或移动端长按底部导航「书房」800ms 切换；进入后顶部展示「隐藏模式」横幅并完全隔离书库列表、搜索、计数、书签、划线、回收站、阅读统计与未完成上传。单书隐藏在书籍详情页操作；上传沿用全局 SHA-256 去重且不改写既有书籍的 `hidden` 或回收站状态。
 
 ---
 

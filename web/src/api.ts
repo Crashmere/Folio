@@ -7,11 +7,22 @@ import type {
   Highlight,
   HighlightColor,
   ShelfStatus,
+  VisibilityScope,
 } from './types';
 
 const API_BASE = '/folio/api';
 const CHUNK_SIZE = 16 * 1024 * 1024; // 16 MiB (<= 32 MiB server limit)
 const SUPPORTED_FORMATS = new Set<BookFormat>(['epub', 'pdf', 'mobi', 'azw3', 'txt', 'md']);
+
+export class ApiError extends Error {
+  constructor(message: string, public status: number) {
+    super(message);
+  }
+}
+
+function scoped(path: string, scope: VisibilityScope): string {
+  return `${path}${path.includes('?') ? '&' : '?'}scope=${scope}`;
+}
 
 export interface LibraryPayload {
   books: Book[];
@@ -40,13 +51,18 @@ async function requestJSON<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       // Ignore non-JSON error bodies
     }
-    throw new Error(message);
+    throw new ApiError(message, res.status);
   }
   return (await res.json()) as T;
 }
 
-export function fetchLibrary(): Promise<LibraryPayload> {
-  return requestJSON<LibraryPayload>('/library');
+export function fetchLibrary(scope: VisibilityScope = 'normal', signal?: AbortSignal): Promise<LibraryPayload> {
+  return requestJSON<LibraryPayload>(scoped('/library', scope), { signal });
+}
+
+export async function fetchBook(bookId: string, scope: VisibilityScope = 'normal'): Promise<Book> {
+  const data = await requestJSON<{ book: Book }>(scoped(`/books/${encodeURIComponent(bookId)}`, scope));
+  return data.book;
 }
 
 export async function fetchBookChapters(bookId: string): Promise<Chapter[]> {
@@ -64,42 +80,51 @@ export interface BookUpdatePayload {
   description?: string;
   tags?: string[];
   shelfStatus?: ShelfStatus;
+  hidden?: boolean;
 }
 
-export async function patchBookApi(bookId: string, patch: BookUpdatePayload): Promise<Book> {
-  const data = await requestJSON<{ book: Book }>(`/books/${encodeURIComponent(bookId)}`, {
+export async function patchBookApi(
+  bookId: string,
+  patch: BookUpdatePayload,
+  scope: VisibilityScope = 'normal'
+): Promise<Book> {
+  const data = await requestJSON<{ book: Book }>(scoped(`/books/${encodeURIComponent(bookId)}`, scope), {
     method: 'PATCH',
     body: JSON.stringify(patch),
   });
   return data.book;
 }
 
-export async function uploadBookCoverApi(bookId: string, file: File): Promise<Book> {
+export async function uploadBookCoverApi(
+  bookId: string,
+  file: File,
+  scope: VisibilityScope = 'normal'
+): Promise<Book> {
   const form = new FormData();
   form.append('cover', file);
-  const data = await requestJSON<{ book: Book }>(`/books/${encodeURIComponent(bookId)}/cover`, {
+  const data = await requestJSON<{ book: Book }>(scoped(`/books/${encodeURIComponent(bookId)}/cover`, scope), {
     method: 'POST',
     body: form,
   });
   return data.book;
 }
 
-export async function trashBookApi(bookId: string): Promise<Book> {
-  const data = await requestJSON<{ book: Book }>(`/books/${encodeURIComponent(bookId)}`, {
+export async function trashBookApi(bookId: string, scope: VisibilityScope = 'normal'): Promise<Book> {
+  const data = await requestJSON<{ book: Book }>(scoped(`/books/${encodeURIComponent(bookId)}`, scope), {
     method: 'DELETE',
   });
   return data.book;
 }
 
-export async function restoreBookApi(bookId: string): Promise<Book> {
-  const data = await requestJSON<{ book: Book }>(`/books/${encodeURIComponent(bookId)}/restore`, {
+export async function restoreBookApi(bookId: string, scope: VisibilityScope = 'normal'): Promise<Book> {
+  const data = await requestJSON<{ book: Book }>(scoped(`/books/${encodeURIComponent(bookId)}/restore`, scope), {
     method: 'POST',
   });
   return data.book;
 }
 
-export async function purgeBookApi(bookId: string): Promise<void> {
-  await requestJSON<{ purged: number }>('/books/purge', {
+export async function purgeBookApi(bookId: string, scope: VisibilityScope = 'normal'): Promise<void> {
+  await requestJSON<{ purged: number }>(scoped('/books/purge', scope), {
     method: 'POST',
     body: JSON.stringify({ ids: [bookId] }),
   });
@@ -210,18 +235,24 @@ export async function deleteHighlightApi(bookId: string, highlightId: string): P
   );
 }
 
-export async function recordReadingSessionApi(payload: {
-  id: string;
-  bookId: string;
-  startedAt: string;
-  endedAt: string;
-  activeSeconds: number;
-  completed?: boolean;
-}): Promise<DailyStat[]> {
-  const data = await requestJSON<{ ok: boolean; dailyStats?: DailyStat[] }>('/stats/sessions', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
+export async function recordReadingSessionApi(
+  payload: {
+    id: string;
+    bookId: string;
+    startedAt: string;
+    endedAt: string;
+    activeSeconds: number;
+    completed?: boolean;
+  },
+  scope: VisibilityScope = 'normal'
+): Promise<DailyStat[]> {
+  const data = await requestJSON<{ ok: boolean; dailyStats?: DailyStat[] }>(
+    scoped('/stats/sessions', scope),
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
   return data.dailyStats ?? [];
 }
 
@@ -245,8 +276,9 @@ async function computeFileSHA256(file: File): Promise<string> {
 
 export async function uploadBookChunked(
   file: File,
+  scope: VisibilityScope,
   onProgress: (stage: 'hashing' | 'uploading' | 'indexing', progress: number) => void
-): Promise<{ book: Book; duplicate: boolean }> {
+): Promise<{ book: Book; duplicate: boolean; existingHidden?: boolean; trashed?: boolean }> {
   const dot = file.name.lastIndexOf('.');
   const format = file.name.slice(dot + 1).toLowerCase() as BookFormat;
   if (dot < 0 || !SUPPORTED_FORMATS.has(format)) {
@@ -263,18 +295,26 @@ export async function uploadBookChunked(
   const init = await requestJSON<{
     duplicate: boolean;
     book?: Book;
+    existingHidden?: boolean;
+    trashed?: boolean;
     upload?: { id: string; uploadedOffset: number; totalSize: number };
-  }>('/uploads', {
+  }>(scoped('/uploads', scope), {
     method: 'POST',
     body: JSON.stringify({
       sha256,
       filename: file.name,
       totalSize: file.size,
+      scope,
     }),
   });
 
   if (init.duplicate && init.book) {
-    return { book: init.book, duplicate: true };
+    return {
+      book: init.book,
+      duplicate: true,
+      existingHidden: init.existingHidden ?? init.book.hidden,
+      trashed: init.trashed ?? Boolean(init.book.trashedAt),
+    };
   }
   if (!init.upload) {
     throw new Error('初始化上传失败');
@@ -312,11 +352,21 @@ export async function uploadBookChunked(
   }
 
   onProgress('indexing', 90);
-  const done = await requestJSON<{ book: Book; duplicate: boolean }>(
+  const done = await requestJSON<{
+    book: Book;
+    duplicate: boolean;
+    existingHidden?: boolean;
+    trashed?: boolean;
+  }>(
     `/uploads/${encodeURIComponent(uploadId)}/complete`,
     { method: 'POST' }
   );
-  return { book: done.book, duplicate: done.duplicate };
+  return {
+    book: done.book,
+    duplicate: done.duplicate,
+    existingHidden: done.existingHidden ?? done.book.hidden,
+    trashed: done.trashed ?? Boolean(done.book.trashedAt),
+  };
 }
 
 function detectDeviceLabel(): string {

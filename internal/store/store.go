@@ -182,6 +182,7 @@ func (s *Store) initSchema() error {
 			language TEXT,
 			description TEXT NOT NULL DEFAULT '',
 			shelf_status TEXT NOT NULL DEFAULT 'unread' CHECK(shelf_status IN ('unread','reading','finished','archived')),
+			hidden INTEGER NOT NULL DEFAULT 0,
 			cover_source TEXT NOT NULL DEFAULT 'none' CHECK(cover_source IN ('none','embedded','custom')),
 			cover_path TEXT,
 			cover_palette TEXT NOT NULL DEFAULT '["#3D5A58","#A3B18A","#FAF9F6"]',
@@ -269,6 +270,7 @@ func (s *Store) initSchema() error {
 			total_size INTEGER NOT NULL,
 			uploaded_offset INTEGER NOT NULL DEFAULT 0,
 			status TEXT NOT NULL DEFAULT 'uploading',
+			scope TEXT NOT NULL DEFAULT 'normal',
 			created_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL
 		);`,
@@ -303,7 +305,53 @@ func (s *Store) initSchema() error {
 			return fmt.Errorf("init schema: %w", err)
 		}
 	}
+	// Additive migrations for existing catalogs created before hidden mode.
+	if err := s.ensureColumn("books", "hidden", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("migrate books.hidden: %w", err)
+	}
+	if err := s.ensureColumn("uploads", "scope", "TEXT NOT NULL DEFAULT 'normal'"); err != nil {
+		return fmt.Errorf("migrate uploads.scope: %w", err)
+	}
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_books_hidden ON books(hidden);`); err != nil {
+		return fmt.Errorf("create idx_books_hidden: %w", err)
+	}
 	return nil
+}
+
+func (s *Store) ensureColumn(table, column, def string) error {
+	rows, err := s.db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			return err
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column + ` ` + def)
+	return err
+}
+
+func scopeHiddenFlag(scope string) int {
+	if NormalizeScope(scope) == ScopeHidden {
+		return 1
+	}
+	return 0
 }
 
 func newID(prefix string, nbytes int) string {
@@ -344,21 +392,22 @@ func (s *Store) uploadPartPath(id string) string {
 	return filepath.Join(s.dataDir, "uploads", id+".part")
 }
 
-// Library returns the complete bootstrap payload for Folio's UI in one round-trip.
-func (s *Store) Library(ctx context.Context) (*LibraryResponse, error) {
-	books, err := s.listBooksInternal(ctx, true)
+// Library returns the complete scoped bootstrap payload for Folio's UI in one round-trip.
+func (s *Store) Library(ctx context.Context, scope string) (*LibraryResponse, error) {
+	scope = NormalizeScope(scope)
+	books, err := s.listBooksInternal(ctx, true, scope)
 	if err != nil {
 		return nil, err
 	}
-	bookmarks, err := s.listBookmarksInternal(ctx, "")
+	bookmarks, err := s.listBookmarksInternal(ctx, "", scope)
 	if err != nil {
 		return nil, err
 	}
-	highlights, err := s.listHighlightsInternal(ctx, "")
+	highlights, err := s.listHighlightsInternal(ctx, "", scope)
 	if err != nil {
 		return nil, err
 	}
-	dailyStats, err := s.DailyStats(ctx, 7)
+	dailyStats, err := s.DailyStats(ctx, 7, scope)
 	if err != nil {
 		return nil, err
 	}
@@ -428,7 +477,7 @@ func (s *Store) Library(ctx context.Context) (*LibraryResponse, error) {
 }
 
 func (s *Store) ListBooks(ctx context.Context, filter BookFilter) ([]Book, int, error) {
-	all, err := s.listBooksInternal(ctx, true)
+	all, err := s.listBooksInternal(ctx, true, NormalizeScope(filter.Scope))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -512,15 +561,19 @@ func (s *Store) ListBooks(ctx context.Context, filter BookFilter) ([]Book, int, 
 	return filtered, total, nil
 }
 
-func (s *Store) listBooksInternal(ctx context.Context, includeAll bool) ([]Book, error) {
+func (s *Store) listBooksInternal(ctx context.Context, includeAll bool, scope string) ([]Book, error) {
+	hiddenFlag := scopeHiddenFlag(scope)
+
 	// Tags lookup
 	tagMap := map[string][]string{}
 	tRows, err := s.db.QueryContext(ctx, `
 		SELECT bt.book_id, t.name
 		FROM book_tags bt
 		JOIN tags t ON t.id = bt.tag_id
+		JOIN books b ON b.id = bt.book_id
+		WHERE b.hidden = ?
 		ORDER BY t.name ASC
-	`)
+	`, hiddenFlag)
 	if err != nil {
 		return nil, err
 	}
@@ -536,7 +589,13 @@ func (s *Store) listBooksInternal(ctx context.Context, includeAll bool) ([]Book,
 
 	// Reading seconds lookup
 	secMap := map[string]int{}
-	sRows, err := s.db.QueryContext(ctx, `SELECT book_id, COALESCE(SUM(active_seconds), 0) FROM reading_sessions GROUP BY book_id`)
+	sRows, err := s.db.QueryContext(ctx, `
+		SELECT rs.book_id, COALESCE(SUM(rs.active_seconds), 0)
+		FROM reading_sessions rs
+		JOIN books b ON b.id = rs.book_id
+		WHERE b.hidden = ?
+		GROUP BY rs.book_id
+	`, hiddenFlag)
 	if err != nil {
 		return nil, err
 	}
@@ -555,16 +614,17 @@ func (s *Store) listBooksInternal(ctx context.Context, includeAll bool) ([]Book,
 		SELECT
 			b.id, b.sha256, b.format, b.original_filename, b.file_size,
 			b.title, b.author, b.series, b.series_index, b.publisher, b.published_date,
-			b.language, b.description, b.shelf_status, b.cover_source, b.cover_path,
+			b.language, b.description, b.shelf_status, b.hidden, b.cover_source, b.cover_path,
 			b.cover_palette, b.page_count, b.word_count, b.toc_json, b.index_status,
 			b.trashed_at, b.created_at, b.updated_at,
 			COALESCE(rp.locator, ''), COALESCE(rp.chapter_index, 0), COALESCE(rp.chapter_title, ''),
 			COALESCE(rp.percent, 0), COALESCE(rp.updated_at, '')
 		FROM books b
 		LEFT JOIN reading_progress rp ON rp.book_id = b.id
+		WHERE b.hidden = ?
 		ORDER BY b.created_at DESC
 	`
-	rows, err := s.db.QueryContext(ctx, query)
+	rows, err := s.db.QueryContext(ctx, query, hiddenFlag)
 	if err != nil {
 		return nil, err
 	}
@@ -590,6 +650,7 @@ type rowScanner interface {
 func (s *Store) scanBookRow(sc rowScanner, tagMap map[string][]string, secMap map[string]int) (Book, error) {
 	var (
 		b            Book
+		hiddenInt    int
 		series       sql.NullString
 		seriesIdx    sql.NullFloat64
 		publisher    sql.NullString
@@ -608,7 +669,7 @@ func (s *Store) scanBookRow(sc rowScanner, tagMap map[string][]string, secMap ma
 	err := sc.Scan(
 		&b.ID, &b.SHA256, &b.Format, &b.OriginalFilename, &b.FileSizeBytes,
 		&b.Title, &b.Author, &series, &seriesIdx, &publisher, &pubDate,
-		&lang, &b.Description, &b.ShelfStatus, &b.CoverSource, &coverPath,
+		&lang, &b.Description, &b.ShelfStatus, &hiddenInt, &b.CoverSource, &coverPath,
 		&paletteJSON, &b.PageCount, &b.WordCount, &tocJSON, &b.IndexStatus,
 		&trashedAt, &b.AddedAt, &b.UpdatedAt,
 		&rpLocator, &rpChapIdx, &rpChapTitle, &rpPercent, &rpUpdatedAt,
@@ -616,6 +677,7 @@ func (s *Store) scanBookRow(sc rowScanner, tagMap map[string][]string, secMap ma
 	if err != nil {
 		return Book{}, err
 	}
+	b.Hidden = hiddenInt != 0
 	b.TitlePinyin = spellBookTitle(b.Title)
 	if series.Valid {
 		b.Series = series.String
@@ -680,10 +742,14 @@ type sqlQueryer interface {
 }
 
 func (s *Store) GetBook(ctx context.Context, id string) (*Book, error) {
-	return s.getBookWith(ctx, s.db, id)
+	return s.getBookWith(ctx, s.db, id, "")
 }
 
-func (s *Store) getBookWith(ctx context.Context, q sqlQueryer, id string) (*Book, error) {
+func (s *Store) GetBookScoped(ctx context.Context, id, scope string) (*Book, error) {
+	return s.getBookWith(ctx, s.db, id, NormalizeScope(scope))
+}
+
+func (s *Store) getBookWith(ctx context.Context, q sqlQueryer, id, scope string) (*Book, error) {
 	var tags []string
 	tRows, err := q.QueryContext(ctx, `
 		SELECT t.name FROM book_tags bt JOIN tags t ON t.id = bt.tag_id
@@ -708,19 +774,24 @@ func (s *Store) getBookWith(ctx context.Context, q sqlQueryer, id string) (*Book
 	var secs int
 	_ = q.QueryRowContext(ctx, `SELECT COALESCE(SUM(active_seconds), 0) FROM reading_sessions WHERE book_id = ?`, id).Scan(&secs)
 
-	row := q.QueryRowContext(ctx, `
+	query := `
 		SELECT
 			b.id, b.sha256, b.format, b.original_filename, b.file_size,
 			b.title, b.author, b.series, b.series_index, b.publisher, b.published_date,
-			b.language, b.description, b.shelf_status, b.cover_source, b.cover_path,
+			b.language, b.description, b.shelf_status, b.hidden, b.cover_source, b.cover_path,
 			b.cover_palette, b.page_count, b.word_count, b.toc_json, b.index_status,
 			b.trashed_at, b.created_at, b.updated_at,
 			COALESCE(rp.locator, ''), COALESCE(rp.chapter_index, 0), COALESCE(rp.chapter_title, ''),
 			COALESCE(rp.percent, 0), COALESCE(rp.updated_at, '')
 		FROM books b
 		LEFT JOIN reading_progress rp ON rp.book_id = b.id
-		WHERE b.id = ?
-	`, id)
+		WHERE b.id = ?`
+	args := []any{id}
+	if scope != "" {
+		query += ` AND b.hidden = ?`
+		args = append(args, scopeHiddenFlag(scope))
+	}
+	row := q.QueryRowContext(ctx, query, args...)
 	bk, err := s.scanBookRow(row, map[string][]string{id: tags}, map[string]int{id: secs})
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -744,7 +815,7 @@ func (s *Store) GetBookFileMeta(ctx context.Context, id string) (sha, format, or
 	return sha, format, origName, coverRel, err
 }
 
-func (s *Store) PatchBook(ctx context.Context, id string, patch BookPatch) (*Book, error) {
+func (s *Store) PatchBook(ctx context.Context, id, scope string, patch BookPatch) (*Book, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -752,7 +823,7 @@ func (s *Store) PatchBook(ctx context.Context, id string, patch BookPatch) (*Boo
 	defer tx.Rollback()
 
 	var exists int
-	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM books WHERE id = ?`, id).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM books WHERE id = ? AND hidden = ?`, id, scopeHiddenFlag(scope)).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	} else if err != nil {
 		return nil, err
@@ -823,6 +894,14 @@ func (s *Store) PatchBook(ctx context.Context, id string, patch BookPatch) (*Boo
 		sets = append(sets, "shelf_status = ?")
 		args = append(args, patch.ShelfStatus)
 	}
+	if patch.HasHidden {
+		hiddenInt := 0
+		if patch.Hidden {
+			hiddenInt = 1
+		}
+		sets = append(sets, "hidden = ?")
+		args = append(args, hiddenInt)
+	}
 
 	args = append(args, id)
 	if _, err := tx.ExecContext(ctx, "UPDATE books SET "+strings.Join(sets, ", ")+" WHERE id = ?", args...); err != nil {
@@ -864,9 +943,9 @@ func replaceBookTagsTx(ctx context.Context, tx *sql.Tx, bookID string, tags []st
 	return nil
 }
 
-func (s *Store) ReplaceCover(ctx context.Context, id string, rawImage []byte) (*Book, error) {
+func (s *Store) ReplaceCover(ctx context.Context, id, scope string, rawImage []byte) (*Book, error) {
 	var oldCover sql.NullString
-	if err := s.db.QueryRowContext(ctx, `SELECT cover_path FROM books WHERE id = ?`, id).Scan(&oldCover); errors.Is(err, sql.ErrNoRows) {
+	if err := s.db.QueryRowContext(ctx, `SELECT cover_path FROM books WHERE id = ? AND hidden = ?`, id, scopeHiddenFlag(scope)).Scan(&oldCover); errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	} else if err != nil {
 		return nil, err
@@ -899,9 +978,9 @@ func (s *Store) ReplaceCover(ctx context.Context, id string, rawImage []byte) (*
 	return s.GetBook(ctx, id)
 }
 
-func (s *Store) TrashBook(ctx context.Context, id string) (*Book, error) {
+func (s *Store) TrashBook(ctx context.Context, id, scope string) (*Book, error) {
 	now := nowUTC()
-	res, err := s.db.ExecContext(ctx, `UPDATE books SET trashed_at = ?, updated_at = ? WHERE id = ?`, now, now, id)
+	res, err := s.db.ExecContext(ctx, `UPDATE books SET trashed_at = ?, updated_at = ? WHERE id = ? AND hidden = ?`, now, now, id, scopeHiddenFlag(scope))
 	if err != nil {
 		return nil, err
 	}
@@ -911,8 +990,8 @@ func (s *Store) TrashBook(ctx context.Context, id string) (*Book, error) {
 	return s.GetBook(ctx, id)
 }
 
-func (s *Store) RestoreBook(ctx context.Context, id string) (*Book, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE books SET trashed_at = NULL, updated_at = ? WHERE id = ?`, nowUTC(), id)
+func (s *Store) RestoreBook(ctx context.Context, id, scope string) (*Book, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE books SET trashed_at = NULL, updated_at = ? WHERE id = ? AND hidden = ?`, nowUTC(), id, scopeHiddenFlag(scope))
 	if err != nil {
 		return nil, err
 	}
@@ -922,10 +1001,11 @@ func (s *Store) RestoreBook(ctx context.Context, id string) (*Book, error) {
 	return s.GetBook(ctx, id)
 }
 
-func (s *Store) PurgeBooks(ctx context.Context, ids []string) (int, error) {
+func (s *Store) PurgeBooks(ctx context.Context, ids []string, scope string) (int, error) {
 	if len(ids) == 0 {
 		return 0, fmt.Errorf("%w: ids required", ErrInvalid)
 	}
+	hiddenFlag := scopeHiddenFlag(scope)
 	type purgeFile struct {
 		sha, format, coverRel string
 	}
@@ -941,7 +1021,7 @@ func (s *Store) PurgeBooks(ctx context.Context, ids []string) (int, error) {
 	for _, id := range ids {
 		var sha, format string
 		var coverRel, trashedAt sql.NullString
-		err := tx.QueryRowContext(ctx, `SELECT sha256, format, cover_path, trashed_at FROM books WHERE id = ?`, id).
+		err := tx.QueryRowContext(ctx, `SELECT sha256, format, cover_path, trashed_at FROM books WHERE id = ? AND hidden = ?`, id, hiddenFlag).
 			Scan(&sha, &format, &coverRel, &trashedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
@@ -1109,10 +1189,10 @@ func (s *Store) SaveProgress(ctx context.Context, bookID string, in ProgressInpu
 
 // Bookmarks
 func (s *Store) ListBookmarks(ctx context.Context, bookID string) ([]Bookmark, error) {
-	return s.listBookmarksInternal(ctx, bookID)
+	return s.listBookmarksInternal(ctx, bookID, "")
 }
 
-func (s *Store) listBookmarksInternal(ctx context.Context, bookID string) ([]Bookmark, error) {
+func (s *Store) listBookmarksInternal(ctx context.Context, bookID, scope string) ([]Bookmark, error) {
 	var rows *sql.Rows
 	var err error
 	if bookID != "" {
@@ -1121,8 +1201,11 @@ func (s *Store) listBookmarksInternal(ctx context.Context, bookID string) ([]Boo
 			FROM bookmarks WHERE book_id = ? ORDER BY created_at DESC`, bookID)
 	} else {
 		rows, err = s.db.QueryContext(ctx, `
-			SELECT id, book_id, locator, chapter_index, chapter_title, page_number, section_page, excerpt, percent, created_at
-			FROM bookmarks ORDER BY created_at DESC`)
+			SELECT bm.id, bm.book_id, bm.locator, bm.chapter_index, bm.chapter_title, bm.page_number, bm.section_page, bm.excerpt, bm.percent, bm.created_at
+			FROM bookmarks bm
+			JOIN books b ON b.id = bm.book_id
+			WHERE b.hidden = ?
+			ORDER BY bm.created_at DESC`, scopeHiddenFlag(scope))
 	}
 	if err != nil {
 		return nil, err
@@ -1204,10 +1287,10 @@ func (s *Store) DeleteBookmark(ctx context.Context, bookID, bookmarkID string) e
 
 // Highlights
 func (s *Store) ListHighlights(ctx context.Context, bookID string) ([]Highlight, error) {
-	return s.listHighlightsInternal(ctx, bookID)
+	return s.listHighlightsInternal(ctx, bookID, "")
 }
 
-func (s *Store) listHighlightsInternal(ctx context.Context, bookID string) ([]Highlight, error) {
+func (s *Store) listHighlightsInternal(ctx context.Context, bookID, scope string) ([]Highlight, error) {
 	var rows *sql.Rows
 	var err error
 	if bookID != "" {
@@ -1216,8 +1299,11 @@ func (s *Store) listHighlightsInternal(ctx context.Context, bookID string) ([]Hi
 			FROM highlights WHERE book_id = ? ORDER BY created_at DESC`, bookID)
 	} else {
 		rows, err = s.db.QueryContext(ctx, `
-			SELECT id, book_id, chapter_index, cfi, chapter_title, page_number, text, note, color, created_at
-			FROM highlights ORDER BY created_at DESC`)
+			SELECT hl.id, hl.book_id, hl.chapter_index, hl.cfi, hl.chapter_title, hl.page_number, hl.text, hl.note, hl.color, hl.created_at
+			FROM highlights hl
+			JOIN books b ON b.id = hl.book_id
+			WHERE b.hidden = ?
+			ORDER BY hl.created_at DESC`, scopeHiddenFlag(scope))
 	}
 	if err != nil {
 		return nil, err
@@ -1472,10 +1558,11 @@ func (s *Store) RecordSession(ctx context.Context, in SessionInput) error {
 
 var weekdayLabels = [7]string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}
 
-func (s *Store) DailyStats(ctx context.Context, days int) ([]DailyStat, error) {
+func (s *Store) DailyStats(ctx context.Context, days int, scope string) ([]DailyStat, error) {
 	if days <= 0 {
 		days = 7
 	}
+	hiddenFlag := scopeHiddenFlag(scope)
 	loc, err := time.LoadLocation("Asia/Shanghai")
 	if err != nil {
 		loc = time.FixedZone("CST", 8*3600)
@@ -1507,10 +1594,11 @@ func (s *Store) DailyStats(ctx context.Context, days int) ([]DailyStat, error) {
 
 	sinceUTC := startDay.Add(-24 * time.Hour).UTC().Format(time.RFC3339)
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT book_id, ended_at, active_seconds
-		FROM reading_sessions
-		WHERE ended_at >= ?
-	`, sinceUTC)
+		SELECT rs.book_id, rs.ended_at, rs.active_seconds
+		FROM reading_sessions rs
+		JOIN books b ON b.id = rs.book_id
+		WHERE rs.ended_at >= ? AND b.hidden = ?
+	`, sinceUTC, hiddenFlag)
 	if err != nil {
 		return nil, err
 	}
@@ -1578,7 +1666,7 @@ func (s *Store) SetAnnualGoal(ctx context.Context, goal int) error {
 	return err
 }
 
-func (s *Store) StatsSummary(ctx context.Context, rng string) (map[string]any, error) {
+func (s *Store) StatsSummary(ctx context.Context, rng, scope string) (map[string]any, error) {
 	days := 7
 	switch rng {
 	case "30d":
@@ -1586,17 +1674,29 @@ func (s *Store) StatsSummary(ctx context.Context, rng string) (map[string]any, e
 	case "all":
 		days = 90
 	}
-	daily, err := s.DailyStats(ctx, days)
+	hiddenFlag := scopeHiddenFlag(scope)
+	daily, err := s.DailyStats(ctx, days, scope)
 	if err != nil {
 		return nil, err
 	}
 	var totalSeconds int
-	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(active_seconds), 0) FROM reading_sessions`).Scan(&totalSeconds)
+	_ = s.db.QueryRowContext(ctx, `
+		SELECT COALESCE(SUM(rs.active_seconds), 0)
+		FROM reading_sessions rs
+		JOIN books b ON b.id = rs.book_id
+		WHERE b.hidden = ?`, hiddenFlag).Scan(&totalSeconds)
 	var finishedCount int
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM books WHERE trashed_at IS NULL AND shelf_status = 'finished'`).Scan(&finishedCount)
+	_ = s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM books
+		WHERE trashed_at IS NULL AND shelf_status = 'finished' AND hidden = ?`, hiddenFlag).Scan(&finishedCount)
 
 	bookTotals := map[string]int{}
-	rows, err := s.db.QueryContext(ctx, `SELECT book_id, COALESCE(SUM(active_seconds), 0) FROM reading_sessions GROUP BY book_id`)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT rs.book_id, COALESCE(SUM(rs.active_seconds), 0)
+		FROM reading_sessions rs
+		JOIN books b ON b.id = rs.book_id
+		WHERE b.hidden = ?
+		GROUP BY rs.book_id`, hiddenFlag)
 	if err == nil {
 		defer rows.Close()
 		for rows.Next() {
@@ -1618,10 +1718,10 @@ func (s *Store) StatsSummary(ctx context.Context, rng string) (map[string]any, e
 }
 
 // Resumable chunked uploads
-func (s *Store) ListUploads(ctx context.Context) ([]Upload, error) {
+func (s *Store) ListUploads(ctx context.Context, scope string) ([]Upload, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, sha256, filename, format, total_size, uploaded_offset, status, created_at, updated_at
-		FROM uploads WHERE status = 'uploading' ORDER BY created_at DESC`)
+		SELECT id, sha256, filename, format, total_size, uploaded_offset, status, scope, created_at, updated_at
+		FROM uploads WHERE status = 'uploading' AND scope = ? ORDER BY created_at DESC`, NormalizeScope(scope))
 	if err != nil {
 		return nil, err
 	}
@@ -1629,7 +1729,7 @@ func (s *Store) ListUploads(ctx context.Context) ([]Upload, error) {
 	out := make([]Upload, 0)
 	for rows.Next() {
 		var u Upload
-		if err := rows.Scan(&u.ID, &u.SHA256, &u.Filename, &u.Format, &u.TotalSize, &u.UploadedOffset, &u.Status, &u.CreatedAt, &u.UpdatedAt); err != nil {
+		if err := rows.Scan(&u.ID, &u.SHA256, &u.Filename, &u.Format, &u.TotalSize, &u.UploadedOffset, &u.Status, &u.Scope, &u.CreatedAt, &u.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, u)
@@ -1637,7 +1737,8 @@ func (s *Store) ListUploads(ctx context.Context) ([]Upload, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) StartUpload(ctx context.Context, sha, filename string, totalSize int64) (*Upload, *Book, bool, error) {
+func (s *Store) StartUpload(ctx context.Context, sha, filename string, totalSize int64, scope string) (*Upload, *Book, bool, error) {
+	scope = NormalizeScope(scope)
 	sha = strings.ToLower(strings.TrimSpace(sha))
 	if !isValidSHA256(sha) {
 		return nil, nil, false, fmt.Errorf("%w: valid 64-hex sha256 required", ErrInvalid)
@@ -1654,7 +1755,7 @@ func (s *Store) StartUpload(ctx context.Context, sha, filename string, totalSize
 		return nil, nil, false, fmt.Errorf("%w: invalid totalSize", ErrInvalid)
 	}
 
-	// Deduplicate by SHA-256 against existing library
+	// Global SHA-256 deduplication across both scopes without altering existing hidden or trash state
 	var existingID string
 	err := s.db.QueryRowContext(ctx, `SELECT id FROM books WHERE sha256 = ?`, sha).Scan(&existingID)
 	if err == nil {
@@ -1667,13 +1768,13 @@ func (s *Store) StartUpload(ctx context.Context, sha, filename string, totalSize
 		return nil, nil, false, err
 	}
 
-	// Resume existing incomplete upload for same SHA-256 & size if present
+	// Resume existing incomplete upload for same SHA-256 & size if present, preserving its initiating scope
 	var existing Upload
 	err = s.db.QueryRowContext(ctx, `
-		SELECT id, sha256, filename, format, total_size, uploaded_offset, status, created_at, updated_at
+		SELECT id, sha256, filename, format, total_size, uploaded_offset, status, scope, created_at, updated_at
 		FROM uploads WHERE sha256 = ? AND total_size = ? AND status = 'uploading'
 		ORDER BY created_at DESC LIMIT 1`, sha, totalSize).
-		Scan(&existing.ID, &existing.SHA256, &existing.Filename, &existing.Format, &existing.TotalSize, &existing.UploadedOffset, &existing.Status, &existing.CreatedAt, &existing.UpdatedAt)
+		Scan(&existing.ID, &existing.SHA256, &existing.Filename, &existing.Format, &existing.TotalSize, &existing.UploadedOffset, &existing.Status, &existing.Scope, &existing.CreatedAt, &existing.UpdatedAt)
 	if err == nil {
 		partPath := s.uploadPartPath(existing.ID)
 		if st, statErr := os.Stat(partPath); statErr == nil && st.Size() >= existing.UploadedOffset {
@@ -1694,13 +1795,14 @@ func (s *Store) StartUpload(ctx context.Context, sha, filename string, totalSize
 		TotalSize:      totalSize,
 		UploadedOffset: 0,
 		Status:         "uploading",
+		Scope:          scope,
 		CreatedAt:      now,
 		UpdatedAt:      now,
 	}
 	if _, err := s.db.ExecContext(ctx, `
-		INSERT INTO uploads (id, sha256, filename, format, total_size, uploaded_offset, status, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, 0, 'uploading', ?, ?)
-	`, u.ID, u.SHA256, u.Filename, u.Format, u.TotalSize, u.CreatedAt, u.UpdatedAt); err != nil {
+		INSERT INTO uploads (id, sha256, filename, format, total_size, uploaded_offset, status, scope, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, 0, 'uploading', ?, ?, ?)
+	`, u.ID, u.SHA256, u.Filename, u.Format, u.TotalSize, u.Scope, u.CreatedAt, u.UpdatedAt); err != nil {
 		return nil, nil, false, err
 	}
 	f, err := os.OpenFile(s.uploadPartPath(u.ID), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
@@ -1715,9 +1817,9 @@ func (s *Store) StartUpload(ctx context.Context, sha, filename string, totalSize
 func (s *Store) AppendUpload(ctx context.Context, id string, offset int64, body io.Reader) (*Upload, error) {
 	var u Upload
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, sha256, filename, format, total_size, uploaded_offset, status, created_at, updated_at
+		SELECT id, sha256, filename, format, total_size, uploaded_offset, status, scope, created_at, updated_at
 		FROM uploads WHERE id = ?`, id).
-		Scan(&u.ID, &u.SHA256, &u.Filename, &u.Format, &u.TotalSize, &u.UploadedOffset, &u.Status, &u.CreatedAt, &u.UpdatedAt)
+		Scan(&u.ID, &u.SHA256, &u.Filename, &u.Format, &u.TotalSize, &u.UploadedOffset, &u.Status, &u.Scope, &u.CreatedAt, &u.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -1772,9 +1874,9 @@ func (s *Store) CompleteUpload(ctx context.Context, id string) (*Book, bool, err
 func (s *Store) CompleteUploadWithOptions(ctx context.Context, id string, opts CompleteUploadOptions) (*Book, bool, error) {
 	var u Upload
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, sha256, filename, format, total_size, uploaded_offset, status, created_at, updated_at
+		SELECT id, sha256, filename, format, total_size, uploaded_offset, status, scope, created_at, updated_at
 		FROM uploads WHERE id = ?`, id).
-		Scan(&u.ID, &u.SHA256, &u.Filename, &u.Format, &u.TotalSize, &u.UploadedOffset, &u.Status, &u.CreatedAt, &u.UpdatedAt)
+		Scan(&u.ID, &u.SHA256, &u.Filename, &u.Format, &u.TotalSize, &u.UploadedOffset, &u.Status, &u.Scope, &u.CreatedAt, &u.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, ErrNotFound
 	}
@@ -1908,13 +2010,13 @@ func (s *Store) CompleteUploadWithOptions(ctx context.Context, id string, opts C
 		INSERT INTO books (
 			id, sha256, format, original_filename, file_size,
 			title, author, series, series_index, publisher, published_date, language,
-			description, shelf_status, cover_source, cover_path, cover_palette,
+			description, shelf_status, hidden, cover_source, cover_path, cover_palette,
 			page_count, word_count, toc_json, index_status, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unread', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unread', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		bookID, u.SHA256, u.Format, u.Filename, u.TotalSize,
 		parsed.Title, parsed.Author, seriesArg, seriesIdxArg, pubArg, dateArg, langArg,
-		parsed.Description, coverSource, coverPathArg, string(palJSON),
+		parsed.Description, scopeHiddenFlag(u.Scope), coverSource, coverPathArg, string(palJSON),
 		parsed.PageCount, parsed.WordCount, tocJSON, indexStatus, now, now,
 	); err != nil {
 		cleanupNewFiles()
@@ -1938,7 +2040,7 @@ func (s *Store) CompleteUploadWithOptions(ctx context.Context, id string, opts C
 		return nil, false, err
 	}
 
-	bk, err := s.getBookWith(ctx, tx, bookID)
+	bk, err := s.getBookWith(ctx, tx, bookID, "")
 	if err != nil {
 		cleanupNewFiles()
 		return nil, false, err
@@ -2147,7 +2249,7 @@ func (s *Store) completeReplaceUpload(ctx context.Context, u Upload, partPath, r
 		}
 	}
 
-	bk, err := s.getBookWith(ctx, tx, replaceID)
+	bk, err := s.getBookWith(ctx, tx, replaceID, "")
 	if err != nil {
 		cleanupNewFiles()
 		return nil, false, err
@@ -2444,15 +2546,15 @@ func (s *Store) indexBookFTSBatch(ctx context.Context, bookID, expectedSHA strin
 	return done, nil
 }
 
-func (s *Store) CancelUpload(ctx context.Context, id string) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM uploads WHERE id = ?`, id)
+func (s *Store) CancelUpload(ctx context.Context, id, scope string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM uploads WHERE id = ? AND scope = ?`, id, NormalizeScope(scope))
 	if err != nil {
 		return err
 	}
-	_ = os.Remove(s.uploadPartPath(id))
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
 	}
+	_ = os.Remove(s.uploadPartPath(id))
 	return nil
 }
 

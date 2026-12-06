@@ -1,5 +1,6 @@
 export type BookFormat = 'epub' | 'pdf' | 'mobi' | 'azw3' | 'txt' | 'md';
 export type ShelfStatus = 'unread' | 'reading' | 'finished' | 'archived';
+export type VisibilityScope = 'normal' | 'hidden';
 
 // Exact 6 Apple Books themes (macOS Tahoe / Sequoia)
 export type ReaderThemeId = 'original' | 'quiet' | 'paper' | 'bold' | 'calm' | 'focus';
@@ -71,6 +72,7 @@ export interface Book {
   description: string;
   tags: string[];
   shelfStatus: ShelfStatus;
+  hidden: boolean;
   hasCustomCover: boolean;
   coverUrl?: string;
   epubUrl?: string;
@@ -130,7 +132,10 @@ export interface UploadTask {
   sizeBytes: number;
   progress: number;
   stage: 'queued' | 'hashing' | 'uploading' | 'indexing' | 'done' | 'duplicate' | 'error';
+  scope: VisibilityScope;
   bookId?: string;
+  existingHidden?: boolean;
+  trashed?: boolean;
   error?: string;
 }
 

@@ -10,6 +10,8 @@ import {
   Crosshair,
   Download,
   Edit3,
+  Eye,
+  EyeOff,
   ImagePlus,
   Layers,
   Trash2,
@@ -54,6 +56,7 @@ interface MetadataDraft {
   seriesIndex: string;
   description: string;
   tags: string;
+  hidden: boolean;
 }
 
 const TOC_BUCKET_SIZE = 100;
@@ -241,6 +244,7 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
       seriesIndex: book.seriesIndex != null ? String(book.seriesIndex) : '',
       description: book.description,
       tags: book.tags.join(', '),
+      hidden: book.hidden,
     });
   };
 
@@ -258,6 +262,7 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
         .split(/[,，]/)
         .map((t) => t.trim())
         .filter(Boolean),
+      hidden: draft.hidden,
     });
     setDraft(null);
   };
@@ -350,6 +355,14 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
                   onChange={(e) => setDraft({ ...draft, description: e.target.value })}
                   placeholder="简介"
                 />
+                <label className="detail-edit-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={draft.hidden}
+                    onChange={(e) => setDraft({ ...draft, hidden: e.target.checked })}
+                  />
+                  <span>隐藏此书籍（仅在隐藏模式下可见）</span>
+                </label>
                 <div style={{ display: 'flex', gap: 8 }}>
                   <button className="btn btn-primary" onClick={handleSave}>
                     <Check size={14} /> 保存元数据（不改原件）
@@ -361,7 +374,14 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
               </div>
             ) : (
               <>
-                <h1 className="detail-title">{book.title}</h1>
+                <h1 className="detail-title">
+                  {book.title}
+                  {book.hidden && (
+                    <span className="detail-hidden-badge">
+                      <EyeOff size={12} /> 隐藏
+                    </span>
+                  )}
+                </h1>
                 <div className="detail-sub">
                   <span>{book.author}</span>
                   {book.series && (
@@ -439,6 +459,12 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
                   >
                     <Download size={15} /> 下载原件
                   </a>
+                  <button
+                    className="btn btn-secondary"
+                    onClick={() => onUpdateBook(book.id, { hidden: !book.hidden })}
+                  >
+                    {book.hidden ? <><Eye size={15} /> 取消隐藏</> : <><EyeOff size={15} /> 隐藏书籍</>}
+                  </button>
                   <button className="btn btn-secondary" style={{ color: 'var(--ui-danger)' }} onClick={() => onTrashBook(book.id)}>
                     <Trash2 size={15} /> 移入回收站
                   </button>

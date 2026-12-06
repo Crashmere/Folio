@@ -257,8 +257,12 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "version": s.cfg.Version})
 }
 
+func requestScope(r *http.Request) string {
+	return store.NormalizeScope(r.URL.Query().Get("scope"))
+}
+
 func (s *Server) library(w http.ResponseWriter, r *http.Request) {
-	lib, err := s.store.Library(r.Context())
+	lib, err := s.store.Library(r.Context(), requestScope(r))
 	if err != nil {
 		apiError(w, err)
 		return
@@ -271,6 +275,7 @@ func (s *Server) listBooks(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	offset, _ := strconv.Atoi(q.Get("offset"))
 	books, total, err := s.store.ListBooks(r.Context(), store.BookFilter{
+		Scope:   requestScope(r),
 		Query:   q.Get("q"),
 		Status:  q.Get("status"),
 		Format:  q.Get("format"),
@@ -290,7 +295,7 @@ func (s *Server) listBooks(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) getBook(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	bk, err := s.store.GetBook(r.Context(), id)
+	bk, err := s.store.GetBookScoped(r.Context(), id, requestScope(r))
 	if err != nil {
 		apiError(w, err)
 		return
@@ -398,8 +403,15 @@ func (s *Server) patchBook(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if v, ok := raw["hidden"]; ok {
+		patch.HasHidden = true
+		if err := json.Unmarshal(v, &patch.Hidden); err != nil {
+			apiError(w, store.ErrInvalid)
+			return
+		}
+	}
 
-	bk, err := s.store.PatchBook(r.Context(), r.PathValue("id"), patch)
+	bk, err := s.store.PatchBook(r.Context(), r.PathValue("id"), requestScope(r), patch)
 	if err != nil {
 		apiError(w, err)
 		return
@@ -438,7 +450,7 @@ func (s *Server) replaceCover(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	bk, err := s.store.ReplaceCover(r.Context(), r.PathValue("id"), imgBytes)
+	bk, err := s.store.ReplaceCover(r.Context(), r.PathValue("id"), requestScope(r), imgBytes)
 	if err != nil {
 		apiError(w, err)
 		return
@@ -447,7 +459,7 @@ func (s *Server) replaceCover(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) trashBook(w http.ResponseWriter, r *http.Request) {
-	bk, err := s.store.TrashBook(r.Context(), r.PathValue("id"))
+	bk, err := s.store.TrashBook(r.Context(), r.PathValue("id"), requestScope(r))
 	if err != nil {
 		apiError(w, err)
 		return
@@ -456,7 +468,7 @@ func (s *Server) trashBook(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) restoreBook(w http.ResponseWriter, r *http.Request) {
-	bk, err := s.store.RestoreBook(r.Context(), r.PathValue("id"))
+	bk, err := s.store.RestoreBook(r.Context(), r.PathValue("id"), requestScope(r))
 	if err != nil {
 		apiError(w, err)
 		return
@@ -477,7 +489,7 @@ func (s *Server) purgeBooks(w http.ResponseWriter, r *http.Request) {
 	if in.ID != "" {
 		ids = append(ids, in.ID)
 	}
-	n, err := s.store.PurgeBooks(r.Context(), ids)
+	n, err := s.store.PurgeBooks(r.Context(), ids, requestScope(r))
 	if err != nil {
 		apiError(w, err)
 		return
@@ -707,7 +719,7 @@ func (s *Server) recordSession(w http.ResponseWriter, r *http.Request) {
 		apiError(w, err)
 		return
 	}
-	daily, _ := s.store.DailyStats(r.Context(), 7)
+	daily, _ := s.store.DailyStats(r.Context(), 7, requestScope(r))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "dailyStats": daily})
 }
 
@@ -716,7 +728,7 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	if rng == "" {
 		rng = "7d"
 	}
-	out, err := s.store.StatsSummary(r.Context(), rng)
+	out, err := s.store.StatsSummary(r.Context(), rng, requestScope(r))
 	if err != nil {
 		apiError(w, err)
 		return
@@ -740,7 +752,7 @@ func (s *Server) saveGoal(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) listUploads(w http.ResponseWriter, r *http.Request) {
-	uploads, err := s.store.ListUploads(r.Context())
+	uploads, err := s.store.ListUploads(r.Context(), requestScope(r))
 	if err != nil {
 		apiError(w, err)
 		return
@@ -753,18 +765,28 @@ func (s *Server) startUpload(w http.ResponseWriter, r *http.Request) {
 		SHA256    string `json:"sha256"`
 		Filename  string `json:"filename"`
 		TotalSize int64  `json:"totalSize"`
+		Scope     string `json:"scope"`
 	}
 	if err := decodeJSON(w, r, &in, false); err != nil {
 		apiError(w, err)
 		return
 	}
-	u, existingBook, dup, err := s.store.StartUpload(r.Context(), in.SHA256, in.Filename, in.TotalSize)
+	scope := in.Scope
+	if scope == "" {
+		scope = requestScope(r)
+	}
+	u, existingBook, dup, err := s.store.StartUpload(r.Context(), in.SHA256, in.Filename, in.TotalSize, scope)
 	if err != nil {
 		apiError(w, err)
 		return
 	}
 	if dup {
-		writeJSON(w, http.StatusOK, map[string]any{"duplicate": true, "book": existingBook})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"duplicate":      true,
+			"book":           existingBook,
+			"existingHidden": existingBook.Hidden,
+			"trashed":        existingBook.TrashedAt != "",
+		})
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"duplicate": false, "upload": u})
@@ -802,11 +824,16 @@ func (s *Server) completeUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	replaced := strings.TrimSpace(opts.ReplaceBookID) != "" && !dup
-	writeJSON(w, http.StatusOK, map[string]any{"book": bk, "duplicate": dup, "replaced": replaced})
+	out := map[string]any{"book": bk, "duplicate": dup, "replaced": replaced}
+	if dup && bk != nil {
+		out["existingHidden"] = bk.Hidden
+		out["trashed"] = bk.TrashedAt != ""
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) cancelUpload(w http.ResponseWriter, r *http.Request) {
-	if err := s.store.CancelUpload(r.Context(), r.PathValue("id")); err != nil {
+	if err := s.store.CancelUpload(r.Context(), r.PathValue("id"), requestScope(r)); err != nil {
 		apiError(w, err)
 		return
 	}

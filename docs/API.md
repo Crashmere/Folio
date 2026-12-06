@@ -8,14 +8,14 @@
 | --- | --- | --- |
 | `GET /healthz` | 本地健康检查 | 校验 SQLite 连通性 |
 | `GET /folio/healthz` | 前缀健康检查 | 经认证入口校验服务可用性 |
-| `GET /folio/api/library` | 书库概览 | 返回藏书列表、书签、划线批注、近 7 天阅读统计、年度目标、标签列表、系列汇总、状态统计及今日/本周阅读时长 |
-| `GET /folio/api/books` | 查询书籍 | `q` 支持书名、作者和系列的文字匹配，以及书名的拼音匹配；另支持 `status`、`format`、`tag`、`series`、`trashed`、`sort`、`limit`/`offset` |
-| `GET /folio/api/books/{id}` | 书籍详情 | 返回完整元数据、标签、目录树 `toc`、最新阅读进度、书签与划线批注 |
-| `PATCH /folio/api/books/{id}` | 更新元数据与状态 | 修改书名、作者、系列、卷号、出版信息、简介、标签、`shelfStatus`，保持原件字节不变 |
-| `POST /folio/api/books/{id}/cover` | 替换封面 | 接收 `multipart/form-data` 图片并规范化缩放为安全 JPEG 存入 `derived/`，置 `cover_source='custom'` 并刷新调色板 |
-| `DELETE /folio/api/books/{id}` | 移入回收站 | 写入 `trashed_at`，保留原件、进度、书签与划线 |
-| `POST /folio/api/books/{id}/restore` | 恢复书籍 | 清空 `trashed_at` |
-| `POST /folio/api/books/purge` | 永久删除 | 明确确认后删除回收站条目，并清理无其他引用的原件与封面派生 |
+| `GET /folio/api/library` | 书库概览 | 支持 `?scope=normal\|hidden`（默认 `normal`）；返回当前模式下的藏书列表、书签、划线批注、近 7 天阅读统计、年度目标、标签列表、系列汇总、状态统计及今日/本周阅读时长 |
+| `GET /folio/api/books` | 查询书籍 | 支持 `?scope=normal\|hidden`；`q` 支持书名、作者和系列的文字匹配，以及书名的拼音匹配；另支持 `status`、`format`、`tag`、`series`、`trashed`、`sort`、`limit`/`offset` |
+| `GET /folio/api/books/{id}` | 书籍详情 | 支持 `?scope=normal\|hidden` 作用域校验（跨模式返回 404）；返回完整元数据、标签、目录树 `toc`、最新阅读进度、书签与划线批注 |
+| `PATCH /folio/api/books/{id}` | 更新元数据与状态 | 支持 `?scope=normal\|hidden` 校验；修改书名、作者、系列、卷号、出版信息、简介、标签、`shelfStatus`、`hidden`，保持原件字节不变 |
+| `POST /folio/api/books/{id}/cover` | 替换封面 | 支持 `?scope=normal\|hidden` 校验；接收 `multipart/form-data` 图片并规范化缩放为安全 JPEG 存入 `derived/`，置 `cover_source='custom'` 并刷新调色板 |
+| `DELETE /folio/api/books/{id}` | 移入回收站 | 支持 `?scope=normal\|hidden` 校验；写入 `trashed_at`，保留原件、进度、书签与划线 |
+| `POST /folio/api/books/{id}/restore` | 恢复书籍 | 支持 `?scope=normal\|hidden` 校验；清空 `trashed_at` |
+| `POST /folio/api/books/purge` | 永久删除 | 支持 `?scope=normal\|hidden` 校验；明确确认后删除回收站条目，并清理无其他引用的原件与封面派生 |
 
 搜索书名时，可输入全拼、首字母或混合写法（如用 `sanguoyanyi`、`sgyy`、`sanguoyy` 查找《三国演义》），支持从书名中间开始匹配。拼音忽略大小写、空格和分音符 `'`，支持多音字及 `ü` 的 `v`、`u` 写法。藏书列表在书籍对象中提供从当前书名生成的可选字段 `titlePinyin`，供顶部搜索框和系列选书弹窗即时筛选。书籍搜索只读取藏书元数据。
 
@@ -40,16 +40,16 @@
 | `PATCH /folio/api/books/{id}/highlights/{hid}` | 修改划线笔记 | 更新指定划线的 `note` 字段 |
 | `DELETE /folio/api/books/{id}/highlights/{hid}` | 删除划线 | 移除指定划线批注 |
 | `GET /folio/api/books/{id}/search?q=...` | 书内全文检索 | 返回命中列表（`chapterIndex`、`chapterTitle`、`snippet`）；`>=3` 字符且 `indexStatus='ready'` 时走 FTS5 trigram，短词或索引构建中自动回退 `book_chapters` `LIKE` 检索 |
-| `POST /folio/api/stats/sessions` | 上报阅读时长 | 按会话 UUID 幂等更新 `activeSeconds` 与完读标记，并返回最新近 7 天统计 |
-| `GET /folio/api/stats?range=7d\|30d\|all` | 获取阅读统计 | 返回按日分布、年度目标、已读书籍数与累计时长 |
+| `POST /folio/api/stats/sessions` | 上报阅读时长 | 支持 `?scope=normal\|hidden`；按会话 UUID 幂等更新 `activeSeconds` 与完读标记，并返回对应模式的最新近 7 天统计 |
+| `GET /folio/api/stats?range=7d\|30d\|all` | 获取阅读统计 | 支持 `?scope=normal\|hidden`；返回对应模式的按日分布、年度目标、已读书籍数与累计时长 |
 | `PUT /folio/api/settings/goal` | 设置年度目标 | 更新 `kv_settings` 中的 `annual_goal`（1–365 本） |
 
 ## 4. 分片断点续传
 
 | 方法与路径 | 职责 | 关键行为 |
 | --- | --- | --- |
-| `GET /folio/api/uploads` | 查询未完成上传 | 返回服务端持久偏移 `uploadedOffset` |
-| `POST /folio/api/uploads` | 初始化上传 | 校验完整 `sha256`、`filename` 与 `totalSize`；若书库已存在同字节原件直接返回既有书籍 |
+| `GET /folio/api/uploads` | 查询未完成上传 | 支持 `?scope=normal\|hidden` 过滤；返回服务端持久偏移 `uploadedOffset` 与目标 `scope` |
+| `POST /folio/api/uploads` | 初始化上传 | 校验完整 `sha256`、`filename`、`totalSize` 及可选 `scope`（查询参数或 JSON 体，默认 `normal`）；若全库已存在同字节原件直接返回既有书籍及 `existingHidden`、`trashed`，不改写其可见性与回收站状态 |
 | `PATCH /folio/api/uploads/{id}` | 上传分片 | 单片上限 32 MiB，落盘 `fsync` 后返回最新权威偏移 |
-| `POST /folio/api/uploads/{id}/complete` | 提交入库 / 原地替换 | 校验总大小与服务端 SHA-256，移入 `originals/` 并同步写入元数据、封面与章节文本；中小体量书籍同步构建 FTS5 索引，大体积书籍（章节文本 `> 512 KiB`）立即入库并由后台队列分批构建 FTS5 索引（`indexStatus='indexing' -> 'ready'`）；可选 JSON 请求体传入 `replaceBookId`、`preserveCustomCover`、`preserveTags` 以原地升级既有书籍原件（保留 `book_id`、书架状态、阅读进度、书签、划线与阅读时长统计，并清理无其他引用的旧原件与旧封面） |
-| `DELETE /folio/api/uploads/{id}` | 丢弃未完成上传 | 清理暂存分片与上传记录，不影响已入库原件 |
+| `POST /folio/api/uploads/{id}/complete` | 提交入库 / 原地替换 | 校验总大小与服务端 SHA-256，移入 `originals/` 并同步写入元数据、封面、章节文本与可见性（按上传任务的 `scope` 写入 `hidden`）；命中全库去重时同样返回 `existingHidden` 与 `trashed` 且保留原书状态；中小体量书籍同步构建 FTS5 索引，大体积书籍（章节文本 `> 512 KiB`）立即入库并由后台队列分批构建 FTS5 索引（`indexStatus='indexing' -> 'ready'`）；可选 JSON 请求体传入 `replaceBookId`、`preserveCustomCover`、`preserveTags` 以原地升级既有书籍原件（保留 `book_id`、`hidden`、书架状态、阅读进度、书签、划线与阅读时长统计，并清理无其他引用的旧原件与旧封面） |
+| `DELETE /folio/api/uploads/{id}` | 丢弃未完成上传 | 支持 `?scope=normal\|hidden` 校验；清理暂存分片与上传记录，不影响已入库原件 |

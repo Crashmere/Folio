@@ -7,6 +7,7 @@ import { formatDuration } from '../utils/format';
 interface HomeViewProps {
   books: Book[];
   stats: DailyStat[];
+  isHiddenMode?: boolean;
   onOpenReader: (bookId: string) => void;
   onOpenDetail: (bookId: string) => void;
   onNavigateLibrary: () => void;
@@ -16,6 +17,7 @@ interface HomeViewProps {
 export const HomeView: React.FC<HomeViewProps> = ({
   books,
   stats,
+  isHiddenMode = false,
   onOpenReader,
   onOpenDetail,
   onNavigateLibrary,
@@ -87,7 +89,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
             fontSize: 14,
           }}
         >
-          暂无在读书籍，可从下方最近入库挑选一本开始阅读。
+          {isHiddenMode
+            ? activeBooks.length === 0
+              ? '隐藏模式暂无书籍，可通过右上角导入或从书籍详情页将藏书移入隐藏模式。'
+              : '隐藏模式暂无在读书籍，可从下方最近入库挑选一本开始阅读。'
+            : '暂无在读书籍，可从下方最近入库挑选一本开始阅读。'}
         </div>
       ) : (
         <div className="continue-row">
@@ -143,17 +149,32 @@ export const HomeView: React.FC<HomeViewProps> = ({
       <div className="section-header">
         <h2 className="section-title">最近入库</h2>
       </div>
-      <div className="book-grid">
-        {recentBooks.map((book) => (
-          <button key={book.id} className="book-card" onClick={() => onOpenDetail(book.id)}>
-            <div className="book-cover-wrap">
-              <BookCover book={book} />
-            </div>
-            <div className="book-card-title">{book.title}</div>
-            <div className="book-card-author">{book.author}</div>
-          </button>
-        ))}
-      </div>
+      {recentBooks.length === 0 ? (
+        <div
+          style={{
+            padding: 32,
+            background: 'var(--ui-surface)',
+            border: '1px solid var(--ui-border)',
+            borderRadius: 12,
+            color: 'var(--ui-text-secondary)',
+            fontSize: 14,
+          }}
+        >
+          {isHiddenMode ? '隐藏模式暂无藏书。' : '书库暂无藏书，点击右上角导入电子书。'}
+        </div>
+      ) : (
+        <div className="book-grid">
+          {recentBooks.map((book) => (
+            <button key={book.id} className="book-card" onClick={() => onOpenDetail(book.id)}>
+              <div className="book-cover-wrap">
+                <BookCover book={book} />
+              </div>
+              <div className="book-card-title">{book.title}</div>
+              <div className="book-card-author">{book.author}</div>
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 };

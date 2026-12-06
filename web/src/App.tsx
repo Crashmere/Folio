@@ -3,6 +3,8 @@ import {
   BarChart3,
   BookMarked,
   BookOpen,
+  Eye,
+  EyeOff,
   FileUp,
   Home,
   Library,
@@ -23,6 +25,7 @@ import {
   ReadingLocation,
   ReaderSettings,
   UploadTask,
+  VisibilityScope,
 } from './types';
 import { DEFAULT_READER_SETTINGS } from './themePresets';
 import {
@@ -54,6 +57,7 @@ import { DEFAULT_LIBRARY_FILTERS, pageHref, readPage, type LibraryFilters, type 
 import { normalizeSeriesName } from './utils/series';
 import { countLibraryWorks } from './utils/libraryWorks';
 import { useEscapeHandler } from './utils/useEscapeHandler';
+import { useLongPress } from './utils/useLongPress';
 
 interface CatalogState {
   books: Book[];
@@ -93,6 +97,7 @@ function toBookUpdatePayload(patch: Partial<Book>): BookUpdatePayload {
   if ('description' in patch && patch.description !== undefined) payload.description = patch.description;
   if ('tags' in patch && patch.tags !== undefined) payload.tags = patch.tags;
   if ('shelfStatus' in patch && patch.shelfStatus !== undefined) payload.shelfStatus = patch.shelfStatus;
+  if ('hidden' in patch && patch.hidden !== undefined) payload.hidden = patch.hidden;
   return payload;
 }
 
@@ -129,8 +134,19 @@ function bookBackLabel(page: Page): string {
 export const App: React.FC = () => {
   const [uiTheme, setUiTheme] = useState<'light' | 'dark'>(loadStoredUiTheme);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [visibilityScope, setVisibilityScope] = useState<VisibilityScope>('normal');
+  const currentScopeRef = useRef<VisibilityScope>('normal');
+  currentScopeRef.current = visibilityScope;
+  const scopeEpochRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const lastQTimeRef = useRef(0);
+
   const [{ page, bookBack }, setNavigation] = useState(readNavigation);
+  const pageRef = useRef(page);
+  pageRef.current = page;
   const [reader, setReader] = useState<{ bookId: string; location?: ReadingLocation } | null>(null);
+  const readerRef = useRef(reader);
+  readerRef.current = reader;
   const readerRequest = useRef(0);
 
   useEffect(() => {
@@ -184,7 +200,7 @@ export const App: React.FC = () => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const nextImportId = useRef(0);
-  const pendingUploadsRef = useRef<Array<{ file: File; taskId: string }>>([]);
+  const pendingUploadsRef = useRef<Array<{ file: File; taskId: string; scope: VisibilityScope }>>([]);
   const activeUploadsRef = useRef(0);
   const dragDepth = useRef(0);
   const dragIdleTimer = useRef<number | undefined>(undefined);
@@ -215,11 +231,20 @@ export const App: React.FC = () => {
     toastTimerRef.current = window.setTimeout(() => setToastMsg(null), 2400);
   }, []);
 
-  const loadLibrary = useCallback(async () => {
-    setLoading(true);
-    setLoadError(null);
+  const loadLibrary = useCallback(async (targetScope?: VisibilityScope, opts?: { silent?: boolean }) => {
+    const scope = targetScope ?? currentScopeRef.current;
+    const epoch = scopeEpochRef.current;
+    let ctrl: AbortController | null = null;
+    if (!opts?.silent) {
+      loadAbortRef.current?.abort();
+      ctrl = new AbortController();
+      loadAbortRef.current = ctrl;
+      setLoading(true);
+      setLoadError(null);
+    }
     try {
-      const payload = await fetchLibrary();
+      const payload = await fetchLibrary(scope, ctrl?.signal);
+      if (epoch !== scopeEpochRef.current) return;
       setCatalog((prev) => ({
         ...prev,
         books: payload.books.map((serverBook) => {
@@ -232,15 +257,22 @@ export const App: React.FC = () => {
       setDailyStats(payload.dailyStats ?? []);
       if (payload.annualGoal > 0) setAnnualGoal(payload.annualGoal);
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : '加载书库失败');
+      if (ctrl?.signal.aborted || epoch !== scopeEpochRef.current) return;
+      if (!opts?.silent) {
+        setLoadError(err instanceof Error ? err.message : '加载书库失败');
+      }
     } finally {
-      setLoading(false);
+      if (!opts?.silent && epoch === scopeEpochRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    void loadLibrary();
-  }, [loadLibrary]);
+    void loadLibrary(visibilityScope);
+  }, [visibilityScope, loadLibrary]);
+
+  useEffect(() => () => loadAbortRef.current?.abort(), []);
 
   const hideDropOverlay = () => {
     window.clearTimeout(dragIdleTimer.current);
@@ -280,16 +312,36 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // Global keyboard policy: block ordinary Tab / Shift+Tab focus traversal
+  const switchScopeRef = useRef<(nextScope?: VisibilityScope, targetPage?: Page) => void>(() => {});
+
+  const handleSecretKeyDown = useCallback((e: KeyboardEvent) => {
+    if (e.isComposing || e.keyCode === 229 || e.repeat || e.ctrlKey || e.metaKey || e.altKey) {
+      return;
+    }
+    if (e.key.toLowerCase() === 'q') {
+      const now = Date.now();
+      if (now - lastQTimeRef.current <= 1500) {
+        lastQTimeRef.current = 0;
+        window.setTimeout(() => switchScopeRef.current(), 0);
+      } else {
+        lastQTimeRef.current = now;
+      }
+    } else {
+      lastQTimeRef.current = 0;
+    }
+  }, []);
+
+  // Global keyboard policy: block ordinary Tab / Shift+Tab focus traversal + double-q hidden mode toggle
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.isComposing) {
         e.preventDefault();
       }
+      handleSecretKeyDown(e);
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, []);
+  }, [handleSecretKeyDown]);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-ui-theme', uiTheme);
@@ -316,6 +368,7 @@ export const App: React.FC = () => {
     const pending = pendingProgressRef.current;
     if (!pending) return;
     pendingProgressRef.current = null;
+    const epoch = scopeEpochRef.current;
     void saveProgressApi(pending.bookId, {
       chapterIndex: pending.chapterIndex,
       chapterTitle: pending.chapterTitle,
@@ -323,6 +376,7 @@ export const App: React.FC = () => {
       cfi: pending.cfi,
     })
       .then((serverBook) => {
+        if (epoch !== scopeEpochRef.current) return;
         setCatalog((prev) => ({
           ...prev,
           books: prev.books.map((b) => (b.id === serverBook.id ? mergeServerBook(b, serverBook) : b)),
@@ -343,6 +397,8 @@ export const App: React.FC = () => {
     const delta = sess.activeSeconds - sess.lastFlushedSeconds;
     if (!completed && delta < 15) return;
 
+    const scope = currentScopeRef.current;
+    const epoch = scopeEpochRef.current;
     const payload = {
       id: sess.id,
       bookId: sess.bookId,
@@ -363,14 +419,74 @@ export const App: React.FC = () => {
       }));
     }
 
-    void recordReadingSessionApi(payload)
+    void recordReadingSessionApi(payload, scope)
       .then((stats) => {
+        if (epoch !== scopeEpochRef.current) return;
         if (stats.length > 0) setDailyStats(stats);
       })
       .catch(() => {
         // Ignore transient failure
       });
   }, []);
+
+  const switchScope = (nextScope?: VisibilityScope, targetPage?: Page) => {
+    const target: VisibilityScope = nextScope ?? (currentScopeRef.current === 'hidden' ? 'normal' : 'hidden');
+    if (target === currentScopeRef.current && !targetPage) return;
+
+    if (readerRef.current) {
+      flushPendingProgress();
+      flushActiveSession(true);
+      readerRequest.current++;
+      setReader(null);
+    }
+
+    loadAbortRef.current?.abort();
+    scopeEpochRef.current += 1;
+    currentScopeRef.current = target;
+    setVisibilityScope(target);
+
+    setCatalog((prev) => ({ ...prev, books: [] }));
+    setBookmarks([]);
+    setHighlights([]);
+    setDailyStats([]);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    setToastMsg(null);
+    setLoading(true);
+    setLoadError(null);
+
+    if (targetPage) {
+      navigate(targetPage, pageRef.current.kind === 'book');
+    } else {
+      const cur = pageRef.current;
+      if (cur.kind === 'book') {
+        navigate({ kind: 'library', filters: DEFAULT_LIBRARY_FILTERS }, true);
+      } else if (cur.kind === 'library') {
+        navigate(
+          {
+            kind: 'library',
+            filters: { ...DEFAULT_LIBRARY_FILTERS, viewMode: cur.filters.viewMode },
+          },
+          true
+        );
+      } else if (cur.kind === 'stats' && cur.date) {
+        navigate({ kind: 'stats' }, true);
+      }
+    }
+  };
+  switchScopeRef.current = switchScope;
+
+  const desktopBrandLongPress = useLongPress(
+    () => navigate({ kind: 'home' }),
+    () => switchScopeRef.current()
+  );
+  const collapsedBrandLongPress = useLongPress(
+    () => navigate({ kind: 'home' }),
+    () => switchScopeRef.current()
+  );
+  const mobileHomeLongPress = useLongPress(
+    () => navigate({ kind: 'home' }),
+    () => switchScopeRef.current()
+  );
 
   // Track active reading duration while a book is open
   const activeReaderBookId = reader?.bookId ?? null;
@@ -470,10 +586,11 @@ export const App: React.FC = () => {
     const book = books.find((b) => b.id === id);
     if (!book) return;
     const request = ++readerRequest.current;
+    const epoch = scopeEpochRef.current;
     if ((book.format === 'txt' || book.format === 'md') && book.chapters.length === 0) {
       void fetchBookChapters(id)
         .then((chapters) => {
-          if (request !== readerRequest.current) return;
+          if (request !== readerRequest.current || epoch !== scopeEpochRef.current) return;
           setCatalog((prev) => ({
             ...prev,
             books: prev.books.map((b) => (b.id === id ? { ...b, chapters } : b)),
@@ -481,7 +598,9 @@ export const App: React.FC = () => {
           setReader({ bookId: id, location });
         })
         .catch((err) => {
-          if (request === readerRequest.current) showToast(err instanceof Error ? err.message : '加载正文失败');
+          if (request === readerRequest.current && epoch === scopeEpochRef.current) {
+            showToast(err instanceof Error ? err.message : '加载正文失败');
+          }
         });
       return;
     }
@@ -489,17 +608,43 @@ export const App: React.FC = () => {
   };
 
   const updateBook = (id: string, patch: Partial<Book>, toast?: string) => {
+    const scope = currentScopeRef.current;
+    const epoch = scopeEpochRef.current;
     const payload = toBookUpdatePayload(patch);
-    setCatalog((prev) => ({
-      ...prev,
-      books: prev.books.map((b) => (b.id === id ? applyBookPatch(b, patch) : b)),
-    }));
+    const leavesScope =
+      'hidden' in patch &&
+      patch.hidden !== undefined &&
+      patch.hidden !== (scope === 'hidden');
+
+    if (leavesScope) {
+      if (pageRef.current.kind === 'book' && pageRef.current.id === id) {
+        backFromBook();
+      }
+      setCatalog((prev) => ({
+        ...prev,
+        books: prev.books.filter((b) => b.id !== id),
+      }));
+      setBookmarks((prev) => prev.filter((bm) => bm.bookId !== id));
+      setHighlights((prev) => prev.filter((hl) => hl.bookId !== id));
+    } else {
+      setCatalog((prev) => ({
+        ...prev,
+        books: prev.books.map((b) => (b.id === id ? applyBookPatch(b, patch) : b)),
+      }));
+    }
+
     if (Object.keys(payload).length === 0) {
       if (toast) showToast(toast);
       return;
     }
-    void patchBookApi(id, payload)
+    void patchBookApi(id, payload, scope)
       .then((serverBook) => {
+        if (epoch !== scopeEpochRef.current) return;
+        if (leavesScope) {
+          showToast(patch.hidden ? '已移入隐藏模式' : '已恢复到普通模式');
+          void loadLibrary(scope, { silent: true });
+          return;
+        }
         setCatalog((prev) => ({
           ...prev,
           books: prev.books.map((b) => (b.id === serverBook.id ? mergeServerBook(b, serverBook) : b)),
@@ -507,13 +652,16 @@ export const App: React.FC = () => {
         if (toast) showToast(toast);
       })
       .catch((err) => {
+        if (epoch !== scopeEpochRef.current) return;
         showToast(err instanceof Error ? err.message : '保存失败');
-        void loadLibrary();
+        void loadLibrary(scope, { silent: true });
       });
   };
 
   const batchUpdateBooks = (updates: Array<{ id: string; patch: Partial<Book> }>, toast?: string) => {
     if (updates.length === 0) return;
+    const scope = currentScopeRef.current;
+    const epoch = scopeEpochRef.current;
     const patchMap = new Map(updates.map((u) => [u.id, u.patch]));
     setCatalog((prev) => ({
       ...prev,
@@ -522,8 +670,9 @@ export const App: React.FC = () => {
         return patch ? applyBookPatch(b, patch) : b;
       }),
     }));
-    void Promise.all(updates.map(({ id, patch }) => patchBookApi(id, toBookUpdatePayload(patch))))
+    void Promise.all(updates.map(({ id, patch }) => patchBookApi(id, toBookUpdatePayload(patch), scope)))
       .then((updatedBooks) => {
+        if (epoch !== scopeEpochRef.current) return;
         const serverMap = new Map(updatedBooks.map((b) => [b.id, b]));
         setCatalog((prev) => ({
           ...prev,
@@ -535,14 +684,18 @@ export const App: React.FC = () => {
         if (toast) showToast(toast);
       })
       .catch((err) => {
+        if (epoch !== scopeEpochRef.current) return;
         showToast(err instanceof Error ? err.message : '批量更新失败');
-        void loadLibrary();
+        void loadLibrary(scope, { silent: true });
       });
   };
 
   const uploadCover = (bookId: string, file: File) => {
-    void uploadBookCoverApi(bookId, file)
+    const scope = currentScopeRef.current;
+    const epoch = scopeEpochRef.current;
+    void uploadBookCoverApi(bookId, file, scope)
       .then((serverBook) => {
+        if (epoch !== scopeEpochRef.current) return;
         setCatalog((prev) => ({
           ...prev,
           books: prev.books.map((b) => (b.id === serverBook.id ? mergeServerBook(b, serverBook) : b)),
@@ -550,18 +703,22 @@ export const App: React.FC = () => {
         showToast('封面已更新');
       })
       .catch((err) => {
+        if (epoch !== scopeEpochRef.current) return;
         showToast(err instanceof Error ? err.message : '封面上传失败');
       });
   };
 
   const trashBook = (id: string) => {
+    const scope = currentScopeRef.current;
+    const epoch = scopeEpochRef.current;
     if (page.kind === 'book' && page.id === id) backFromBook();
     setCatalog((prev) => ({
       ...prev,
       books: prev.books.map((b) => (b.id === id ? { ...b, trashedAt: new Date().toISOString() } : b)),
     }));
-    void trashBookApi(id)
+    void trashBookApi(id, scope)
       .then((serverBook) => {
+        if (epoch !== scopeEpochRef.current) return;
         setCatalog((prev) => ({
           ...prev,
           books: prev.books.map((b) => (b.id === serverBook.id ? mergeServerBook(b, serverBook) : b)),
@@ -569,18 +726,22 @@ export const App: React.FC = () => {
         showToast('已移入回收站');
       })
       .catch((err) => {
+        if (epoch !== scopeEpochRef.current) return;
         showToast(err instanceof Error ? err.message : '移入回收站失败');
-        void loadLibrary();
+        void loadLibrary(scope, { silent: true });
       });
   };
 
   const restoreBook = (id: string) => {
+    const scope = currentScopeRef.current;
+    const epoch = scopeEpochRef.current;
     setCatalog((prev) => ({
       ...prev,
       books: prev.books.map((b) => (b.id === id ? { ...b, trashedAt: undefined } : b)),
     }));
-    void restoreBookApi(id)
+    void restoreBookApi(id, scope)
       .then((serverBook) => {
+        if (epoch !== scopeEpochRef.current) return;
         setCatalog((prev) => ({
           ...prev,
           books: prev.books.map((b) => (b.id === serverBook.id ? mergeServerBook(b, serverBook) : b)),
@@ -588,14 +749,18 @@ export const App: React.FC = () => {
         showToast('已从回收站恢复');
       })
       .catch((err) => {
+        if (epoch !== scopeEpochRef.current) return;
         showToast(err instanceof Error ? err.message : '恢复失败');
-        void loadLibrary();
+        void loadLibrary(scope, { silent: true });
       });
   };
 
   const purgeBook = (id: string) => {
-    void purgeBookApi(id)
+    const scope = currentScopeRef.current;
+    const epoch = scopeEpochRef.current;
+    void purgeBookApi(id, scope)
       .then(() => {
+        if (epoch !== scopeEpochRef.current) return;
         setCatalog((prev) => ({
           books: prev.books.filter((b) => b.id !== id),
           uploadTasks: prev.uploadTasks.filter((task) => task.bookId !== id),
@@ -603,8 +768,10 @@ export const App: React.FC = () => {
         setBookmarks((prev) => prev.filter((bm) => bm.bookId !== id));
         setHighlights((prev) => prev.filter((hl) => hl.bookId !== id));
         showToast('已永久删除书籍记录');
+        void loadLibrary(scope, { silent: true });
       })
       .catch((err) => {
+        if (epoch !== scopeEpochRef.current) return;
         showToast(err instanceof Error ? err.message : '永久删除失败');
       });
   };
@@ -636,20 +803,38 @@ export const App: React.FC = () => {
       updateUploadTask(next.taskId, { stage: 'hashing', progress: 10 });
       void (async () => {
         try {
-          const { book, duplicate } = await uploadBookChunked(next.file, (stage, progress) => {
-            updateUploadTask(next.taskId, { stage, progress });
-          });
+          const { book, duplicate, existingHidden, trashed } = await uploadBookChunked(
+            next.file,
+            next.scope,
+            (stage, progress) => {
+              updateUploadTask(next.taskId, { stage, progress });
+            }
+          );
+          const bookHidden = existingHidden ?? book.hidden;
+          const isTrashed = Boolean(trashed ?? book.trashedAt);
+          const bookInCurrentScope = bookHidden === (currentScopeRef.current === 'hidden');
           setCatalog((prev) => {
+            const nextTasks = prev.uploadTasks.map((item) =>
+              item.id === next.taskId
+                ? {
+                    ...item,
+                    progress: 100,
+                    stage: (duplicate ? 'duplicate' : 'done') as UploadTask['stage'],
+                    bookId: book.id,
+                    existingHidden: bookHidden,
+                    trashed: isTrashed,
+                  }
+                : item
+            );
+            if (!bookInCurrentScope) {
+              return { ...prev, uploadTasks: nextTasks };
+            }
             const exists = prev.books.some((b) => b.id === book.id);
             return {
               books: exists
                 ? prev.books.map((b) => (b.id === book.id ? mergeServerBook(b, book) : b))
                 : [book, ...prev.books],
-              uploadTasks: prev.uploadTasks.map((item) =>
-                item.id === next.taskId
-                  ? { ...item, progress: 100, stage: duplicate ? 'duplicate' : 'done', bookId: book.id }
-                  : item
-              ),
+              uploadTasks: nextTasks,
             };
           });
         } catch (error) {
@@ -667,6 +852,7 @@ export const App: React.FC = () => {
   };
 
   const importFiles = (files: FileList) => {
+    const scope = currentScopeRef.current;
     const batch = Array.from(files, (file) => ({
       file,
       task: {
@@ -675,11 +861,37 @@ export const App: React.FC = () => {
         sizeBytes: file.size,
         progress: 0,
         stage: 'queued',
+        scope,
       } satisfies UploadTask,
     }));
     setCatalog((prev) => ({ ...prev, uploadTasks: [...prev.uploadTasks, ...batch.map(({ task }) => task)] }));
-    pendingUploadsRef.current.push(...batch.map(({ file, task }) => ({ file, taskId: task.id })));
+    pendingUploadsRef.current.push(...batch.map(({ file, task }) => ({ file, taskId: task.id, scope })));
     drainUploadQueue();
+  };
+
+  const openImportedBook = (bookId: string, existingHidden?: boolean, trashed?: boolean) => {
+    const targetScope: VisibilityScope =
+      existingHidden === undefined
+        ? currentScopeRef.current
+        : existingHidden
+          ? 'hidden'
+          : 'normal';
+    if (targetScope !== currentScopeRef.current) {
+      const targetPage: Page = trashed ? { kind: 'trash' } : { kind: 'book', id: bookId };
+      switchScope(targetScope, targetPage);
+      return;
+    }
+    if (trashed) {
+      openTrash();
+      return;
+    }
+    const existing = books.find((b) => b.id === bookId);
+    if (existing) {
+      openBookDetail(bookId);
+    } else {
+      navigate({ kind: 'book', id: bookId }, page.kind === 'book');
+      void loadLibrary(targetScope, { silent: true });
+    }
   };
 
   const readerBook = reader ? books.find((b) => b.id === reader.bookId) : null;
@@ -769,15 +981,29 @@ export const App: React.FC = () => {
       {/* Desktop Left Sidebar */}
       <aside className={`sidebar ${sidebarCollapsed ? 'collapsed' : ''}`}>
         <div className="brand-row">
-          {!sidebarCollapsed && (
+          {!sidebarCollapsed ? (
             <button
+              type="button"
               className="brand-logo"
-              onClick={() => navigate({ kind: 'home' })}
+              draggable={false}
+              {...desktopBrandLongPress}
             >
               <span className="brand-mark">
                 <BookOpen size={16} />
               </span>
               <span>Folio</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="brand-logo brand-logo-compact"
+              draggable={false}
+              aria-label="Folio 书房"
+              {...collapsedBrandLongPress}
+            >
+              <span className="brand-mark">
+                <BookOpen size={16} />
+              </span>
             </button>
           )}
           <button
@@ -860,8 +1086,13 @@ export const App: React.FC = () => {
         )}
 
         <div className="sidebar-footer">
-          {!sidebarCollapsed && (
-            <span style={{ fontSize: 12, color: 'var(--ui-text-secondary)' }}>界面主题</span>
+          {!sidebarCollapsed ? (
+            <span className="sidebar-footer-label">
+              <span className={`mode-dot ${visibilityScope === 'hidden' ? 'hidden' : ''}`} />
+              <span>界面主题</span>
+            </span>
+          ) : (
+            <span className={`mode-dot ${visibilityScope === 'hidden' ? 'hidden' : ''}`} />
           )}
           <button
             className="icon-btn"
@@ -895,6 +1126,21 @@ export const App: React.FC = () => {
             </button>
           </div>
         </header>
+
+        {visibilityScope === 'hidden' && (
+          <div className="hidden-banner" role="status">
+            <span className="hidden-banner-label">
+              <EyeOff size={14} /> 隐藏模式
+            </span>
+            <button
+              type="button"
+              className="hidden-banner-exit"
+              onClick={() => switchScope('normal')}
+            >
+              <Eye size={13} /> 返回普通模式
+            </button>
+          </div>
+        )}
 
         <div key={page.kind === 'book' ? `detail-${page.id}` : page.kind} className="view-stage">
           {loading ? (
@@ -935,6 +1181,7 @@ export const App: React.FC = () => {
             <HomeView
               books={books}
               stats={dailyStats}
+              isHiddenMode={visibilityScope === 'hidden'}
               onOpenReader={(id) => openBookReader(id)}
               onOpenDetail={openBookDetail}
               onNavigateLibrary={() => openLibrary()}
@@ -955,6 +1202,7 @@ export const App: React.FC = () => {
             <LibraryView
               books={books}
               isTrashView={page.kind === 'trash'}
+              isHiddenMode={visibilityScope === 'hidden'}
               {...libraryFilters}
               onChangeViewMode={(viewMode) => updateLibraryFilters({ viewMode })}
               onChangeScope={(scope) => updateLibraryFilters({ scope })}
@@ -979,8 +1227,11 @@ export const App: React.FC = () => {
       {/* Mobile Bottom Navigation */}
       <nav className="mobile-bottom-nav">
         <button
+          type="button"
+          className="mobile-home-trigger"
+          draggable={false}
           style={{ color: page.kind === 'home' ? 'var(--ui-accent)' : 'var(--ui-text-secondary)', fontSize: 11, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3 }}
-          onClick={() => navigate({ kind: 'home' })}
+          {...mobileHomeLongPress}
         >
           <Home size={18} /> 书房
         </button>
@@ -1009,7 +1260,9 @@ export const App: React.FC = () => {
         <div className="drop-overlay">
           <div style={{ textAlign: 'center' }}>
             <FileUp size={36} color="var(--ui-accent)" style={{ marginBottom: 10 }} />
-            <div style={{ fontSize: 18, fontWeight: 600 }}>松手导入电子书到 Folio</div>
+            <div style={{ fontSize: 18, fontWeight: 600 }}>
+              {visibilityScope === 'hidden' ? '松手导入电子书到隐藏模式' : '松手导入电子书到 Folio'}
+            </div>
             <div style={{ fontSize: 13, color: 'var(--ui-text-secondary)', marginTop: 4 }}>
               支持 EPUB / PDF / MOBI / AZW3 / TXT / MD（自动 SHA-256 去重）
             </div>
@@ -1020,13 +1273,14 @@ export const App: React.FC = () => {
       {/* Upload Queue Card */}
       <UploadQueue
         tasks={uploadTasks}
+        scope={visibilityScope}
         onDismiss={(id) =>
           setCatalog((prev) => ({
             ...prev,
             uploadTasks: prev.uploadTasks.filter((task) => task.id !== id),
           }))
         }
-        onOpenBook={(bookId) => openBookDetail(bookId)}
+        onOpenBook={openImportedBook}
       />
 
       {/* Fullscreen Reader Shell */}
@@ -1038,6 +1292,7 @@ export const App: React.FC = () => {
           bookmarks={bookmarks.filter((bm) => bm.bookId === readerBook.id)}
           highlights={highlights.filter((hl) => hl.bookId === readerBook.id)}
           settings={readerSettings}
+          onIframeKeyDown={handleSecretKeyDown}
           onUpdateSettings={(patch) => setReaderSettings((s) => ({ ...s, ...patch }))}
           onUpdateProgress={(chIdx, pct, cfi) => {
             const chapterTitle =
@@ -1073,6 +1328,7 @@ export const App: React.FC = () => {
             progressTimerRef.current = window.setTimeout(flushPendingProgress, 900);
           }}
           onAddBookmark={(chIdx, excerpt, pct, pageNumber, sectionPage, chapterTitle, cfi) => {
+            const epoch = scopeEpochRef.current;
             const existing = bookmarks.find(
               (b) =>
                 b.bookId === readerBook.id &&
@@ -1081,7 +1337,9 @@ export const App: React.FC = () => {
             );
             if (existing) {
               setBookmarks((prev) => prev.filter((b) => b.id !== existing.id));
-              void deleteBookmarkApi(readerBook.id, existing.id).catch(() => void loadLibrary());
+              void deleteBookmarkApi(readerBook.id, existing.id).catch(() => {
+                if (epoch === scopeEpochRef.current) void loadLibrary(undefined, { silent: true });
+              });
               return;
             }
             const resolvedTitle =
@@ -1099,17 +1357,23 @@ export const App: React.FC = () => {
               cfi,
             })
               .then((saved) => {
+                if (epoch !== scopeEpochRef.current) return;
                 setBookmarks((prev) => [saved, ...prev.filter((b) => b.id !== saved.id)]);
               })
               .catch((err) => {
+                if (epoch !== scopeEpochRef.current) return;
                 showToast(err instanceof Error ? err.message : '添加书签失败');
               });
           }}
           onDeleteBookmark={(id) => {
+            const epoch = scopeEpochRef.current;
             setBookmarks((prev) => prev.filter((b) => b.id !== id));
-            void deleteBookmarkApi(readerBook.id, id).catch(() => void loadLibrary());
+            void deleteBookmarkApi(readerBook.id, id).catch(() => {
+              if (epoch === scopeEpochRef.current) void loadLibrary(undefined, { silent: true });
+            });
           }}
           onAddHighlight={(chIdx, pageNumber, text, color: HighlightColor, note, chapterTitle, cfi) => {
+            const epoch = scopeEpochRef.current;
             const resolvedTitle =
               chapterTitle ||
               readerBook.chapters[chIdx]?.title ||
@@ -1125,19 +1389,27 @@ export const App: React.FC = () => {
               cfi,
             })
               .then((saved) => {
+                if (epoch !== scopeEpochRef.current) return;
                 setHighlights((prev) => [saved, ...prev.filter((h) => h.id !== saved.id)]);
               })
               .catch((err) => {
+                if (epoch !== scopeEpochRef.current) return;
                 showToast(err instanceof Error ? err.message : '保存划线失败');
               });
           }}
           onUpdateHighlightNote={(id, note) => {
+            const epoch = scopeEpochRef.current;
             setHighlights((prev) => prev.map((h) => (h.id === id ? { ...h, note } : h)));
-            void updateHighlightNoteApi(readerBook.id, id, note).catch(() => void loadLibrary());
+            void updateHighlightNoteApi(readerBook.id, id, note).catch(() => {
+              if (epoch === scopeEpochRef.current) void loadLibrary(undefined, { silent: true });
+            });
           }}
           onDeleteHighlight={(id) => {
+            const epoch = scopeEpochRef.current;
             setHighlights((prev) => prev.filter((h) => h.id !== id));
-            void deleteHighlightApi(readerBook.id, id).catch(() => void loadLibrary());
+            void deleteHighlightApi(readerBook.id, id).catch(() => {
+              if (epoch === scopeEpochRef.current) void loadLibrary(undefined, { silent: true });
+            });
           }}
           onExit={() => {
             flushPendingProgress();

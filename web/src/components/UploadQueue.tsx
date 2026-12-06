@@ -1,16 +1,18 @@
 import React from 'react';
 import { CheckCircle2, CopyCheck, FileUp, Loader2, X } from 'lucide-react';
-import { UploadTask } from '../types';
+import { UploadTask, VisibilityScope } from '../types';
 import { formatBytes } from '../utils/format';
 
 interface UploadQueueProps {
   tasks: UploadTask[];
+  scope: VisibilityScope;
   onDismiss: (id: string) => void;
-  onOpenBook: (bookId: string) => void;
+  onOpenBook: (bookId: string, existingHidden?: boolean, trashed?: boolean) => void;
 }
 
-export const UploadQueue: React.FC<UploadQueueProps> = ({ tasks, onDismiss, onOpenBook }) => {
-  if (tasks.length === 0) return null;
+export const UploadQueue: React.FC<UploadQueueProps> = ({ tasks, scope, onDismiss, onOpenBook }) => {
+  const scopedTasks = tasks.filter((t) => t.scope === scope);
+  if (scopedTasks.length === 0) return null;
 
   return (
     <div className="upload-queue">
@@ -26,11 +28,12 @@ export const UploadQueue: React.FC<UploadQueueProps> = ({ tasks, onDismiss, onOp
         }}
       >
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-          <FileUp size={15} /> 导入队列 ({tasks.length})
+          <span className={`mode-dot ${scope === 'hidden' ? 'hidden' : ''}`} />
+          <FileUp size={15} /> {scope === 'hidden' ? '导入到隐藏模式' : '导入队列'} ({scopedTasks.length})
         </span>
       </div>
       <div style={{ maxHeight: 240, overflowY: 'auto' }}>
-        {tasks.map((t) => (
+        {scopedTasks.map((t) => (
           <div
             key={t.id}
             style={{
@@ -79,7 +82,7 @@ export const UploadQueue: React.FC<UploadQueueProps> = ({ tasks, onDismiss, onOp
                 )}
                 {t.stage === 'duplicate' && (
                   <span style={{ color: 'var(--ui-accent)', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
-                    <CopyCheck size={12} /> 已存在相同文件
+                    <CopyCheck size={12} /> 相同原件已存在
                   </span>
                 )}
                 {t.stage === 'error' && <span style={{ color: 'var(--ui-danger)' }}>导入失败</span>}
@@ -90,12 +93,19 @@ export const UploadQueue: React.FC<UploadQueueProps> = ({ tasks, onDismiss, onOp
                 <div className="progress-fill" style={{ width: `${t.progress}%` }} />
               </div>
             )}
+            {t.stage === 'duplicate' && (
+              <div style={{ color: 'var(--ui-text-secondary)', marginTop: 2, fontSize: 11.5 }}>
+                保留已有书籍信息
+                {t.existingHidden !== undefined ? ` · ${t.existingHidden ? '位于隐藏模式' : '位于普通模式'}` : ''}
+                {t.trashed ? ' · 已在回收站，不会自动恢复' : ''}
+              </div>
+            )}
             {(t.stage === 'done' || t.stage === 'duplicate') && t.bookId && (
               <button
                 style={{ marginTop: 4, color: 'var(--ui-accent)', fontWeight: 500, fontSize: 12 }}
-                onClick={() => onOpenBook(t.bookId!)}
+                onClick={() => onOpenBook(t.bookId!, t.existingHidden ?? t.scope === 'hidden', t.trashed)}
               >
-                立即查看详情 →
+                {t.trashed ? '查看回收站书籍 →' : t.stage === 'duplicate' ? '查看已有书籍 →' : '立即查看详情 →'}
               </button>
             )}
             {t.stage === 'error' && t.error && (

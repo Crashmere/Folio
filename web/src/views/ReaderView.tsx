@@ -71,6 +71,7 @@ interface ReaderViewProps {
   onUpdateHighlightNote: (id: string, note: string) => void;
   onDeleteHighlight: (id: string) => void;
   onExit: () => void;
+  onIframeKeyDown?: (e: KeyboardEvent) => void;
 }
 
 type ActivePopover = 'none' | 'toc' | 'bookmarks' | 'notes' | 'theme' | 'search';
@@ -773,6 +774,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   onUpdateHighlightNote,
   onDeleteHighlight,
   onExit,
+  onIframeKeyDown,
 }) => {
   const palette = resolveAppleTheme(settings.theme, settings.darkAppearance);
   const isPdf = book.format === 'pdf';
@@ -781,6 +783,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const initialLocationRef = useRef(initialLocation);
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+  const onIframeKeyDownRef = useRef(onIframeKeyDown);
+  onIframeKeyDownRef.current = onIframeKeyDown;
 
   const [chapterIndex, setChapterIndex] = useState(
     () => isPdf ? clampSection(initialLocation?.chapterIndex ?? book.currentChapterIndex, book.chapters.length) : book.currentChapterIndex
@@ -1670,6 +1674,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       });
 
       // Forward keyboard shortcuts from inside iframe
+      doc.addEventListener(
+        'keydown',
+        (ev: KeyboardEvent) => {
+          onIframeKeyDownRef.current?.(ev);
+        },
+        { capture: true, signal }
+      );
       doc.addEventListener('keydown', handleSharedKeyDown, { signal });
 
       // Reveal Apple Books floating pills when cursor moves near top/bottom/edges inside iframe
