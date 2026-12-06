@@ -1,13 +1,18 @@
 import type { BookFormat, ShelfStatus } from './types';
 
+export type LibraryScope = 'works' | 'series' | 'solo' | 'flat';
+export type LibraryViewMode = 'grid' | 'shelf' | 'list';
+export type LibrarySortBy = 'recent' | 'added' | 'volume' | 'title';
+
 export interface LibraryFilters {
   searchQuery: string;
   selectedTag: string | null;
   selectedSeries: string | null;
+  scope: LibraryScope;
   statusFilter: ShelfStatus | 'all';
   formatFilter: BookFormat | 'all';
-  sortBy: 'recent' | 'added' | 'title' | 'progress';
-  viewMode: 'grid' | 'list';
+  sortBy: LibrarySortBy;
+  viewMode: LibraryViewMode;
 }
 
 export type BookDetailTab = 'toc' | 'bookmarks' | 'file';
@@ -15,7 +20,6 @@ export type BookDetailTab = 'toc' | 'bookmarks' | 'file';
 export type Page =
   | { kind: 'home' }
   | { kind: 'library'; filters: LibraryFilters }
-  | { kind: 'series'; name?: string }
   | { kind: 'stats'; date?: string }
   | { kind: 'trash' }
   | { kind: 'book'; id: string; tab?: BookDetailTab };
@@ -26,6 +30,7 @@ export const DEFAULT_LIBRARY_FILTERS: LibraryFilters = {
   searchQuery: '',
   selectedTag: null,
   selectedSeries: null,
+  scope: 'works',
   statusFilter: 'all',
   formatFilter: 'all',
   sortBy: 'recent',
@@ -47,14 +52,25 @@ export function readPage({ pathname, search }: Pick<Location, 'pathname' | 'sear
           searchQuery: query.get('q') ?? '',
           selectedTag: query.get('tag') || null,
           selectedSeries: query.get('series') || null,
+          scope: readChoice(query.get('scope'), ['works', 'series', 'solo', 'flat'], 'works'),
           statusFilter: readChoice(query.get('status'), ['unread', 'reading', 'finished', 'archived'], 'all'),
           formatFilter: readChoice(query.get('format'), ['epub', 'pdf', 'mobi', 'azw3', 'txt', 'md'], 'all'),
-          sortBy: readChoice(query.get('sort'), ['added', 'title', 'progress'], 'recent'),
-          viewMode: query.get('view') === 'list' ? 'list' : 'grid',
+          sortBy: readChoice(query.get('sort'), ['recent', 'added', 'volume', 'title'], 'recent'),
+          viewMode: readChoice(query.get('view'), ['grid', 'shelf', 'list'], 'grid'),
         },
       };
-    case 'series':
-      return { kind: 'series', name: query.get('name') || undefined };
+    // Legacy /folio/series and /folio/series?name=xxx map seamlessly into Library
+    case 'series': {
+      const name = query.get('name') || null;
+      return {
+        kind: 'library',
+        filters: {
+          ...DEFAULT_LIBRARY_FILTERS,
+          selectedSeries: name,
+          scope: name ? 'works' : 'series',
+        },
+      };
+    }
     case 'stats':
       return { kind: 'stats', date: query.get('date') || undefined };
     case 'trash':
@@ -79,15 +95,13 @@ export function pageHref(page: Page): string {
       if (filters.searchQuery) query.set('q', filters.searchQuery);
       if (filters.selectedTag) query.set('tag', filters.selectedTag);
       if (filters.selectedSeries) query.set('series', filters.selectedSeries);
+      if (filters.scope !== 'works') query.set('scope', filters.scope);
       if (filters.statusFilter !== 'all') query.set('status', filters.statusFilter);
       if (filters.formatFilter !== 'all') query.set('format', filters.formatFilter);
       if (filters.sortBy !== 'recent') query.set('sort', filters.sortBy);
       if (filters.viewMode !== 'grid') query.set('view', filters.viewMode);
       break;
     }
-    case 'series':
-      if (page.name) query.set('name', page.name);
-      break;
     case 'stats':
       if (page.date) query.set('date', page.date);
       break;

@@ -38,6 +38,21 @@ export function formatSeriesBadge(series: string, index?: number): string {
   return idx ? `${series} ${idx}` : series;
 }
 
+export function shortSeriesVolumeTitle(book: Book): string {
+  const seriesName = normalizeSeriesName(book.series);
+  if (!seriesName) return book.title;
+  const colonIdx = Math.max(book.title.indexOf('：'), book.title.indexOf(':'));
+  if (colonIdx > 0 && colonIdx < book.title.length - 1) {
+    return book.title.slice(colonIdx + 1).trim();
+  }
+  let stripped = book.title.startsWith(seriesName) ? book.title.slice(seriesName.length) : book.title;
+  stripped = stripped
+    .replace(/^[\s·：:，,\-ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]+/, '')
+    .replace(/^与/, '')
+    .trim();
+  return stripped || book.title;
+}
+
 export function compareSeriesBooks(a: Book, b: Book): number {
   const ai = a.seriesIndex != null && Number.isFinite(a.seriesIndex) ? a.seriesIndex : Number.POSITIVE_INFINITY;
   const bi = b.seriesIndex != null && Number.isFinite(b.seriesIndex) ? b.seriesIndex : Number.POSITIVE_INFINITY;

@@ -5,7 +5,6 @@ import {
   BookOpen,
   FileUp,
   Home,
-  Layers,
   Library,
   Moon,
   PanelLeftClose,
@@ -47,13 +46,13 @@ import {
 } from './api';
 import { HomeView } from './views/HomeView';
 import { LibraryView } from './views/LibraryView';
-import { SeriesView } from './views/SeriesView';
 import { StatsView } from './views/StatsView';
 import { BookDetailView } from './views/BookDetailView';
 import { ReaderView } from './views/ReaderView';
 import { UploadQueue } from './components/UploadQueue';
 import { DEFAULT_LIBRARY_FILTERS, pageHref, readPage, type LibraryFilters, type Page } from './navigation';
-import { getAllSeriesNames, normalizeSeriesName } from './utils/series';
+import { normalizeSeriesName } from './utils/series';
+import { countLibraryWorks } from './utils/libraryWorks';
 import { useEscapeHandler } from './utils/useEscapeHandler';
 
 interface CatalogState {
@@ -122,7 +121,6 @@ function bookBackLabel(page: Page): string {
   switch (page.kind) {
     case 'book': return '返回上一本';
     case 'home': return '返回书房';
-    case 'series': return page.name ? `返回「${page.name}」` : '返回系列合集';
     case 'stats': return '返回阅读统计';
     case 'trash': return '返回回收站';
     default: return '返回书库';
@@ -137,6 +135,11 @@ export const App: React.FC = () => {
   const readerRequest = useRef(0);
 
   useEffect(() => {
+    // Normalize legacy /folio/series URLs to canonical /folio/library without reload
+    const canonical = pageHref(page);
+    if (window.location.pathname + window.location.search !== canonical) {
+      window.history.replaceState(window.history.state, '', canonical);
+    }
     const onPopState = () => {
       readerRequest.current++;
       setReader(null);
@@ -399,11 +402,25 @@ export const App: React.FC = () => {
   const activeBooks = books.filter((b) => !b.trashedAt);
   const trashedBooks = books.filter((b) => Boolean(b.trashedAt));
   const allTags = Array.from(new Set(activeBooks.flatMap((b) => b.tags)));
-  const allSeriesNames = getAllSeriesNames(books);
+  const libraryCounts = countLibraryWorks(books);
 
   const openTrash = () => navigate({ kind: 'trash' });
-  const openSeries = (name: string | null, replace = false) =>
-    navigate({ kind: 'series', name: normalizeSeriesName(name) }, replace);
+  const openSeries = (name: string | null, replace = false) => {
+    const normalized = normalizeSeriesName(name) ?? null;
+    const preserveViewMode = page.kind === 'library' ? page.filters.viewMode : DEFAULT_LIBRARY_FILTERS.viewMode;
+    navigate(
+      {
+        kind: 'library',
+        filters: {
+          ...DEFAULT_LIBRARY_FILTERS,
+          viewMode: preserveViewMode,
+          scope: normalized ? 'works' : 'series',
+          selectedSeries: normalized,
+        },
+      },
+      replace
+    );
+  };
 
   const openBookDetail = (id: string) => {
     const book = books.find((b) => b.id === id);
@@ -748,19 +765,10 @@ export const App: React.FC = () => {
               <Library size={16} />
               {!sidebarCollapsed && <span>全部藏书</span>}
             </span>
-            {!sidebarCollapsed && <span className="nav-count">{activeBooks.length}</span>}
-          </button>
-
-          <button
-            className={`nav-item ${page.kind === 'series' ? 'active' : ''}`}
-            onClick={() => openSeries(null)}
-          >
-            <span className="nav-item-left">
-              <Layers size={16} />
-              {!sidebarCollapsed && <span>系列合集</span>}
-            </span>
-            {!sidebarCollapsed && allSeriesNames.length > 0 && (
-              <span className="nav-count">{allSeriesNames.length}</span>
+            {!sidebarCollapsed && (
+              <span className="nav-count">
+                {libraryCounts.workCount} 部 · {libraryCounts.bookCount} 册
+              </span>
             )}
           </button>
 
@@ -889,16 +897,6 @@ export const App: React.FC = () => {
               onNavigateLibrary={() => openLibrary()}
               onNavigateStats={() => navigate({ kind: 'stats' })}
             />
-          ) : page.kind === 'series' ? (
-            <SeriesView
-              books={books}
-              focusedSeries={page.name ?? null}
-              onSelectFocusedSeries={openSeries}
-              onOpenDetail={openBookDetail}
-              onOpenReader={(id) => openBookReader(id)}
-              onFilterInLibrary={(name) => openLibrary({ selectedSeries: name })}
-              onBatchUpdateBooks={batchUpdateBooks}
-            />
           ) : page.kind === 'stats' ? (
             <StatsView
               books={books}
@@ -916,18 +914,20 @@ export const App: React.FC = () => {
               isTrashView={page.kind === 'trash'}
               {...libraryFilters}
               onChangeViewMode={(viewMode) => updateLibraryFilters({ viewMode })}
+              onChangeScope={(scope) => updateLibraryFilters({ scope })}
               onChangeStatusFilter={(statusFilter) => updateLibraryFilters({ statusFilter })}
               onChangeFormatFilter={(formatFilter) => updateLibraryFilters({ formatFilter })}
-              seriesNames={allSeriesNames}
               onChangeSeriesFilter={(selectedSeries) => updateLibraryFilters({ selectedSeries })}
               onOpenSeries={openSeries}
               onClearTag={() => updateLibraryFilters({ selectedTag: null })}
+              onClearSearch={() => updateLibraryFilters({ searchQuery: '' })}
               onChangeSort={(sortBy) => updateLibraryFilters({ sortBy })}
               onOpenDetail={openBookDetail}
               onOpenReader={(id) => openBookReader(id)}
               onOpenTrash={openTrash}
               onRestoreBook={restoreBook}
               onPurgeBook={purgeBook}
+              onBatchUpdateBooks={batchUpdateBooks}
             />
           )}
         </div>
@@ -946,12 +946,6 @@ export const App: React.FC = () => {
           onClick={() => openLibrary()}
         >
           <BookMarked size={18} /> 藏书
-        </button>
-        <button
-          style={{ color: page.kind === 'series' ? 'var(--ui-accent)' : 'var(--ui-text-secondary)', fontSize: 11, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3 }}
-          onClick={() => openSeries(null)}
-        >
-          <Layers size={18} /> 系列
         </button>
         <button
           style={{ color: page.kind === 'stats' ? 'var(--ui-accent)' : 'var(--ui-text-secondary)', fontSize: 11, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3 }}
