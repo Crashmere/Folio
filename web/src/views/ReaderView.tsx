@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Book,
   Bookmark,
@@ -82,13 +82,141 @@ interface JumpHistoryEntry extends ReadingLocation {
 type JumpTarget = ReadingLocation & { href?: string; anchor?: number };
 
 interface SelectionMenuState {
-  x: number;
-  y: number;
+  anchorX: number;
+  aboveAnchorX: number;
+  belowAnchorX: number;
+  selTop: number;
+  selBottom: number;
+  pointerY: number;
   text: string;
   chapterIndex: number;
   pageNumber: number;
   cfi: string;
   showNoteInput: boolean;
+}
+
+interface SelectionBarPos {
+  left: number;
+  top: number;
+  placement: 'above' | 'below';
+  caretLeft: number;
+  showCaret: boolean;
+}
+
+interface ScreenBox {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+function computeSelectionAnchor(
+  range: Range,
+  iframeRect: DOMRect,
+  hostRect: DOMRect | null,
+  mouseClientX: number,
+  mouseClientY: number
+): Pick<SelectionMenuState, 'anchorX' | 'aboveAnchorX' | 'belowAnchorX' | 'selTop' | 'selBottom' | 'pointerY'> | null {
+  const visLeft = Math.max(0, hostRect ? hostRect.left : 0);
+  const visRight = Math.min(window.innerWidth, hostRect ? hostRect.right : window.innerWidth);
+  const visTop = Math.max(0, hostRect ? hostRect.top : 0);
+  const visBottom = Math.min(window.innerHeight, hostRect ? hostRect.bottom : window.innerHeight);
+
+  const toVisibleBox = (r: DOMRect): ScreenBox | null => {
+    if (r.width < 0.5 || r.height < 0.5) return null;
+    const left = iframeRect.left + r.left;
+    const right = iframeRect.left + r.right;
+    const top = iframeRect.top + r.top;
+    const bottom = iframeRect.top + r.bottom;
+    if (right <= visLeft || left >= visRight || bottom <= visTop || top >= visBottom) {
+      return null;
+    }
+    return {
+      left: Math.max(visLeft, left),
+      right: Math.min(visRight, right),
+      top: Math.max(visTop, top),
+      bottom: Math.min(visBottom, bottom),
+    };
+  };
+
+  let boxes = Array.from(range.getClientRects())
+    .map(toVisibleBox)
+    .filter((b): b is ScreenBox => b !== null);
+
+  if (boxes.length === 0) {
+    const fallback = toVisibleBox(range.getBoundingClientRect());
+    if (!fallback) return null;
+    boxes = [fallback];
+  }
+
+  const pointerX = iframeRect.left + mouseClientX;
+  const pointerY = iframeRect.top + mouseClientY;
+
+  // Group boxes into horizontal column clusters so cross-column selections anchor to the pointer's column
+  const sortedByLeft = [...boxes].sort((a, b) => a.left - b.left);
+  const clusters: Array<{ boxes: ScreenBox[]; minLeft: number; maxRight: number; minTop: number; maxBottom: number }> = [];
+  for (const box of sortedByLeft) {
+    const prev = clusters[clusters.length - 1];
+    if (prev && box.left <= prev.maxRight + 24) {
+      prev.boxes.push(box);
+      prev.maxRight = Math.max(prev.maxRight, box.right);
+      prev.minTop = Math.min(prev.minTop, box.top);
+      prev.maxBottom = Math.max(prev.maxBottom, box.bottom);
+    } else {
+      clusters.push({
+        boxes: [box],
+        minLeft: box.left,
+        maxRight: box.right,
+        minTop: box.top,
+        maxBottom: box.bottom,
+      });
+    }
+  }
+
+  let activeCluster = clusters[0];
+  if (clusters.length > 1) {
+    const containing = clusters.find((c) => pointerX >= c.minLeft - 16 && pointerX <= c.maxRight + 16);
+    if (containing) {
+      activeCluster = containing;
+    } else {
+      let bestDist = Infinity;
+      for (const c of clusters) {
+        const cx = (c.minLeft + c.maxRight) / 2;
+        const cy = (c.minTop + c.maxBottom) / 2;
+        const dist = Math.hypot(pointerX - cx, pointerY - cy);
+        if (dist < bestDist) {
+          bestDist = dist;
+          activeCluster = c;
+        }
+      }
+    }
+  }
+
+  const activeBoxes = activeCluster.boxes;
+  const selTop = activeCluster.minTop;
+  const selBottom = activeCluster.maxBottom;
+  const anchorX = (activeCluster.minLeft + activeCluster.maxRight) / 2;
+
+  const topLineBoxes = activeBoxes.filter((b) => b.top <= selTop + 10);
+  const aboveAnchorX =
+    topLineBoxes.length > 0
+      ? (Math.min(...topLineBoxes.map((b) => b.left)) + Math.max(...topLineBoxes.map((b) => b.right))) / 2
+      : anchorX;
+
+  const bottomLineBoxes = activeBoxes.filter((b) => b.bottom >= selBottom - 10);
+  const belowAnchorX =
+    bottomLineBoxes.length > 0
+      ? (Math.min(...bottomLineBoxes.map((b) => b.left)) + Math.max(...bottomLineBoxes.map((b) => b.right))) / 2
+      : anchorX;
+
+  return {
+    anchorX,
+    aboveAnchorX,
+    belowAnchorX,
+    selTop,
+    selBottom,
+    pointerY,
+  };
 }
 
 interface BookmarkContextMenu {
@@ -334,6 +462,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [searchTerm, setSearchTerm] = useState('');
   const [bookmarkMenu, setBookmarkMenu] = useState<BookmarkContextMenu | null>(null);
   const [selectionMenu, setSelectionMenu] = useState<SelectionMenuState | null>(null);
+  const [selectionBarPos, setSelectionBarPos] = useState<SelectionBarPos | null>(null);
+  const selectionBarRef = useRef<HTMLDivElement | null>(null);
   const [noteDraft, setNoteDraft] = useState('');
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [editingNoteText, setEditingNoteText] = useState('');
@@ -1203,27 +1333,35 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       }, { signal });
 
       // Text selection -> Apple Books highlight popover!
-      doc.addEventListener('mouseup', () => {
+      doc.addEventListener('mouseup', (ev: MouseEvent) => {
+        const mouseX = ev.clientX;
+        const mouseY = ev.clientY;
         window.setTimeout(() => {
           if (cancelled) return;
           const sel = doc.getSelection();
           const text = sel?.toString().trim() ?? '';
           if (!text || text.length < 2 || !sel || sel.rangeCount === 0) {
+            setSelectionMenu(null);
             return;
           }
           const range = sel.getRangeAt(0);
-          const rRect = range.getBoundingClientRect();
           const iframeEl = doc.defaultView?.frameElement as HTMLElement | null;
           const iRect = iframeEl?.getBoundingClientRect();
-          if (!iRect || (rRect.width === 0 && rRect.height === 0)) return;
+          if (!iRect) return;
 
-          const x = Math.max(140, Math.min(window.innerWidth - 140, iRect.left + rRect.left + rRect.width / 2));
-          const y = Math.max(66, iRect.top + rRect.top - 10);
+          const anchor = computeSelectionAnchor(
+            range,
+            iRect,
+            host.getBoundingClientRect(),
+            mouseX,
+            mouseY
+          );
+          if (!anchor) return;
+
           const cfi = view.getCFI(index, range);
           setNoteDraft('');
           setSelectionMenu({
-            x,
-            y,
+            ...anchor,
             text,
             chapterIndex: index,
             pageNumber: handlersRef.current.currentBookPage,
@@ -1809,6 +1947,62 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     });
     setCustomizeOpen(false);
   };
+
+  useLayoutEffect(() => {
+    if (!selectionMenu) {
+      setSelectionBarPos(null);
+      return;
+    }
+    const el = selectionBarRef.current;
+    if (!el) return;
+
+    const barWidth = el.offsetWidth || 288;
+    const barHeight = el.offsetHeight || 38;
+    const GAP = 10;
+    const EDGE_PAD = 12;
+    const topSafe = chromeVisible ? 60 : 16;
+    const bottomSafe = 16;
+
+    const canPlaceAbove = selectionMenu.selTop - GAP - barHeight >= topSafe;
+    const canPlaceBelow = selectionMenu.selBottom + GAP + barHeight <= window.innerHeight - bottomSafe;
+
+    let placement: 'above' | 'below' = 'above';
+    let top: number;
+    let targetX: number;
+    let showCaret = true;
+
+    if (canPlaceAbove) {
+      placement = 'above';
+      top = selectionMenu.selTop - GAP - barHeight;
+      targetX = selectionMenu.aboveAnchorX;
+    } else if (canPlaceBelow) {
+      placement = 'below';
+      top = selectionMenu.selBottom + GAP;
+      targetX = selectionMenu.belowAnchorX;
+    } else {
+      placement = 'above';
+      top = Math.max(
+        topSafe,
+        Math.min(window.innerHeight - barHeight - bottomSafe, selectionMenu.pointerY - barHeight - 14)
+      );
+      targetX = selectionMenu.anchorX;
+      showCaret = false;
+    }
+
+    const left = Math.max(
+      EDGE_PAD,
+      Math.min(window.innerWidth - barWidth - EDGE_PAD, Math.round(targetX - barWidth / 2))
+    );
+    const caretLeft = Math.max(18, Math.min(barWidth - 18, Math.round(targetX - left)));
+
+    setSelectionBarPos({
+      left,
+      top: Math.round(top),
+      placement,
+      caretLeft,
+      showCaret,
+    });
+  }, [selectionMenu, chromeVisible, viewportWidth]);
 
   const handleApplyHighlight = (color: HighlightColor, note?: string) => {
     if (!selectionMenu) return;
@@ -2823,10 +3017,31 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       {/* Floating Apple Books Text-Selection Highlight Popover */}
       {selectionMenu && (
         <div
-          className="ab-selection-bar"
-          style={{ left: selectionMenu.x, top: selectionMenu.y }}
+          ref={selectionBarRef}
+          className={`ab-selection-bar ${selectionBarPos?.placement === 'below' ? 'is-below' : 'is-above'}`}
+          style={
+            selectionBarPos
+              ? { left: selectionBarPos.left, top: selectionBarPos.top }
+              : {
+                  left: Math.max(12, Math.min(window.innerWidth - 300, selectionMenu.aboveAnchorX - 144)),
+                  top: Math.max(16, selectionMenu.selTop - 50),
+                  visibility: 'hidden',
+                }
+          }
+          onMouseDown={(e) => {
+            if ((e.target as HTMLElement).tagName !== 'INPUT') {
+              e.preventDefault();
+            }
+          }}
           onClick={(e) => e.stopPropagation()}
         >
+          {selectionBarPos?.showCaret && (
+            <span
+              className="ab-selection-caret"
+              style={{ left: selectionBarPos.caretLeft }}
+              aria-hidden="true"
+            />
+          )}
           {selectionMenu.showNoteInput ? (
             <div className="ab-sel-note-box">
               <input
