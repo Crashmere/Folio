@@ -17,14 +17,12 @@ import {
 } from 'lucide-react';
 import {
   Book,
-  BookFormat,
   Bookmark,
   DailyStat,
   Highlight,
   HighlightColor,
   ReadingLocation,
   ReaderSettings,
-  ShelfStatus,
   UploadTask,
 } from './types';
 import { DEFAULT_READER_SETTINGS } from './themePresets';
@@ -54,10 +52,9 @@ import { StatsView } from './views/StatsView';
 import { BookDetailView } from './views/BookDetailView';
 import { ReaderView } from './views/ReaderView';
 import { UploadQueue } from './components/UploadQueue';
+import { DEFAULT_LIBRARY_FILTERS, pageHref, readPage, type LibraryFilters, type Page } from './navigation';
 import { getAllSeriesNames, normalizeSeriesName } from './utils/series';
 import { useEscapeHandler } from './utils/useEscapeHandler';
-
-type NavTab = 'home' | 'library' | 'series' | 'stats' | 'trash';
 
 interface CatalogState {
   books: Book[];
@@ -107,14 +104,61 @@ function mergeServerBook(existing: Book | undefined, serverBook: Book): Book {
   };
 }
 
+function readNavigation() {
+  const back = window.history.state?.folioBookBack;
+  return {
+    page: readPage(window.location),
+    bookBack: typeof back === 'string' ? back : null,
+  };
+}
+
+function bookBackLabel(page: Page): string {
+  switch (page.kind) {
+    case 'book': return '返回上一本';
+    case 'home': return '返回书房';
+    case 'series': return page.name ? `返回「${page.name}」` : '返回系列合集';
+    case 'stats': return '返回阅读统计';
+    case 'trash': return '返回回收站';
+    default: return '返回书库';
+  }
+}
+
 export const App: React.FC = () => {
   const [uiTheme, setUiTheme] = useState<'light' | 'dark'>(loadStoredUiTheme);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [navTab, setNavTab] = useState<NavTab>('home');
-  const [detailBookStack, setDetailBookStack] = useState<string[]>([]);
-  const detailBookId = detailBookStack[detailBookStack.length - 1] ?? null;
-  const setDetailBookId = (id: string | null) => setDetailBookStack(id ? [id] : []);
+  const [{ page, bookBack }, setNavigation] = useState(readNavigation);
   const [reader, setReader] = useState<{ bookId: string; location?: ReadingLocation } | null>(null);
+  const readerRequest = useRef(0);
+
+  useEffect(() => {
+    const onPopState = () => {
+      readerRequest.current++;
+      setReader(null);
+      setNavigation(readNavigation());
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const navigate = (next: Page, replace = false) => {
+    const href = pageHref(next);
+    if (href === window.location.pathname + window.location.search) return;
+    const state = next.kind === 'book'
+      ? { folioBookBack: replace ? bookBack : bookBackLabel(page) }
+      : null;
+    if (replace) window.history.replaceState(state, '', href);
+    else window.history.pushState(state, '', href);
+    readerRequest.current++;
+    setReader(null);
+    setNavigation(readNavigation());
+  };
+
+  const libraryFilters = page.kind === 'library' ? page.filters : DEFAULT_LIBRARY_FILTERS;
+  const { searchQuery, selectedTag, selectedSeries } = libraryFilters;
+  const openLibrary = (patch: Partial<LibraryFilters> = {}) =>
+    navigate({ kind: 'library', filters: { ...DEFAULT_LIBRARY_FILTERS, ...patch } });
+  const updateLibraryFilters = (patch: Partial<LibraryFilters>) =>
+    navigate({ kind: 'library', filters: { ...libraryFilters, ...patch } }, true);
 
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -125,16 +169,6 @@ export const App: React.FC = () => {
   const [dailyStats, setDailyStats] = useState<DailyStat[]>([]);
   const [readerSettings, setReaderSettings] = useState<ReaderSettings>(loadStoredReaderSettings);
   const [annualGoal, setAnnualGoal] = useState(24);
-
-  // Library filters
-  const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
-  const [statusFilter, setStatusFilter] = useState<ShelfStatus | 'all'>('all');
-  const [formatFilter, setFormatFilter] = useState<BookFormat | 'all'>('all');
-  const [selectedSeries, setSelectedSeries] = useState<string | null>(null);
-  const [focusedSeries, setFocusedSeries] = useState<string | null>(null);
-  const [selectedTag, setSelectedTag] = useState<string | null>(null);
-  const [searchQuery, setSearchQuery] = useState('');
-  const [sortBy, setSortBy] = useState<'recent' | 'added' | 'title' | 'progress'>('recent');
 
   const [dragActive, setDragActive] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
@@ -361,64 +395,33 @@ export const App: React.FC = () => {
   const allTags = Array.from(new Set(activeBooks.flatMap((b) => b.tags)));
   const allSeriesNames = getAllSeriesNames(books);
 
-  useEffect(() => {
-    if (selectedSeries && !allSeriesNames.includes(selectedSeries)) {
-      setSelectedSeries(null);
-    }
-  }, [selectedSeries, allSeriesNames]);
-
-  const openTrash = () => {
-    setDetailBookId(null);
-    setNavTab('trash');
-  };
-
-  const openSeries = (seriesName: string) => {
-    setDetailBookId(null);
-    setFocusedSeries(normalizeSeriesName(seriesName) ?? null);
-    setNavTab('series');
-  };
-
-  const filterLibraryBySeries = (seriesName: string) => {
-    setDetailBookId(null);
-    setSelectedTag(null);
-    setStatusFilter('all');
-    setFormatFilter('all');
-    setSelectedSeries(normalizeSeriesName(seriesName) ?? null);
-    setNavTab('library');
-  };
+  const openTrash = () => navigate({ kind: 'trash' });
+  const openSeries = (name: string | null, replace = false) =>
+    navigate({ kind: 'series', name: normalizeSeriesName(name) }, replace);
 
   const openBookDetail = (id: string) => {
     const book = books.find((b) => b.id === id);
     if (!book) return;
-    setReader(null);
     if (book.trashedAt) {
       openTrash();
       return;
     }
-    setDetailBookStack([id]);
+    if (page.kind !== 'book' || page.id !== id) navigate({ kind: 'book', id });
   };
 
-  const pushBookDetail = (id: string) => {
-    const book = books.find((b) => b.id === id);
-    if (!book) return;
-    setReader(null);
-    if (book.trashedAt) {
-      openTrash();
-      return;
-    }
-    setDetailBookStack((prev) => (prev[prev.length - 1] === id ? prev : [...prev, id]));
-  };
-
-  const popBookDetail = () => {
-    setDetailBookStack((prev) => prev.slice(0, -1));
+  const backFromBook = () => {
+    if (bookBack) window.history.back();
+    else navigate({ kind: 'library', filters: DEFAULT_LIBRARY_FILTERS }, true);
   };
 
   const openBookReader = (id: string, location?: ReadingLocation) => {
     const book = books.find((b) => b.id === id);
     if (!book) return;
+    const request = ++readerRequest.current;
     if ((book.format === 'txt' || book.format === 'md') && book.chapters.length === 0) {
       void fetchBookChapters(id)
         .then((chapters) => {
+          if (request !== readerRequest.current) return;
           setCatalog((prev) => ({
             ...prev,
             books: prev.books.map((b) => (b.id === id ? { ...b, chapters } : b)),
@@ -426,7 +429,7 @@ export const App: React.FC = () => {
           setReader({ bookId: id, location });
         })
         .catch((err) => {
-          showToast(err instanceof Error ? err.message : '加载正文失败');
+          if (request === readerRequest.current) showToast(err instanceof Error ? err.message : '加载正文失败');
         });
       return;
     }
@@ -500,7 +503,7 @@ export const App: React.FC = () => {
   };
 
   const trashBook = (id: string) => {
-    setDetailBookStack((prev) => prev.filter((item) => item !== id));
+    if (page.kind === 'book' && page.id === id) backFromBook();
     setCatalog((prev) => ({
       ...prev,
       books: prev.books.map((b) => (b.id === id ? { ...b, trashedAt: new Date().toISOString() } : b)),
@@ -539,7 +542,6 @@ export const App: React.FC = () => {
   };
 
   const purgeBook = (id: string) => {
-    setDetailBookStack((prev) => prev.filter((item) => item !== id));
     void purgeBookApi(id)
       .then(() => {
         setCatalog((prev) => ({
@@ -618,56 +620,44 @@ export const App: React.FC = () => {
   };
 
   const readerBook = reader ? books.find((b) => b.id === reader.bookId) : null;
-  const detailBook = detailBookId ? books.find((b) => b.id === detailBookId) : null;
-
-  const detailBackLabel =
-    detailBookStack.length > 1
-      ? '返回上一本'
-      : navTab === 'home'
-        ? '返回书房'
-        : navTab === 'series'
-          ? focusedSeries
-            ? `返回「${focusedSeries}」`
-            : '返回系列合集'
-          : navTab === 'stats'
-            ? '返回阅读统计'
-            : '返回书库';
+  const detailBook = page.kind === 'book' ? activeBooks.find((b) => b.id === page.id) : null;
+  const detailBackLabel = bookBack ?? '返回书库';
 
   // Esc Priority 25: blur/clear active topbar search box first
   useEscapeHandler(() => {
     const input = searchInputRef.current;
     if (!input || document.activeElement !== input) return false;
-    if (searchQuery) setSearchQuery('');
+    if (searchQuery) updateLibraryFilters({ searchQuery: '' });
     input.blur();
     return true;
   }, !readerBook, 25);
 
-  // Esc Priority 20: step back out of BookDetailView (supports multi-level sibling stack)
+  // Esc Priority 20: return to the page that opened this book.
   useEscapeHandler(() => {
-    popBookDetail();
-  }, !readerBook && Boolean(detailBook), 20);
+    backFromBook();
+  }, !readerBook && page.kind === 'book', 20);
 
   // Esc Priority 15: step back out of LibraryView search / tag / series sub-views
   useEscapeHandler(() => {
     if (searchQuery.trim()) {
-      setSearchQuery('');
+      updateLibraryFilters({ searchQuery: '' });
       return true;
     }
     if (selectedTag) {
-      setSelectedTag(null);
+      updateLibraryFilters({ selectedTag: null });
       return true;
     }
     if (selectedSeries) {
-      setSelectedSeries(null);
+      updateLibraryFilters({ selectedSeries: null });
       return true;
     }
     return false;
-  }, !readerBook && !detailBook && navTab === 'library' && Boolean(searchQuery.trim() || selectedTag || selectedSeries), 15);
+  }, !readerBook && page.kind === 'library' && Boolean(searchQuery.trim() || selectedTag || selectedSeries), 15);
 
   // Esc Priority 10: return from Trash sub-view to Library
   useEscapeHandler(() => {
-    setNavTab('library');
-  }, !readerBook && !detailBook && navTab === 'trash', 10);
+    openLibrary();
+  }, !readerBook && page.kind === 'trash', 10);
 
   return (
     <div
@@ -716,10 +706,7 @@ export const App: React.FC = () => {
           {!sidebarCollapsed && (
             <button
               className="brand-logo"
-              onClick={() => {
-                setDetailBookId(null);
-                setNavTab('home');
-              }}
+              onClick={() => navigate({ kind: 'home' })}
             >
               <span className="brand-mark">
                 <BookOpen size={16} />
@@ -738,11 +725,8 @@ export const App: React.FC = () => {
 
         <nav className="nav-section">
           <button
-            className={`nav-item ${navTab === 'home' && !detailBookId ? 'active' : ''}`}
-            onClick={() => {
-              setDetailBookId(null);
-              setNavTab('home');
-            }}
+            className={`nav-item ${page.kind === 'home' ? 'active' : ''}`}
+            onClick={() => navigate({ kind: 'home' })}
           >
             <span className="nav-item-left">
               <Home size={16} />
@@ -751,14 +735,8 @@ export const App: React.FC = () => {
           </button>
 
           <button
-            className={`nav-item ${navTab === 'library' && !detailBookId ? 'active' : ''}`}
-            onClick={() => {
-              setDetailBookId(null);
-              setSelectedTag(null);
-              setSelectedSeries(null);
-              setStatusFilter('all');
-              setNavTab('library');
-            }}
+            className={`nav-item ${page.kind === 'library' ? 'active' : ''}`}
+            onClick={() => openLibrary()}
           >
             <span className="nav-item-left">
               <Library size={16} />
@@ -768,12 +746,8 @@ export const App: React.FC = () => {
           </button>
 
           <button
-            className={`nav-item ${navTab === 'series' && !detailBookId ? 'active' : ''}`}
-            onClick={() => {
-              setDetailBookId(null);
-              setFocusedSeries(null);
-              setNavTab('series');
-            }}
+            className={`nav-item ${page.kind === 'series' ? 'active' : ''}`}
+            onClick={() => openSeries(null)}
           >
             <span className="nav-item-left">
               <Layers size={16} />
@@ -785,11 +759,8 @@ export const App: React.FC = () => {
           </button>
 
           <button
-            className={`nav-item ${navTab === 'stats' && !detailBookId ? 'active' : ''}`}
-            onClick={() => {
-              setDetailBookId(null);
-              setNavTab('stats');
-            }}
+            className={`nav-item ${page.kind === 'stats' ? 'active' : ''}`}
+            onClick={() => navigate({ kind: 'stats' })}
           >
             <span className="nav-item-left">
               <BarChart3 size={16} />
@@ -798,7 +769,7 @@ export const App: React.FC = () => {
           </button>
 
           <button
-            className={`nav-item ${navTab === 'trash' && !detailBookId ? 'active' : ''}`}
+            className={`nav-item ${page.kind === 'trash' ? 'active' : ''}`}
             onClick={openTrash}
           >
             <span className="nav-item-left">
@@ -818,12 +789,11 @@ export const App: React.FC = () => {
               {allTags.map((tag) => (
                 <button
                   key={tag}
-                  className={`tag-pill ${selectedTag === tag && navTab === 'library' ? 'active' : ''}`}
-                  onClick={() => {
-                    setDetailBookId(null);
-                    setSelectedTag(selectedTag === tag ? null : tag);
-                    setNavTab('library');
-                  }}
+                  className={`tag-pill ${selectedTag === tag ? 'active' : ''}`}
+                  onClick={() => navigate({
+                    kind: 'library',
+                    filters: { ...libraryFilters, selectedTag: selectedTag === tag ? null : tag },
+                  })}
                 >
                   #{tag}
                 </button>
@@ -856,15 +826,8 @@ export const App: React.FC = () => {
               value={searchQuery}
               onChange={(e) => {
                 const nextQuery = e.target.value;
-                setSearchQuery(nextQuery);
-                if (nextQuery.trim() && (navTab !== 'library' || detailBookId)) {
-                  setDetailBookId(null);
-                  setSelectedTag(null);
-                  setSelectedSeries(null);
-                  setStatusFilter('all');
-                  setFormatFilter('all');
-                  setNavTab('library');
-                }
+                if (page.kind === 'library') updateLibraryFilters({ searchQuery: nextQuery });
+                else if (nextQuery) openLibrary({ searchQuery: nextQuery });
               }}
               placeholder="搜索书名、作者或系列..."
             />
@@ -876,7 +839,7 @@ export const App: React.FC = () => {
           </div>
         </header>
 
-        <div key={detailBook ? `detail-${detailBook.id}` : `tab-${navTab}`} className="view-stage">
+        <div key={page.kind === 'book' ? `detail-${page.id}` : page.kind} className="view-stage">
           {loading ? (
             <div className="page-container" style={{ paddingTop: 72, textAlign: 'center', color: 'var(--ui-text-secondary)' }}>
               正在加载书库...
@@ -888,70 +851,72 @@ export const App: React.FC = () => {
                 <RefreshCw size={14} /> 重试加载
               </button>
             </div>
-          ) : detailBook ? (
-            <BookDetailView
-              book={detailBook}
-              allBooks={books}
-              bookmarks={bookmarks.filter((bm) => bm.bookId === detailBook.id)}
-              backLabel={detailBackLabel}
-              onBack={popBookDetail}
-              onOpenBook={pushBookDetail}
-              onOpenSeries={openSeries}
-              onOpenReader={(location) => openBookReader(detailBook.id, location)}
-              onUpdateBook={(id, patch) => updateBook(id, patch, '已保存更新')}
-              onUploadCover={uploadCover}
-              onTrashBook={trashBook}
-            />
-          ) : navTab === 'home' ? (
+          ) : page.kind === 'book' ? (
+            detailBook ? (
+              <BookDetailView
+                book={detailBook}
+                allBooks={books}
+                bookmarks={bookmarks.filter((bm) => bm.bookId === detailBook.id)}
+                activeTab={page.tab ?? 'toc'}
+                onSelectTab={(tab) => navigate({ ...page, tab }, true)}
+                backLabel={detailBackLabel}
+                onBack={backFromBook}
+                onOpenBook={openBookDetail}
+                onOpenSeries={openSeries}
+                onOpenReader={(location) => openBookReader(detailBook.id, location)}
+                onUpdateBook={(id, patch) => updateBook(id, patch, '已保存更新')}
+                onUploadCover={uploadCover}
+                onTrashBook={trashBook}
+              />
+            ) : (
+              <div className="page-container">
+                <p>书籍不存在或已移入回收站。</p>
+                <button className="btn btn-secondary" onClick={backFromBook}>{detailBackLabel}</button>
+              </div>
+            )
+          ) : page.kind === 'home' ? (
             <HomeView
               books={books}
               stats={dailyStats}
               onOpenReader={(id) => openBookReader(id)}
               onOpenDetail={openBookDetail}
-              onNavigateLibrary={() => setNavTab('library')}
-              onNavigateStats={() => setNavTab('stats')}
+              onNavigateLibrary={() => openLibrary()}
+              onNavigateStats={() => navigate({ kind: 'stats' })}
             />
-          ) : navTab === 'series' ? (
+          ) : page.kind === 'series' ? (
             <SeriesView
               books={books}
-              focusedSeries={focusedSeries}
-              onSelectFocusedSeries={setFocusedSeries}
+              focusedSeries={page.name ?? null}
+              onSelectFocusedSeries={openSeries}
               onOpenDetail={openBookDetail}
               onOpenReader={(id) => openBookReader(id)}
-              onFilterInLibrary={filterLibraryBySeries}
+              onFilterInLibrary={(name) => openLibrary({ selectedSeries: name })}
               onBatchUpdateBooks={batchUpdateBooks}
             />
-          ) : navTab === 'stats' ? (
+          ) : page.kind === 'stats' ? (
             <StatsView
               books={books}
               stats={dailyStats}
               annualGoal={annualGoal}
               onChangeAnnualGoal={updateAnnualGoal}
               onOpenDetail={openBookDetail}
-              onFilterByStatus={(s) => {
-                setStatusFilter(s);
-                setNavTab('library');
-              }}
+              selectedDate={page.date}
+              onSelectDate={(date) => navigate({ kind: 'stats', date }, true)}
+              onFilterByStatus={(statusFilter) => openLibrary({ statusFilter })}
             />
           ) : (
             <LibraryView
               books={books}
-              isTrashView={navTab === 'trash'}
-              viewMode={viewMode}
-              onChangeViewMode={setViewMode}
-              statusFilter={statusFilter}
-              onChangeStatusFilter={setStatusFilter}
-              formatFilter={formatFilter}
-              onChangeFormatFilter={setFormatFilter}
-              selectedSeries={selectedSeries}
+              isTrashView={page.kind === 'trash'}
+              {...libraryFilters}
+              onChangeViewMode={(viewMode) => updateLibraryFilters({ viewMode })}
+              onChangeStatusFilter={(statusFilter) => updateLibraryFilters({ statusFilter })}
+              onChangeFormatFilter={(formatFilter) => updateLibraryFilters({ formatFilter })}
               seriesNames={allSeriesNames}
-              onChangeSeriesFilter={setSelectedSeries}
+              onChangeSeriesFilter={(selectedSeries) => updateLibraryFilters({ selectedSeries })}
               onOpenSeries={openSeries}
-              selectedTag={selectedTag}
-              onClearTag={() => setSelectedTag(null)}
-              searchQuery={searchQuery}
-              sortBy={sortBy}
-              onChangeSort={setSortBy}
+              onClearTag={() => updateLibraryFilters({ selectedTag: null })}
+              onChangeSort={(sortBy) => updateLibraryFilters({ sortBy })}
               onOpenDetail={openBookDetail}
               onOpenReader={(id) => openBookReader(id)}
               onOpenTrash={openTrash}
@@ -965,39 +930,26 @@ export const App: React.FC = () => {
       {/* Mobile Bottom Navigation */}
       <nav className="mobile-bottom-nav">
         <button
-          style={{ color: navTab === 'home' && !detailBookId ? 'var(--ui-accent)' : 'var(--ui-text-secondary)', fontSize: 11, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3 }}
-          onClick={() => {
-            setDetailBookId(null);
-            setNavTab('home');
-          }}
+          style={{ color: page.kind === 'home' ? 'var(--ui-accent)' : 'var(--ui-text-secondary)', fontSize: 11, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3 }}
+          onClick={() => navigate({ kind: 'home' })}
         >
           <Home size={18} /> 书房
         </button>
         <button
-          style={{ color: navTab === 'library' && !detailBookId ? 'var(--ui-accent)' : 'var(--ui-text-secondary)', fontSize: 11, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3 }}
-          onClick={() => {
-            setDetailBookId(null);
-            setNavTab('library');
-          }}
+          style={{ color: page.kind === 'library' ? 'var(--ui-accent)' : 'var(--ui-text-secondary)', fontSize: 11, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3 }}
+          onClick={() => openLibrary()}
         >
           <BookMarked size={18} /> 藏书
         </button>
         <button
-          style={{ color: navTab === 'series' && !detailBookId ? 'var(--ui-accent)' : 'var(--ui-text-secondary)', fontSize: 11, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3 }}
-          onClick={() => {
-            setDetailBookId(null);
-            setFocusedSeries(null);
-            setNavTab('series');
-          }}
+          style={{ color: page.kind === 'series' ? 'var(--ui-accent)' : 'var(--ui-text-secondary)', fontSize: 11, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3 }}
+          onClick={() => openSeries(null)}
         >
           <Layers size={18} /> 系列
         </button>
         <button
-          style={{ color: navTab === 'stats' && !detailBookId ? 'var(--ui-accent)' : 'var(--ui-text-secondary)', fontSize: 11, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3 }}
-          onClick={() => {
-            setDetailBookId(null);
-            setNavTab('stats');
-          }}
+          style={{ color: page.kind === 'stats' ? 'var(--ui-accent)' : 'var(--ui-text-secondary)', fontSize: 11, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3 }}
+          onClick={() => navigate({ kind: 'stats' })}
         >
           <BarChart3 size={18} /> 统计
         </button>

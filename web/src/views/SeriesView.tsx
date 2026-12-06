@@ -30,7 +30,7 @@ import { useEscapeHandler } from '../utils/useEscapeHandler';
 interface SeriesViewProps {
   books: Book[];
   focusedSeries: string | null;
-  onSelectFocusedSeries: (seriesName: string | null) => void;
+  onSelectFocusedSeries: (seriesName: string | null, replace?: boolean) => void;
   onOpenDetail: (bookId: string) => void;
   onOpenReader: (bookId: string) => void;
   onFilterInLibrary: (seriesName: string) => void;
@@ -88,7 +88,7 @@ export const SeriesView: React.FC<SeriesViewProps> = ({
   // Reset focusedSeries if that series no longer exists
   useEffect(() => {
     if (focusedSeries && !groups.some((g) => g.name === focusedSeries)) {
-      onSelectFocusedSeries(null);
+      onSelectFocusedSeries(null, true);
     }
   }, [focusedSeries, groups, onSelectFocusedSeries]);
 
@@ -172,7 +172,7 @@ export const SeriesView: React.FC<SeriesViewProps> = ({
         `已将系列重命名为「${target}」`
       );
     }
-    if (focusedSeries === group.name) onSelectFocusedSeries(target);
+    if (focusedSeries === group.name) onSelectFocusedSeries(target, true);
     setManagingSeries(target);
     setRenameInput(target);
   };
@@ -255,7 +255,7 @@ export const SeriesView: React.FC<SeriesViewProps> = ({
       })),
       `已解散系列「${target.name}」（藏书已保留）`
     );
-    if (focusedSeries === target.name) onSelectFocusedSeries(null);
+    if (focusedSeries === target.name) onSelectFocusedSeries(null, true);
     if (managingSeries === target.name) setManagingSeries(null);
     setPendingDissolve(null);
   };
@@ -320,7 +320,7 @@ export const SeriesView: React.FC<SeriesViewProps> = ({
     );
     setPickerModal(null);
     if (focusedSeries && focusedSeries !== normalizedPickerName) {
-      onSelectFocusedSeries(normalizedPickerName);
+      onSelectFocusedSeries(normalizedPickerName, true);
     }
   };
 

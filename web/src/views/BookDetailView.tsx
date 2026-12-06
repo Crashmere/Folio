@@ -29,11 +29,14 @@ import {
   parseSeriesIndexInput,
 } from '../utils/series';
 import { useEscapeHandler } from '../utils/useEscapeHandler';
+import type { BookDetailTab } from '../navigation';
 
 interface BookDetailViewProps {
   book: Book;
   allBooks: Book[];
   bookmarks: Bookmark[];
+  activeTab: BookDetailTab;
+  onSelectTab: (tab: BookDetailTab) => void;
   backLabel?: string;
   onBack: () => void;
   onOpenBook: (bookId: string) => void;
@@ -59,6 +62,8 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
   book,
   allBooks,
   bookmarks,
+  activeTab,
+  onSelectTab,
   backLabel = '返回书库',
   onBack,
   onOpenBook,
@@ -85,7 +90,6 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
     if (!name) return undefined;
     return getNextSeriesIndex(allBooks, name, book.id);
   }, [allBooks, book.id, draft?.series]);
-  const [activeTab, setActiveTab] = useState<'toc' | 'bookmarks' | 'file'>('toc');
   const [tocItems, setTocItems] = useState<TocItem[]>(() => getCachedBookToc(book) ?? []);
   const [tocLoading, setTocLoading] = useState(
     () => getCachedBookToc(book) === null && book.format !== 'pdf' && Boolean(book.localFile ?? book.epubUrl)
@@ -192,8 +196,8 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
     }
   };
 
-  const handleSelectTab = (tab: 'toc' | 'bookmarks' | 'file') => {
-    setActiveTab(tab);
+  const handleSelectTab = (tab: BookDetailTab) => {
+    onSelectTab(tab);
     scrollToDetailSectionTop();
   };
 

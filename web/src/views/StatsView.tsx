@@ -9,6 +9,8 @@ interface StatsViewProps {
   stats: DailyStat[];
   annualGoal: number;
   onChangeAnnualGoal: (goal: number) => void;
+  selectedDate?: string;
+  onSelectDate: (date?: string) => void;
   onOpenDetail: (bookId: string) => void;
   onFilterByStatus: (status: Book['shelfStatus']) => void;
 }
@@ -18,19 +20,21 @@ export const StatsView: React.FC<StatsViewProps> = ({
   stats,
   annualGoal,
   onChangeAnnualGoal,
+  selectedDate,
+  onSelectDate,
   onOpenDetail,
   onFilterByStatus,
 }) => {
   const [goalDraft, setGoalDraft] = useState<string | null>(null);
-  const [selectedDay, setSelectedDay] = useState<DailyStat | null>(null);
+  const selectedDay = stats.find((day) => day.date === selectedDate);
 
   useEscapeHandler(() => {
     setGoalDraft(null);
   }, goalDraft !== null, 40);
 
   useEscapeHandler(() => {
-    setSelectedDay(null);
-  }, selectedDay !== null, 30);
+    onSelectDate();
+  }, Boolean(selectedDay), 30);
 
   const activeBooks = books.filter((b) => !b.trashedAt);
   const finishedBooks = activeBooks.filter((b) => b.shelfStatus === 'finished');
@@ -120,7 +124,7 @@ export const StatsView: React.FC<StatsViewProps> = ({
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <span style={{ fontWeight: 600, fontSize: 15 }}>近 7 天阅读时长（点击柱条查看当日阅读书目）</span>
           {selectedDay && (
-            <button style={{ fontSize: 12, color: 'var(--ui-accent)' }} onClick={() => setSelectedDay(null)}>
+            <button style={{ fontSize: 12, color: 'var(--ui-accent)' }} onClick={() => onSelectDate()}>
               清除选中
             </button>
           )}
@@ -133,7 +137,7 @@ export const StatsView: React.FC<StatsViewProps> = ({
               <button
                 key={d.date}
                 className={`bar-col ${isSel ? 'active' : ''}`}
-                onClick={() => setSelectedDay(isSel ? null : d)}
+                onClick={() => onSelectDate(isSel ? undefined : d.date)}
               >
                 <span style={{ fontSize: 11, color: 'var(--ui-text-secondary)' }}>{d.minutes}m</span>
                 <div className="bar-stick" style={{ height: `${pct}%` }} />
