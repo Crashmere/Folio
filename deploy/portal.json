@@ -1,0 +1,119 @@
+{
+  "id": "folio",
+  "name": "Folio",
+  "description": "个人电子书库与跨端浏览器阅读器，本地原件归档、系列管理、阅读进度与批注完全自有可控。",
+  "icon": "/folio/apple-touch-icon.png",
+  "url": "/folio/",
+  "repo": "https://github.com/Crashmere/Folio",
+  "root": "/opt/folio",
+  "port": 18090,
+  "user": "folio",
+  "units": ["folio.service"],
+  "database": "/opt/folio/data/folio.sqlite",
+  "resources": [
+    {
+      "id": "data",
+      "name": "业务数据",
+      "path": "/opt/folio/data",
+      "purpose": "电子书元数据、系列、标签、阅读进度、书签、划线批注、阅读会话统计、书内全文索引与年度目标（SQLite WAL）。",
+      "kind": "data",
+      "browse": true,
+      "cleanup": false
+    },
+    {
+      "id": "originals",
+      "name": "电子书原件",
+      "path": "/opt/folio/data/originals",
+      "purpose": "按 SHA-256 不可变归档的 EPUB、PDF、MOBI、AZW3、TXT、MD 电子书原件；编辑元数据不改写原件，回收站保留原件直至彻底清除。",
+      "kind": "media",
+      "browse": true,
+      "cleanup": false
+    },
+    {
+      "id": "derived",
+      "name": "封面派生",
+      "path": "/opt/folio/data/derived",
+      "purpose": "解析生成或用户上传的规范化展示封面 JPEG；可随时重建或覆盖，随数据目录一起纳入全量备份。",
+      "kind": "cache",
+      "browse": false,
+      "cleanup": false
+    },
+    {
+      "id": "uploads",
+      "name": "上传暂存",
+      "path": "/opt/folio/data/uploads",
+      "purpose": "已写入并确认偏移的未完成电子书分段，供浏览器中断后续传；入库完成后自动清理，取消仅删除所选会话暂存。",
+      "kind": "cache",
+      "browse": false,
+      "cleanup": false
+    },
+    {
+      "id": "releases",
+      "name": "部署版本",
+      "path": "/opt/folio/releases",
+      "purpose": "程序、哈希、发布验收和回退记录；清理只限本应用发布材料，保留当前版本及失败保护。",
+      "kind": "releases",
+      "browse": true,
+      "cleanup": true
+    },
+    {
+      "id": "config",
+      "name": "运行配置",
+      "path": "/opt/folio/config",
+      "purpose": "Folio systemd、Nginx、私有 Origin 环境及 Portal 声明；共享网关、认证和隧道由 server-operations 维护。",
+      "kind": "config",
+      "browse": false,
+      "cleanup": false
+    },
+    {
+      "id": "bin",
+      "name": "服务程序",
+      "path": "/opt/folio/bin",
+      "purpose": "本地构建的纯 Go 静态二进制（含嵌入前端静态资源）与受限发布入口。",
+      "kind": "binaries",
+      "browse": false,
+      "cleanup": false
+    },
+    {
+      "id": "docs",
+      "name": "维护文档",
+      "path": "/opt/folio/docs",
+      "purpose": "架构、API、原件存储、上传、部署和恢复契约。",
+      "kind": "documents",
+      "browse": true,
+      "cleanup": false
+    }
+  ],
+  "apis": [
+    {"method": "GET", "path": "/healthz", "description": "直连数据库健康状态"},
+    {"method": "GET", "path": "/folio/healthz", "description": "前缀健康状态，公开入口仍需设备授权"},
+    {"method": "GET", "path": "/folio/api/library", "description": "读取藏书目录、书签、划线批注、标签、系列汇总、近 7 天阅读统计与年度目标"},
+    {"method": "GET", "path": "/folio/api/books", "description": "按关键词、状态、格式、标签、系列或回收站查询书籍"},
+    {"method": "GET", "path": "/folio/api/books/{id}", "description": "读取单本书详情、书签、划线批注与章节目录"},
+    {"method": "PATCH", "path": "/folio/api/books/{id}", "description": "修改书名、作者、系列、卷号、出版信息、简介、标签与阅读状态，不改写原件"},
+    {"method": "POST", "path": "/folio/api/books/{id}/cover", "description": "上传自定义封面图片，规范化生成安全展示 JPEG 并刷新调色板"},
+    {"method": "DELETE", "path": "/folio/api/books/{id}", "description": "将书籍移入可恢复回收站，保留原件"},
+    {"method": "POST", "path": "/folio/api/books/{id}/restore", "description": "从回收站恢复书籍"},
+    {"method": "POST", "path": "/folio/api/books/purge", "description": "彻底删除回收站书籍记录，无其它引用时同时清理原件与封面"},
+    {"method": "GET", "path": "/folio/api/books/{id}/file", "description": "流式读取原件用于浏览器阅读器，支持 Range"},
+    {"method": "GET", "path": "/folio/api/books/{id}/download", "description": "以原始文件名下载电子书原件"},
+    {"method": "GET", "path": "/folio/api/books/{id}/cover", "description": "读取展示封面 JPEG"},
+    {"method": "GET", "path": "/folio/api/books/{id}/chapters", "description": "读取 TXT/MD 解析后的全部章节文本"},
+    {"method": "GET", "path": "/folio/api/books/{id}/chapters/{index}", "description": "读取单个章节结构化段落内容"},
+    {"method": "PUT", "path": "/folio/api/books/{id}/progress", "description": "保存阅读定位（CFI / 章节 / 进度百分比）并按时间戳防覆盖"},
+    {"method": "POST", "path": "/folio/api/books/{id}/bookmarks", "description": "新增阅读书签"},
+    {"method": "DELETE", "path": "/folio/api/books/{id}/bookmarks/{bid}", "description": "删除指定书签"},
+    {"method": "POST", "path": "/folio/api/books/{id}/highlights", "description": "新增或更新划线与批注"},
+    {"method": "PATCH", "path": "/folio/api/books/{id}/highlights/{hid}", "description": "修改指定划线的笔记内容"},
+    {"method": "DELETE", "path": "/folio/api/books/{id}/highlights/{hid}", "description": "删除指定划线批注"},
+    {"method": "GET", "path": "/folio/api/books/{id}/search", "description": "书内全文检索（SQLite FTS5 trigram + 短词回退）"},
+    {"method": "POST", "path": "/folio/api/stats/sessions", "description": "按会话 ID 幂等累计有效阅读时长"},
+    {"method": "GET", "path": "/folio/api/stats", "description": "读取近 7 天阅读统计、年度目标与书库汇总"},
+    {"method": "PUT", "path": "/folio/api/settings/goal", "description": "更新年度阅读目标本数"},
+    {"method": "GET", "path": "/folio/api/uploads", "description": "读取可断点续传的未完成上传会话"},
+    {"method": "POST", "path": "/folio/api/uploads", "description": "初始化电子书上传并执行 SHA-256 秒传去重检查"},
+    {"method": "PATCH", "path": "/folio/api/uploads/{id}", "description": "写入最多 32 MiB 原始分段，持久落盘后返回确认偏移"},
+    {"method": "POST", "path": "/folio/api/uploads/{id}/complete", "description": "校验完整 SHA-256、提取元数据与封面、构建全文索引并入库"},
+    {"method": "DELETE", "path": "/folio/api/uploads/{id}", "description": "取消未完成上传会话并清理暂存"}
+  ]
+}

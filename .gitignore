@@ -1,0 +1,15 @@
+# Binaries and build artifacts
+/bin/
+/web/node_modules/
+/web/dist/
+
+# Local test and temporary data
+/.local/
+/tmp/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# OS junk
+.DS_Store
+._*

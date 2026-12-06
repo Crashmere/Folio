@@ -1,0 +1,2999 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Book,
+  Bookmark,
+  Highlight,
+  HighlightColor,
+  PdfViewMode,
+  ReadingLocation,
+  ReaderSettings,
+  ReaderThemeId,
+  ThemeTypographyConfig,
+} from '../types';
+import {
+  APPLE_BOOK_THEMES,
+  APPLE_THEME_ORDER,
+  resolveAppleTheme,
+} from '../themePresets';
+import {
+  buildFoliateBook,
+  buildFoliateCSS,
+  cacheBookToc,
+  decorateQuotedDialogue,
+  flattenFoliateToc,
+} from '../utils/foliateAdapter';
+import { createPaginatedWheelController } from '../utils/wheelController';
+import { FoliateView } from '../vendor/foliate-js/view.js';
+import { Overlayer } from '../vendor/foliate-js/overlayer.js';
+import '../vendor/foliate-js/view.js';
+import {
+  IconAppearanceToggle,
+  IconBackChevron,
+  IconBookmarkRibbon,
+  IconBookmarksList,
+  IconGearApple,
+  IconHighlightsNotes,
+  IconJumpBack,
+  IconLocateTarget,
+  IconPageChevron,
+  IconSearch,
+  IconTocList,
+} from '../components/AppleBooksIcons';
+import { AppleCustomizeThemeModal } from '../components/AppleCustomizeThemeModal';
+
+interface ReaderViewProps {
+  book: Book;
+  initialLocation?: ReadingLocation;
+  bookmarks: Bookmark[];
+  highlights: Highlight[];
+  settings: ReaderSettings;
+  onUpdateSettings: (patch: Partial<ReaderSettings>) => void;
+  onUpdateProgress: (chapterIndex: number, progressPercent: number, cfi?: string) => void;
+  onAddBookmark: (
+    chapterIndex: number,
+    excerpt: string,
+    percent: number,
+    pageNumber?: number,
+    sectionPage?: number,
+    chapterTitle?: string,
+    cfi?: string
+  ) => void;
+  onDeleteBookmark: (id: string) => void;
+  onAddHighlight: (
+    chapterIndex: number,
+    pageNumber: number,
+    text: string,
+    color: HighlightColor,
+    note?: string,
+    chapterTitle?: string,
+    cfi?: string
+  ) => void;
+  onUpdateHighlightNote: (id: string, note: string) => void;
+  onDeleteHighlight: (id: string) => void;
+  onExit: () => void;
+}
+
+type ActivePopover = 'none' | 'toc' | 'bookmarks' | 'notes' | 'theme' | 'search';
+
+interface JumpHistoryEntry extends ReadingLocation {
+  pageNumber: number;
+}
+
+type JumpTarget = ReadingLocation & { href?: string; anchor?: number };
+
+interface SelectionMenuState {
+  x: number;
+  y: number;
+  text: string;
+  chapterIndex: number;
+  pageNumber: number;
+  cfi: string;
+  showNoteInput: boolean;
+}
+
+interface BookmarkContextMenu {
+  id: string;
+  x: number;
+  y: number;
+}
+
+interface ActiveFootnote {
+  label: string;
+  text: string;
+  href?: string;
+}
+
+const FOOTNOTE_INLINE_SELECTOR = 'a, span, sup, sub, em, strong, i, b, small, big';
+const FOOTNOTE_MARKER_RE = /^(?:\[\d+\]|\(\d+\)|（\d+）|〔\d+〕|[①-⑳㉑-㉟㊱-㊿]|注\d*|\*+)$/;
+
+function getAnchorTypes(a: Element): Set<string> {
+  const nsType = a.getAttributeNS?.('http://www.idpf.org/2007/ops', 'type') ?? '';
+  const plainType = a.getAttribute('type') ?? '';
+  return new Set(`${nsType} ${plainType}`.toLowerCase().split(/\s+/).filter(Boolean));
+}
+
+function isFootnoteBacklink(a: HTMLAnchorElement): boolean {
+  const types = getAnchorTypes(a);
+  const roles = new Set((a.getAttribute('role') ?? '').toLowerCase().split(/\s+/).filter(Boolean));
+  if (types.has('backlink') || roles.has('doc-backlink')) return true;
+  if (a.closest('aside, li[class*="footnote"], li[class*="endnote"], p.note, p.footnote')) return true;
+
+  const p = a.closest('p');
+  if (p) {
+    try {
+      const beforeRange = p.ownerDocument.createRange();
+      beforeRange.setStart(p, 0);
+      beforeRange.setEndBefore(a);
+      if (beforeRange.toString().trim().length === 0) {
+        const aLen = (a.textContent ?? '').trim().length;
+        const pLen = (p.textContent ?? '').trim().length;
+        if (aLen > 0 && pLen - aLen >= 4) return true;
+      }
+    } catch {
+      // Ignore range errors on detached nodes
+    }
+  }
+  return false;
+}
+
+function isFootnoteReference(a: HTMLAnchorElement, href: string): boolean {
+  if (!href.includes('#')) return false;
+  if (isFootnoteBacklink(a)) return false;
+
+  const types = getAnchorTypes(a);
+  const roles = new Set((a.getAttribute('role') ?? '').toLowerCase().split(/\s+/).filter(Boolean));
+  if (
+    types.has('noteref') ||
+    types.has('glossref') ||
+    types.has('biblioref') ||
+    roles.has('doc-noteref') ||
+    roles.has('doc-glossref') ||
+    roles.has('doc-biblioref')
+  ) {
+    return true;
+  }
+  if (a.querySelector('img.duokan-footnote, img[class*="footnote"], img[class*="noteref"]')) {
+    return true;
+  }
+
+  const label = (a.textContent ?? '').trim();
+  if (!label || label.length > 12) return false;
+  if (FOOTNOTE_MARKER_RE.test(label)) return true;
+
+  const isSup = a.matches('sup') || Boolean(a.querySelector('sup')) || Boolean(a.closest('sup'));
+  return isSup && label.length <= 8;
+}
+
+function extractFootnoteContent(
+  targetDoc: Document,
+  anchorFn: (doc: Document) => Element | Range | null | undefined,
+  markerLabel: string
+): string | null {
+  const raw = anchorFn(targetDoc);
+  let el: Element | null =
+    raw instanceof Element
+      ? raw
+      : raw && 'startContainer' in raw
+        ? (raw.startContainer.nodeType === 1
+            ? (raw.startContainer as Element)
+            : raw.startContainer.parentElement)
+        : null;
+  if (!el) return null;
+
+  const target = el;
+  while (el && el.matches(FOOTNOTE_INLINE_SELECTOR)) {
+    const parent: Element | null = el.parentElement;
+    if (!parent || parent === targetDoc.body) break;
+    el = parent;
+  }
+  if (!el || el === targetDoc.body) {
+    const sibling = target.nextElementSibling;
+    if (sibling && !sibling.matches(FOOTNOTE_INLINE_SELECTOR)) el = sibling;
+    else return null;
+  }
+
+  let text = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
+  if (!text || text.length > 1200) return null;
+
+  const cleanMarker = markerLabel.trim();
+  if (cleanMarker && text.startsWith(cleanMarker)) {
+    const stripped = text.slice(cleanMarker.length).replace(/^[\s:：、.．-]+/, '').trim();
+    if (stripped) text = stripped;
+  }
+  return text;
+}
+
+const HIGHLIGHT_SWATCHES: Array<{ id: HighlightColor; label: string; color: string }> = [
+  { id: 'yellow', label: '黄色', color: '#FDE047' },
+  { id: 'green', label: '绿色', color: '#86EFAC' },
+  { id: 'blue', label: '蓝色', color: '#93C5FD' },
+  { id: 'pink', label: '粉色', color: '#F9A8D4' },
+  { id: 'purple', label: '紫色', color: '#D8B4FE' },
+];
+
+function clampSection(index: number, count: number): number {
+  return Math.max(0, Math.min(count - 1, index));
+}
+
+function readingPositionCfi(view: FoliateView | null): string | undefined {
+  const location = view?.lastLocation;
+  if (!view || !location) return undefined;
+  if (!location.range || !location.section) return location.cfi;
+  const range = location.range;
+  const doc = range.startContainer.ownerDocument;
+  const frame = doc?.defaultView?.frameElement?.getBoundingClientRect();
+  if (doc && frame && !view.renderer.scrolled) {
+    // A paragraph at the column boundary may reflow onto the previous page.
+    const topInset = Math.min(80, window.innerHeight * 0.12);
+    for (const rect of range.getClientRects()) {
+      const left = Math.max(rect.left, -frame.left);
+      const right = Math.min(rect.right, window.innerWidth - frame.left);
+      const top = Math.max(rect.top, Math.max(0, -frame.top) + topInset);
+      const bottom = Math.min(rect.bottom, window.innerHeight - frame.top);
+      if (right - left < 2 || bottom - top < 2) continue;
+      const x = (left + right) / 2;
+      const y = (top + bottom) / 2;
+      const caret = doc.caretPositionFromPoint?.(x, y);
+      const fallback = caret ? null : doc.caretRangeFromPoint?.(x, y);
+      const node = caret?.offsetNode ?? fallback?.startContainer;
+      const offset = caret?.offset ?? fallback?.startOffset;
+      if (node?.nodeType !== Node.TEXT_NODE || offset == null || !range.isPointInRange(node, offset)) continue;
+      const point = doc.createRange();
+      point.setStart(node, offset);
+      point.collapse(true);
+      return view.getCFI(location.section.current, point);
+    }
+  }
+  const point = range.cloneRange();
+  point.collapse(true);
+  return view.getCFI(location.section.current, point);
+}
+
+async function moveToLocation(view: FoliateView, target: JumpTarget) {
+  const { renderer } = view;
+  const { chapterIndex, cfi, href, anchor, sectionPage } = target;
+  const locator = cfi ?? href;
+  if (locator && view.resolveNavigation(locator)) {
+    await view.goTo(locator);
+    return;
+  }
+  if (anchor != null && renderer.goTo) {
+    await renderer.goTo({ index: chapterIndex, anchor });
+    return;
+  }
+  await view.goTo(chapterIndex);
+  if (!sectionPage || sectionPage <= 1 || view.lastLocation?.section?.current !== chapterIndex) return;
+  if (renderer.scrolled && renderer.size && renderer.viewSize) {
+    await renderer.goTo?.({ index: chapterIndex, anchor: Math.min(1, (sectionPage - 1) * renderer.size / renderer.viewSize) });
+  } else if (renderer.pages && renderer.pages > 3) {
+    await renderer.goTo?.({ index: chapterIndex, anchor: Math.min(1, (sectionPage - 1) / (renderer.pages - 3)) });
+  }
+}
+
+function formatRelativeDate(iso: string): string {
+  const d = new Date(iso);
+  const now = new Date();
+  if (
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate()
+  ) {
+    return '今天';
+  }
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (
+    d.getFullYear() === yesterday.getFullYear() &&
+    d.getMonth() === yesterday.getMonth() &&
+    d.getDate() === yesterday.getDate()
+  ) {
+    return '昨天';
+  }
+  return `${d.getMonth() + 1}月${d.getDate()}日`;
+}
+
+export const ReaderView: React.FC<ReaderViewProps> = ({
+  book,
+  initialLocation,
+  bookmarks,
+  highlights,
+  settings,
+  onUpdateSettings,
+  onUpdateProgress,
+  onAddBookmark,
+  onDeleteBookmark,
+  onAddHighlight,
+  onUpdateHighlightNote,
+  onDeleteHighlight,
+  onExit,
+}) => {
+  const palette = resolveAppleTheme(settings.theme, settings.darkAppearance);
+  const isPdf = book.format === 'pdf';
+  const isScrollMode = !isPdf && settings.scrollMode;
+  const usesFileSource = !isPdf && book.format !== 'txt' && book.format !== 'md' && Boolean(book.localFile || book.epubUrl);
+  const initialLocationRef = useRef(initialLocation);
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+
+  const [chapterIndex, setChapterIndex] = useState(
+    () => isPdf ? clampSection(initialLocation?.chapterIndex ?? book.currentChapterIndex, book.chapters.length) : book.currentChapterIndex
+  );
+  const [sectionPage, setSectionPage] = useState(1);
+  const [sectionTotalPages, setSectionTotalPages] = useState(1);
+  const [locationCfi, setLocationCfi] = useState<string>();
+  const [openAttempt, setOpenAttempt] = useState(0);
+  const [openState, setOpenState] = useState<'loading' | 'ready' | 'error'>(isPdf ? 'ready' : 'loading');
+  const [bookPercent, setBookPercent] = useState(
+    Math.max(1, book.progressPercent || Math.round(((book.currentChapterIndex + 1) / Math.max(1, book.chapters.length)) * 100))
+  );
+
+  // Chrome & overlay states
+  const [chromeVisible, setChromeVisible] = useState(true);
+  const [activePopover, setActivePopover] = useState<ActivePopover>('none');
+  const [customizeOpen, setCustomizeOpen] = useState(false);
+  const [searchTerm, setSearchTerm] = useState('');
+  const [bookmarkMenu, setBookmarkMenu] = useState<BookmarkContextMenu | null>(null);
+  const [selectionMenu, setSelectionMenu] = useState<SelectionMenuState | null>(null);
+  const [noteDraft, setNoteDraft] = useState('');
+  const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
+  const [editingNoteText, setEditingNoteText] = useState('');
+  const [bookmarkPopAnim, setBookmarkPopAnim] = useState(false);
+
+  // Jump-back history stack (bottom-left ↶ page badge)
+  const [jumpStack, setJumpStack] = useState<JumpHistoryEntry[]>([]);
+
+  // Scrubber hover / drag state
+  const [scrubberDragPage, setScrubberDragPage] = useState<number | null>(null);
+  const scrubberPointerRef = useRef<{ x: number; atCurrentPage: boolean } | null>(null);
+  const [tocScrollTop, setTocScrollTop] = useState(0);
+  const [tocViewportHeight, setTocViewportHeight] = useState(440);
+  const [tocLocating, setTocLocating] = useState(false);
+  const [tocLocateSeq, setTocLocateSeq] = useState(0);
+  const [tocActiveOffscreen, setTocActiveOffscreen] = useState(false);
+
+  // Footnote & illustration modal (kept for EPUB rich content)
+  const [activeFootnote, setActiveFootnote] = useState<ActiveFootnote | null>(null);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+  const [isExiting, setIsExiting] = useState(false);
+
+  // Real EPUB state (populated when opening a real .epub via foliate-js)
+  const [realToc, setRealToc] = useState<Array<{ index: number; title: string; href?: string }>>([]);
+  const [sectionCount, setSectionCount] = useState<number>(usesFileSource ? 1 : Math.max(1, book.chapters.length));
+  const [sectionSizes, setSectionSizes] = useState<number[]>([]);
+  const [calibratedBpp, setCalibratedBpp] = useState<number | null>(null);
+  const [knownSectionPages, setKnownSectionPages] = useState<Record<number, number>>({});
+  const [currentTocTitle, setCurrentTocTitle] = useState<string>('');
+  const [currentTocHref, setCurrentTocHref] = useState<string>('');
+  const [liveExcerpt, setLiveExcerpt] = useState<string>('');
+  const [epubSearchResults, setEpubSearchResults] = useState<
+    Array<{ chapterIndex: number; title: string; pageNumber: number; snippet: string; cfi?: string }>
+  >([]);
+  const [isSearchingEpub, setIsSearchingEpub] = useState(false);
+
+  // Responsive viewport width
+  const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
+
+  const foliateHostRef = useRef<HTMLDivElement | null>(null);
+  const foliateViewRef = useRef<FoliateView | null>(null);
+  const pdfScrollRef = useRef<HTMLDivElement | null>(null);
+  const tocListRef = useRef<HTMLDivElement | null>(null);
+  const tocScrollAnimRef = useRef<number | null>(null);
+  const tocLocateStartTimerRef = useRef<number | null>(null);
+  const tocLocateEndTimerRef = useRef<number | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const hideChromeTimerRef = useRef<number | null>(null);
+  const lastEscTimeRef = useRef<number>(0);
+
+  const chapter = book.chapters[chapterIndex] ?? book.chapters[0];
+  const highlightsRef = useRef(highlights);
+  highlightsRef.current = highlights;
+  const drawnAnnotationsRef = useRef(new Map<string, HighlightColor>());
+
+  const syncAnnotations = useCallback((view: FoliateView, reloadedSection?: number) => {
+    const current = new Map<string, HighlightColor>();
+    for (const highlight of highlightsRef.current) {
+      if (!highlight.cfi) continue;
+      current.set(highlight.cfi, highlight.color);
+      if (highlight.chapterIndex === reloadedSection || drawnAnnotationsRef.current.get(highlight.cfi) !== highlight.color) {
+        void view.addAnnotation({ value: highlight.cfi, color: highlight.color }).catch(console.error);
+      }
+    }
+    for (const value of drawnAnnotationsRef.current.keys()) {
+      if (!current.has(value)) void view.deleteAnnotation({ value }).catch(console.error);
+    }
+    drawnAnnotationsRef.current = current;
+  }, []);
+
+  const effectiveToc = useMemo(() => {
+    if (realToc.length > 0) return realToc;
+    return book.chapters.map((ch) => ({ index: ch.index, title: ch.title, href: undefined as string | undefined }));
+  }, [realToc, book.chapters]);
+
+  // Exact single active TOC position (handles multi-anchor spine sections and unindexed interstitial sections)
+  const activeTocPos = useMemo(() => {
+    if (effectiveToc.length === 0) return -1;
+    if (currentTocHref) {
+      const exactHrefIdx = effectiveToc.findIndex((t) => t.href === currentTocHref);
+      if (exactHrefIdx >= 0) return exactHrefIdx;
+    }
+    const trimmedTitle = currentTocTitle.trim();
+    if (trimmedTitle) {
+      const exactBothIdx = effectiveToc.findIndex(
+        (t) => t.index === chapterIndex && t.title.trim() === trimmedTitle
+      );
+      if (exactBothIdx >= 0) return exactBothIdx;
+    }
+    const exactIndexIdx = effectiveToc.findIndex((t) => t.index === chapterIndex);
+    if (exactIndexIdx >= 0) return exactIndexIdx;
+
+    let best = -1;
+    for (let i = 0; i < effectiveToc.length; i++) {
+      if (effectiveToc[i].index <= chapterIndex) best = i;
+      else if (best >= 0) break;
+    }
+    return best >= 0 ? best : 0;
+  }, [effectiveToc, currentTocHref, currentTocTitle, chapterIndex]);
+
+  const totalSections = Math.max(1, usesFileSource ? sectionCount : book.chapters.length);
+
+  // Reset cached per-chapter page counts & density when layout/typography/viewport changes
+  const layoutKey = `${book.id}|${settings.fontSize}|${settings.columns}|${settings.marginPercent}|${settings.customLayoutEnabled}|${settings.lineHeight}|${settings.followBookFont}|${settings.customFontScope}|${settings.fontFamily}|${settings.quoteFontEnabled}|${settings.quoteFontFamily}|${viewportWidth}`;
+  useEffect(() => {
+    setKnownSectionPages({});
+    setCalibratedBpp(null);
+  }, [layoutKey]);
+
+  // Remember actual rendered page count for each visited chapter & calibrate density once per layout
+  useEffect(() => {
+    if (isPdf || sectionTotalPages < 1) return;
+    setKnownSectionPages((prev) =>
+      prev[chapterIndex] === sectionTotalPages ? prev : { ...prev, [chapterIndex]: sectionTotalPages }
+    );
+    if (calibratedBpp === null && sectionSizes.length > 0) {
+      const secBytes = sectionSizes[chapterIndex] ?? 0;
+      if (sectionTotalPages >= 3 && secBytes > 0) {
+        const bpp = Math.max(900, Math.min(8000, Math.round(secBytes / sectionTotalPages)));
+        setCalibratedBpp(bpp);
+      }
+    }
+  }, [isPdf, sectionSizes, chapterIndex, sectionTotalPages, calibratedBpp]);
+
+  // Compute deterministic book-wide page mapping weighted by real EPUB section byte sizes
+  const pageMetrics = useMemo(() => {
+    const chapters = book.chapters;
+    if (isPdf) {
+      return {
+        chapterStarts: chapters.map((_, i) => i + 1),
+        chapterLens: chapters.map(() => 1),
+        totalPages: Math.max(1, chapters.length),
+      };
+    }
+
+    const effBpp = calibratedBpp ?? 2200;
+
+    if (usesFileSource) {
+      const count = Math.max(1, sectionCount);
+      const chapterStarts: number[] = [];
+      const chapterLens: number[] = [];
+      let cursor = 1;
+      if (sectionSizes.length === count) {
+        for (let i = 0; i < count; i++) {
+          chapterStarts.push(cursor);
+          const known = knownSectionPages[i];
+          const len =
+            known != null
+              ? known
+              : i === chapterIndex && sectionTotalPages >= 1
+                ? sectionTotalPages
+                : sectionSizes[i] <= 0
+                  ? 1
+                  : Math.max(1, Math.round(sectionSizes[i] / effBpp));
+          chapterLens.push(len);
+          cursor += len;
+        }
+      } else {
+        const targetTotal = Math.max(count, book.pageCount || count * 4);
+        for (let i = 0; i < count; i++) {
+          const start = Math.max(1, Math.round((i / count) * targetTotal) + 1);
+          const nextStart = Math.max(start + 1, Math.round(((i + 1) / count) * targetTotal) + 1);
+          chapterStarts.push(start);
+          chapterLens.push(Math.max(1, nextStart - start));
+        }
+        cursor = Math.max(targetTotal, count) + 1;
+      }
+      return {
+        chapterStarts,
+        chapterLens,
+        totalPages: Math.max(count, cursor - 1),
+      };
+    }
+
+    const rawWeights = chapters.map((ch) =>
+      Math.max(180, ch.paragraphs.reduce((acc, p) => acc + p.length, 0))
+    );
+    const totalWeight = rawWeights.reduce((a, b) => a + b, 0);
+    const targetTotal = Math.max(
+      chapters.length,
+      book.pageCount || Math.round(totalWeight / 380)
+    );
+
+    const chapterStarts: number[] = [];
+    const chapterLens: number[] = [];
+    let cursor = 1;
+    for (let i = 0; i < chapters.length; i++) {
+      chapterStarts.push(cursor);
+      const known = knownSectionPages[i];
+      const len =
+        known != null
+          ? known
+          : i === chapterIndex && sectionTotalPages >= 1
+            ? sectionTotalPages
+            : Math.max(1, Math.round((rawWeights[i] / Math.max(1, totalWeight)) * targetTotal));
+      chapterLens.push(len);
+      cursor += len;
+    }
+    return {
+      chapterStarts,
+      chapterLens,
+      totalPages: Math.max(cursor - 1, chapters.length),
+    };
+  }, [book.chapters, book.pageCount, isPdf, usesFileSource, sectionCount, sectionSizes, calibratedBpp, knownSectionPages, chapterIndex, sectionTotalPages]);
+
+  const currentBookPage = useMemo(() => {
+    if (isPdf) return chapterIndex + 1;
+    const start = pageMetrics.chapterStarts[chapterIndex] ?? 1;
+    const estLen = pageMetrics.chapterLens[chapterIndex] ?? 1;
+    const clampedPage = Math.max(1, Math.min(estLen, sectionPage));
+    return Math.min(pageMetrics.totalPages, start + (clampedPage - 1));
+  }, [isPdf, chapterIndex, pageMetrics, sectionPage]);
+
+  const remainingInChapter = Math.max(0, sectionTotalPages - sectionPage);
+
+  // Sync window width
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  // Keep chrome visible while any popover/modal/menu is open
+  const hasAnyOverlay =
+    activePopover !== 'none' || customizeOpen || Boolean(selectionMenu) || Boolean(bookmarkMenu);
+  const hasAnyOverlayRef = useRef(hasAnyOverlay);
+  hasAnyOverlayRef.current = hasAnyOverlay;
+
+  // Auto-hide chrome smoothly like macOS Apple Books
+  const cursorInChromeZoneRef = useRef(false);
+  const scheduleChromeAutoHide = useCallback(() => {
+    if (hideChromeTimerRef.current) window.clearTimeout(hideChromeTimerRef.current);
+    if (hasAnyOverlayRef.current) return;
+    hideChromeTimerRef.current = window.setTimeout(() => {
+      if (!cursorInChromeZoneRef.current && !hasAnyOverlayRef.current) {
+        setChromeVisible(false);
+      }
+    }, 3200);
+  }, []);
+
+  const revealChrome = useCallback(
+    (persist = false) => {
+      if (hideChromeTimerRef.current) window.clearTimeout(hideChromeTimerRef.current);
+      setChromeVisible(true);
+      if (!persist && !hasAnyOverlayRef.current) {
+        scheduleChromeAutoHide();
+      }
+    },
+    [scheduleChromeAutoHide]
+  );
+
+  useEffect(() => {
+    if (hasAnyOverlay) {
+      if (hideChromeTimerRef.current) window.clearTimeout(hideChromeTimerRef.current);
+      setChromeVisible(true);
+    } else {
+      scheduleChromeAutoHide();
+    }
+  }, [hasAnyOverlay, scheduleChromeAutoHide]);
+
+  useEffect(() => {
+    return () => {
+      if (hideChromeTimerRef.current) window.clearTimeout(hideChromeTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    const view = foliateViewRef.current;
+    if (view && openState === 'ready') syncAnnotations(view);
+  }, [highlights, openState, syncAnnotations]);
+
+  // PDF spread indices
+  const pdfSpreadIndices = useMemo(() => {
+    if (!isPdf) return [chapterIndex];
+    if (settings.pdfViewMode !== 'dual' || viewportWidth < 960) return [chapterIndex];
+    if (settings.pdfSeparateCover && chapterIndex === 0) return [0];
+    const start = settings.pdfSeparateCover
+      ? chapterIndex % 2 === 1
+        ? chapterIndex
+        : chapterIndex - 1
+      : chapterIndex - (chapterIndex % 2);
+    const pair = [Math.max(0, start)];
+    if (start + 1 < book.chapters.length) pair.push(start + 1);
+    return pair;
+  }, [isPdf, settings.pdfViewMode, settings.pdfSeparateCover, chapterIndex, viewportWidth, book.chapters.length]);
+
+  const jumpToLocation = useCallback(
+    (target: JumpTarget, recordJump = false) => {
+      const clamped = clampSection(target.chapterIndex, totalSections);
+      const view = foliateViewRef.current;
+      if (!isPdf && (!view?.renderer || openState !== 'ready')) return;
+      const destination = { ...target, chapterIndex: clamped };
+      const isDifferent =
+        clamped !== chapterIndex ||
+        (target.cfi ? target.cfi !== locationCfi : Boolean(target.href) || (target.sectionPage ?? 1) !== sectionPage);
+      if (recordJump && isDifferent) {
+        setJumpStack((prev) => [
+          ...prev.slice(-7),
+          {
+            chapterIndex,
+            sectionPage,
+            pageNumber: currentBookPage,
+            cfi: locationCfi,
+          },
+        ]);
+      }
+
+      if (isPdf) {
+        setChapterIndex(clamped);
+        const pct = Math.round(((clamped + 1) / totalSections) * 100);
+        setBookPercent(pct);
+        onUpdateProgress(clamped, pct);
+        if (pdfScrollRef.current) pdfScrollRef.current.scrollTop = 0;
+      } else if (view) {
+        void moveToLocation(view, destination).catch(console.error);
+      }
+    },
+    [totalSections, chapterIndex, sectionPage, locationCfi, currentBookPage, isPdf, openState, onUpdateProgress]
+  );
+
+  const jumpToChapter = useCallback(
+    (chapterIndex: number, recordJump = false, href?: string) => jumpToLocation({ chapterIndex, href }, recordJump),
+    [jumpToLocation]
+  );
+
+  const handleJumpBack = useCallback(() => {
+    const last = jumpStack[jumpStack.length - 1];
+    if (!last) return;
+    setJumpStack((prev) => prev.slice(0, -1));
+    jumpToLocation(last);
+  }, [jumpStack, jumpToLocation]);
+
+  const turnNextPage = useCallback(() => {
+    setSelectionMenu(null);
+    if (isPdf) {
+      const nextIdx = pdfSpreadIndices[pdfSpreadIndices.length - 1] + 1;
+      if (nextIdx < book.chapters.length) jumpToChapter(nextIdx, false);
+      return;
+    }
+    if (openState === 'ready') void foliateViewRef.current?.next();
+  }, [isPdf, pdfSpreadIndices, book.chapters.length, jumpToChapter, openState]);
+
+  const turnPrevPage = useCallback(() => {
+    setSelectionMenu(null);
+    if (isPdf) {
+      const prevIdx = pdfSpreadIndices[0] - 1;
+      if (prevIdx >= 0) jumpToChapter(prevIdx, false);
+      return;
+    }
+    if (openState === 'ready') void foliateViewRef.current?.prev();
+  }, [isPdf, pdfSpreadIndices, jumpToChapter, openState]);
+
+  const toggleCurrentBookmark = useCallback(() => {
+    if (openState !== 'ready') return;
+    const ch = book.chapters[chapterIndex];
+    const resolvedTitle =
+      currentTocTitle ||
+      effectiveToc.find((t) => t.index === chapterIndex)?.title ||
+      ch?.title ||
+      book.title;
+    const excerpt =
+      liveExcerpt ||
+      ch?.paragraphs[0]?.slice(0, 64) ||
+      resolvedTitle;
+    onAddBookmark(chapterIndex, excerpt, bookPercent, currentBookPage, sectionPage, resolvedTitle, locationCfi);
+    setBookmarkPopAnim(true);
+    window.setTimeout(() => setBookmarkPopAnim(false), 320);
+  }, [
+    book.chapters,
+    book.title,
+    chapterIndex,
+    currentTocTitle,
+    effectiveToc,
+    liveExcerpt,
+    bookPercent,
+    currentBookPage,
+    sectionPage,
+    locationCfi,
+    openState,
+    onAddBookmark,
+  ]);
+
+  const isBookmarkedHere = useMemo(
+    () =>
+      bookmarks.some(
+        (b) =>
+          b.chapterIndex === chapterIndex &&
+          (b.cfi && locationCfi ? b.cfi === locationCfi : b.sectionPage == null || b.sectionPage === sectionPage)
+      ),
+    [bookmarks, chapterIndex, sectionPage, locationCfi]
+  );
+
+  const handleExit = useCallback(() => {
+    setIsExiting(true);
+    window.setTimeout(onExit, 180);
+  }, [onExit]);
+
+  // Refs for iframe & wheel-gestures listeners
+  const handlersRef = useRef({
+    next: turnNextPage,
+    prev: turnPrevPage,
+    jumpToChapter,
+    toggleBookmark: toggleCurrentBookmark,
+    exit: handleExit,
+    onUpdateProgress,
+    revealChrome,
+    isScrollMode,
+    activePopover,
+    customizeOpen,
+    selectionMenu,
+    bookmarkMenu,
+    activeFootnote,
+    lightboxOpen,
+    chapterIndex,
+    sectionPage,
+    locationCfi,
+    currentBookPage,
+    totalSections,
+    bookChapters: book.chapters,
+  });
+
+  useEffect(() => {
+    handlersRef.current = {
+      next: turnNextPage,
+      prev: turnPrevPage,
+      jumpToChapter,
+      toggleBookmark: toggleCurrentBookmark,
+      exit: handleExit,
+      onUpdateProgress,
+      revealChrome,
+      isScrollMode,
+      activePopover,
+      customizeOpen,
+      selectionMenu,
+      bookmarkMenu,
+      activeFootnote,
+      lightboxOpen,
+      chapterIndex,
+      sectionPage,
+      locationCfi,
+      currentBookPage,
+      totalSections,
+      bookChapters: book.chapters,
+    };
+  }, [
+    turnNextPage,
+    turnPrevPage,
+    jumpToChapter,
+    toggleCurrentBookmark,
+    handleExit,
+    onUpdateProgress,
+    revealChrome,
+    isScrollMode,
+    activePopover,
+    customizeOpen,
+    selectionMenu,
+    bookmarkMenu,
+    activeFootnote,
+    lightboxOpen,
+    chapterIndex,
+    sectionPage,
+    locationCfi,
+    currentBookPage,
+    totalSections,
+    book.chapters,
+  ]);
+
+  useEffect(() => {
+    if (!isPdf || !initialLocationRef.current) return;
+    const h = handlersRef.current;
+    const percent = Math.round(((h.chapterIndex + 1) / h.totalSections) * 100);
+    setBookPercent(percent);
+    h.onUpdateProgress(h.chapterIndex, percent);
+  }, [isPdf, book.id]);
+
+  // Shared keyboard handler (window + foliate iframe)
+  const handleSharedKeyDown = useCallback(
+    (e: KeyboardEvent) => {
+      const h = handlersRef.current;
+      if (e.defaultPrevented) return;
+      const hasModifier = e.ctrlKey || e.metaKey || e.altKey;
+
+      const target = e.target as HTMLElement | null;
+      const isEditing = Boolean(
+        target &&
+        (target.isContentEditable ||
+          (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) &&
+            (target as HTMLInputElement).type !== 'range'))
+      );
+
+      // Allow non-editing Backquote (· / `) even if Chinese IME reports keyCode 229
+      const isBackquoteKey =
+        !hasModifier &&
+        !e.shiftKey &&
+        (e.key === '·' || e.key === '`' || e.code === 'Backquote');
+
+      if (!isBackquoteKey && (e.isComposing || e.keyCode === 229)) return;
+
+      // Global Tab blocking rule
+      if (e.key === 'Tab' && !hasModifier) {
+        e.preventDefault();
+        return;
+      }
+
+      if (e.key === 'Escape' && !hasModifier) {
+        e.preventDefault();
+        if (e.repeat) return;
+        if (h.bookmarkMenu) {
+          lastEscTimeRef.current = 0;
+          setBookmarkMenu(null);
+          return;
+        }
+        if (h.selectionMenu) {
+          lastEscTimeRef.current = 0;
+          setSelectionMenu(null);
+          return;
+        }
+        if (h.customizeOpen) {
+          lastEscTimeRef.current = 0;
+          setCustomizeOpen(false);
+          return;
+        }
+        if (h.lightboxOpen) {
+          lastEscTimeRef.current = 0;
+          setLightboxOpen(false);
+          return;
+        }
+        if (h.activeFootnote) {
+          lastEscTimeRef.current = 0;
+          setActiveFootnote(null);
+          return;
+        }
+        if (h.activePopover !== 'none') {
+          lastEscTimeRef.current = 0;
+          setActivePopover('none');
+          return;
+        }
+        const now = Date.now();
+        if (now - lastEscTimeRef.current <= 380) {
+          lastEscTimeRef.current = 0;
+          h.exit();
+          return;
+        }
+        lastEscTimeRef.current = now;
+        setChromeVisible((v) => !v);
+        return;
+      }
+
+      // Cmd/Ctrl+F opens Apple Books Search popover
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f' && !h.customizeOpen) {
+        e.preventDefault();
+        setActivePopover('search');
+        window.setTimeout(() => searchInputRef.current?.focus(), 40);
+        return;
+      }
+
+      if (isEditing) return;
+
+      // `e` opens/closes Customize Theme modal (or PDF theme popover)
+      if (!hasModifier && !e.shiftKey && (e.key.toLowerCase() === 'e' || e.code === 'KeyE')) {
+        e.preventDefault();
+        if (e.repeat) return;
+        setBookmarkMenu(null);
+        setSelectionMenu(null);
+        if (isPdf) {
+          setChromeVisible(true);
+          setActivePopover((cur) => (cur === 'theme' ? 'none' : 'theme'));
+        } else {
+          setActivePopover('none');
+          setCustomizeOpen((v) => !v);
+        }
+        return;
+      }
+
+      if (h.customizeOpen) return;
+
+      // `·` / `` ` `` (Backquote) opens/closes Table of Contents popover
+      if (isBackquoteKey) {
+        e.preventDefault();
+        if (e.repeat) return;
+        setBookmarkMenu(null);
+        setSelectionMenu(null);
+        setActivePopover((cur) => (cur === 'toc' ? 'none' : 'toc'));
+        return;
+      }
+
+      if ((!hasModifier && e.key.toLowerCase() === 'b') ||
+          ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'd')) {
+        e.preventDefault();
+        h.toggleBookmark();
+        return;
+      }
+
+      if (hasModifier || (e.key === ' ' && target?.tagName === 'BUTTON')) return;
+
+      if (e.key === '/') {
+        e.preventDefault();
+        setActivePopover('search');
+        window.setTimeout(() => searchInputRef.current?.focus(), 40);
+        return;
+      }
+
+      if (e.key === '[' || e.key === '【' || e.code === 'BracketLeft') {
+        e.preventDefault();
+        if (h.chapterIndex > 0) h.jumpToChapter(h.chapterIndex - 1, false);
+        return;
+      }
+      if (e.key === ']' || e.key === '】' || e.code === 'BracketRight') {
+        e.preventDefault();
+        if (h.chapterIndex < h.totalSections - 1) h.jumpToChapter(h.chapterIndex + 1, false);
+        return;
+      }
+
+      const renderer = foliateViewRef.current?.renderer;
+      if (renderer?.scrolled && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) {
+        e.preventDefault();
+        if (e.key === 'ArrowRight') void renderer.nextSection?.();
+        else void renderer.prevSection?.();
+        return;
+      }
+      if (renderer?.scrolled && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+        e.preventDefault();
+        if (e.key === 'ArrowDown') void renderer.next?.(128);
+        else void renderer.prev?.(128);
+        return;
+      }
+
+      if (e.key === 'ArrowRight' || e.key === 'PageDown' || (e.key === ' ' && !e.shiftKey)) {
+        e.preventDefault();
+        h.next();
+      } else if (e.key === 'ArrowLeft' || e.key === 'PageUp' || (e.key === ' ' && e.shiftKey)) {
+        e.preventDefault();
+        h.prev();
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        if (isPdf) h.jumpToChapter(0, true);
+        else foliateViewRef.current?.goTo(h.chapterIndex);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        if (isPdf) h.jumpToChapter(h.bookChapters.length - 1, true);
+        else foliateViewRef.current?.renderer?.goTo?.({ index: h.chapterIndex, anchor: 1 });
+      }
+    },
+    [isPdf]
+  );
+
+  useEffect(() => {
+    window.addEventListener('keydown', handleSharedKeyDown);
+    return () => window.removeEventListener('keydown', handleSharedKeyDown);
+  }, [handleSharedKeyDown]);
+
+  // Helper: compute foliate-paginator attributes matching Apple Books geometry
+  const applyFoliateLayout = useCallback((r: FoliateView['renderer'], cfg: ReaderSettings, width: number) => {
+    if (!r) return;
+    const themeDefaults = APPLE_BOOK_THEMES[cfg.theme]?.defaults ?? APPLE_BOOK_THEMES.paper.defaults;
+    const effMarginPct = cfg.customLayoutEnabled ? cfg.marginPercent : themeDefaults.marginPercent;
+
+    const colCount =
+      cfg.columns === 1
+        ? 1
+        : cfg.columns === 2
+          ? width < 640
+            ? 1
+            : 2
+          : width >= 1120
+            ? 2
+            : 1;
+
+    // Default: fill full page width like Apple Books; `页边空白` inside 自定义 controls custom margins
+    const gapPct =
+      colCount === 2
+        ? Math.max(3.2, Math.min(14, 5.2 + effMarginPct * 0.28))
+        : Math.max(3.5, Math.min(18, 6.0 + effMarginPct * 0.36));
+
+    const marginScale = effMarginPct > 0 ? Math.max(0.62, 1 - effMarginPct * 0.012) : 1;
+    const maxInline =
+      colCount === 2
+        ? Math.max(320, Math.floor((width * marginScale) / 2) - 4)
+        : Math.max(480, Math.floor(width * marginScale));
+
+    const verticalMargin = width < 640 ? 44 : 52;
+
+    r.setAttribute('flow', cfg.scrollMode ? 'scrolled' : 'paginated');
+    r.setAttribute('max-column-count', String(colCount));
+    r.setAttribute('max-column-count-portrait', String(colCount));
+    r.setAttribute('gap', `${gapPct.toFixed(1)}%`);
+    r.setAttribute('margin', `${verticalMargin}px`);
+    r.setAttribute('max-inline-size', `${maxInline}px`);
+
+    // Use native Apple Books sheet-slide animation instead of generic horizontal scroll
+    r.removeAttribute('animated');
+    if (cfg.pageTurnAnimation === 'slide' && !cfg.scrollMode) {
+      r.setAttribute('apple-sheet-turn', '');
+    } else {
+      r.removeAttribute('apple-sheet-turn');
+    }
+
+    r.setStyles?.(buildFoliateCSS(cfg));
+  }, []);
+
+  // Mount & configure `<foliate-view>` for all reflowable formats
+  useEffect(() => {
+    const host = foliateHostRef.current;
+    if (isPdf || !host) return;
+
+    const foliateBook = usesFileSource ? null : buildFoliateBook(book);
+    const view = document.createElement('foliate-view') as FoliateView;
+    let cancelled = false;
+    let openSettled = false;
+    let disposed = false;
+    const disposeBook = () => {
+      if (disposed || !openSettled) return;
+      disposed = true;
+      try {
+        view.close();
+      } catch (error) {
+        console.warn('Could not close the reader renderer', error);
+      }
+      try {
+        (view.book ?? foliateBook)?.destroy?.();
+      } catch (error) {
+        console.warn('Could not release the reader book', error);
+      }
+    };
+    setOpenState('loading');
+    drawnAnnotationsRef.current.clear();
+    view.style.display = 'block';
+    view.style.width = '100%';
+    view.style.height = '100%';
+    host.replaceChildren(view);
+    foliateViewRef.current = view;
+
+    const docCleanups = new Map<Document, () => void>();
+    const sectionExcerpts = new Map<number, string>();
+    const wheelCtrl = createPaginatedWheelController({
+      onNext: () => handlersRef.current.next(),
+      onPrev: () => handlersRef.current.prev(),
+      shouldIgnore: (event) =>
+        event.ctrlKey || event.metaKey || event.altKey ||
+        Boolean(view.renderer?.scrolled) ||
+        handlersRef.current.activePopover !== 'none' ||
+        handlersRef.current.customizeOpen,
+      interactiveSwipe: {
+        isEnabled: () =>
+          !view.renderer?.scrolled &&
+          Boolean(view.renderer?.swipeStart) &&
+          view.renderer.hasAttribute('apple-sheet-turn'),
+        onStart: () => {
+          setSelectionMenu(null);
+          setBookmarkMenu(null);
+          return Boolean(view.renderer?.swipeStart?.());
+        },
+        onMove: (deltaX) => {
+          view.renderer?.swipeMove?.(deltaX);
+        },
+        onEnd: (velocityX) => {
+          view.renderer?.swipeEnd?.(velocityX);
+        },
+      },
+    });
+    wheelCtrl.observe(host);
+
+    const onUnload = (e: Event) => {
+      const { doc } = (e as CustomEvent<{ doc?: Document; index: number }>).detail ?? {};
+      if (!doc) return;
+      docCleanups.get(doc)?.();
+      docCleanups.delete(doc);
+    };
+
+    const onRelocate = (e: Event) => {
+      const detail = (e as CustomEvent).detail;
+      if (!detail) return;
+      const secIdx = detail.section?.current ?? handlersRef.current.chapterIndex;
+      const fraction = Number.isFinite(detail.fraction) ? detail.fraction : 0;
+      const pct = Math.max(1, Math.min(100, Math.round(fraction * 100)));
+      const cfi = readingPositionCfi(view);
+      setChapterIndex(secIdx);
+      setBookPercent(pct);
+      setLocationCfi(cfi);
+      setCurrentTocTitle(detail.tocItem?.label ? String(detail.tocItem.label).trim() : '');
+      setCurrentTocHref(detail.tocItem?.href ? String(detail.tocItem.href).trim() : '');
+      const cachedExcerpt = sectionExcerpts.get(secIdx);
+      if (cachedExcerpt) setLiveExcerpt(cachedExcerpt);
+
+      const renderer = view.renderer;
+      if (renderer?.scrolled && renderer.size && renderer.viewSize) {
+        const total = Math.max(1, Math.ceil(renderer.viewSize / renderer.size));
+        const page = (renderer.end ?? 0) >= renderer.viewSize - 2
+          ? total
+          : Math.min(total, Math.floor((renderer.start ?? 0) / renderer.size) + 1);
+        setSectionTotalPages(total);
+        setSectionPage(page);
+      }
+
+      handlersRef.current.onUpdateProgress(secIdx, pct, cfi);
+    };
+
+    const onDrawAnnotation = (e: Event) => {
+      const { annotation, doc, draw } = (e as CustomEvent).detail;
+      if (annotation.color === 'underline') {
+        const writingMode = doc.defaultView?.getComputedStyle(doc.documentElement).writingMode;
+        draw(Overlayer.underline, { color: '#FF3B30', writingMode });
+      } else {
+        const swatch = HIGHLIGHT_SWATCHES.find((sw) => sw.id === annotation.color);
+        draw(Overlayer.highlight, { color: swatch?.color ?? HIGHLIGHT_SWATCHES[0].color });
+      }
+    };
+
+    const onCreateOverlay = (e: Event) => {
+      const { index } = (e as CustomEvent<{ index: number }>).detail;
+      syncAnnotations(view, index);
+    };
+
+    const onLoad = (e: Event) => {
+      const { doc, index } = (e as CustomEvent).detail as { doc: Document; index: number };
+      if (!doc) return;
+
+      // Tag quoted dialogue spans once at load time (before paginator computes #anchor)
+      // so toggling quote typography later is pure CSS with zero page jump and invariant CFIs.
+      decorateQuotedDialogue(doc);
+
+      const rawText = (doc.body?.innerText ?? '').replace(/\s+/g, ' ').trim();
+      let excerpt = rawText.slice(0, 120);
+      if (!/[“「『]/.test(excerpt)) {
+        const quotedPara = Array.from(doc.querySelectorAll('p'))
+          .map((p) => (p.textContent ?? '').replace(/\s+/g, ' ').trim())
+          .find((t) => /[“「『][^”」』]{2,}/.test(t));
+        if (quotedPara) excerpt = quotedPara.slice(0, 120);
+      }
+      sectionExcerpts.set(index, excerpt);
+      if (
+        !view.renderer?.scrolled ||
+        index === handlersRef.current.chapterIndex ||
+        !sectionExcerpts.has(handlersRef.current.chapterIndex)
+      ) {
+        setLiveExcerpt(excerpt);
+      }
+
+      // Observe trackpad/wheel gestures and input events per loaded chapter document
+      docCleanups.get(doc)?.();
+      const unobserveThisDoc = wheelCtrl.observe(doc);
+      const docAbort = new AbortController();
+      const { signal } = docAbort;
+      docCleanups.set(doc, () => {
+        unobserveThisDoc();
+        docAbort.abort();
+      });
+
+      // Forward keyboard shortcuts from inside iframe
+      doc.addEventListener('keydown', handleSharedKeyDown, { signal });
+
+      // Reveal Apple Books floating pills when cursor moves near top/bottom/edges inside iframe
+      doc.addEventListener('mousemove', (ev: MouseEvent) => {
+        const iframeEl = doc.defaultView?.frameElement as HTMLElement | null;
+        const rect = iframeEl?.getBoundingClientRect();
+        const globalY = rect ? rect.top + ev.clientY : ev.clientY;
+        const globalX = rect ? rect.left + ev.clientX : ev.clientX;
+        const inZone =
+          globalY < 76 ||
+          globalY > window.innerHeight - 72 ||
+          globalX < 64 ||
+          globalX > window.innerWidth - 64;
+        cursorInChromeZoneRef.current = inZone;
+        if (inZone) {
+          handlersRef.current.revealChrome(false);
+        }
+      }, { signal });
+
+      // Text selection -> Apple Books highlight popover!
+      doc.addEventListener('mouseup', () => {
+        window.setTimeout(() => {
+          if (cancelled) return;
+          const sel = doc.getSelection();
+          const text = sel?.toString().trim() ?? '';
+          if (!text || text.length < 2 || !sel || sel.rangeCount === 0) {
+            return;
+          }
+          const range = sel.getRangeAt(0);
+          const rRect = range.getBoundingClientRect();
+          const iframeEl = doc.defaultView?.frameElement as HTMLElement | null;
+          const iRect = iframeEl?.getBoundingClientRect();
+          if (!iRect || (rRect.width === 0 && rRect.height === 0)) return;
+
+          const x = Math.max(140, Math.min(window.innerWidth - 140, iRect.left + rRect.left + rRect.width / 2));
+          const y = Math.max(66, iRect.top + rRect.top - 10);
+          const cfi = view.getCFI(index, range);
+          setNoteDraft('');
+          setSelectionMenu({
+            x,
+            y,
+            text,
+            chapterIndex: index,
+            pageNumber: handlersRef.current.currentBookPage,
+            cfi,
+            showNoteInput: false,
+          });
+        }, 12);
+      }, { signal });
+
+      // Selection-safe click zones + footnote / illustration inside iframe
+      doc.addEventListener('click', (ev: MouseEvent) => {
+        const target = ev.target as HTMLElement | null;
+        if (!target) return;
+
+        const fnBtn = target.closest<HTMLElement>('.folio-footnote-btn');
+        if (fnBtn) {
+          ev.stopPropagation();
+          const ch = handlersRef.current.bookChapters[index];
+          if (ch?.footnote) {
+            setActiveFootnote({ label: `注释 [${ch.footnote.id}]`, text: ch.footnote.text });
+          }
+          return;
+        }
+
+        // Let foliate-js view #handleLinks handle internal/external <a> links cleanly
+        // without colliding with left/right page-turn zones or toggling reader chrome
+        const linkEl = target.closest<HTMLAnchorElement>('a[href]');
+        if (linkEl) {
+          return;
+        }
+
+        // Inline Duokan footnote icon without wrapping <a> (e.g. Sherlock Holmes)
+        const dkNoteImg = target.closest<HTMLImageElement>('img.duokan-footnote[alt]');
+        if (dkNoteImg) {
+          const noteText = dkNoteImg.getAttribute('alt')?.trim() ?? '';
+          if (noteText.length > 2 && !/^note\d*$/i.test(noteText)) {
+            ev.stopPropagation();
+            setActiveFootnote({ label: '注释', text: noteText });
+            return;
+          }
+        }
+
+        const illBtn = target.closest<HTMLElement>('.folio-illustration-card');
+        if (illBtn) {
+          ev.stopPropagation();
+          setLightboxOpen(true);
+          return;
+        }
+
+        const sel = doc.getSelection()?.toString() ?? '';
+        if (sel.trim().length > 0) return;
+
+        // Close popovers/menus first on tap
+        if (handlersRef.current.selectionMenu) {
+          setSelectionMenu(null);
+          return;
+        }
+        if (handlersRef.current.bookmarkMenu) {
+          setBookmarkMenu(null);
+          return;
+        }
+        if (handlersRef.current.activePopover !== 'none') {
+          setActivePopover('none');
+          return;
+        }
+        if (handlersRef.current.activeFootnote) {
+          setActiveFootnote(null);
+          return;
+        }
+
+        if (view.renderer?.scrolled) {
+          setChromeVisible((v) => !v);
+          return;
+        }
+
+        const hostRect = host.getBoundingClientRect();
+        const iframeEl = doc.defaultView?.frameElement as HTMLElement | null;
+        const iframeRect = iframeEl?.getBoundingClientRect();
+        const globalX = iframeRect ? iframeRect.left + ev.clientX : ev.clientX;
+        const relX = (globalX - hostRect.left) / Math.max(1, hostRect.width);
+
+        if (relX < 0.22) handlersRef.current.prev();
+        else if (relX > 0.78) handlersRef.current.next();
+        else setChromeVisible((v) => !v);
+      }, { signal });
+    };
+
+    const onPageSync = (e: Event) => {
+      const detail = (e as CustomEvent<{ index: number; page: number; totalPages: number }>).detail;
+      if (!detail) return;
+      if (typeof detail.index === 'number' && detail.index >= 0) {
+        setChapterIndex(detail.index);
+      }
+      setSectionTotalPages(detail.totalPages);
+      setSectionPage(detail.page);
+    };
+
+    const recordLinkJump = (targetHref: string) => {
+      const h = handlersRef.current;
+      const resolved = view.resolveNavigation?.(targetHref);
+      const targetIndex = typeof resolved?.index === 'number' ? resolved.index : -1;
+      setJumpStack((prev) => {
+        const top = prev[prev.length - 1];
+        if (top && targetIndex >= 0 && top.chapterIndex === targetIndex) {
+          return prev.slice(0, -1);
+        }
+        return [
+          ...prev.slice(-7),
+          {
+            chapterIndex: h.chapterIndex,
+            sectionPage: h.sectionPage,
+            pageNumber: h.currentBookPage,
+            cfi: h.locationCfi,
+          },
+        ];
+      });
+    };
+
+    const onLink = (e: Event) => {
+      const detail = (e as CustomEvent<{ a: HTMLAnchorElement; href: string }>).detail;
+      if (!detail?.a || !detail?.href) return;
+      const { a, href } = detail;
+
+      if (isFootnoteReference(a, href)) {
+        const resolved = view.resolveNavigation?.(href);
+        const targetSection =
+          typeof resolved?.index === 'number' ? view.book?.sections?.[resolved.index] : null;
+        if (targetSection?.createDocument && typeof resolved?.anchor === 'function') {
+          e.preventDefault();
+          const rawLabel = (a.textContent ?? '').trim();
+          const label = rawLabel && rawLabel.length <= 12 ? `注释 ${rawLabel}` : '注释';
+          void targetSection
+            .createDocument()
+            .then((targetDoc: Document) => {
+              if (cancelled) return;
+              const text = extractFootnoteContent(targetDoc, resolved.anchor, rawLabel);
+              if (text) {
+                setActiveFootnote({ label, text, href });
+              } else {
+                recordLinkJump(href);
+                void view.goTo(href);
+              }
+            })
+            .catch(() => {
+              if (cancelled) return;
+              recordLinkJump(href);
+              void view.goTo(href);
+            });
+          return;
+        }
+      }
+
+      setActiveFootnote(null);
+      recordLinkJump(href);
+    };
+
+    view.addEventListener('relocate', onRelocate);
+    view.addEventListener('load', onLoad);
+    view.addEventListener('link', onLink);
+    view.addEventListener('draw-annotation', onDrawAnnotation);
+    view.addEventListener('create-overlay', onCreateOverlay);
+
+    (async () => {
+      const source = usesFileSource ? book.localFile ?? book.epubUrl : foliateBook;
+      if (!source) throw new Error('Missing reading source');
+      try {
+        await view.open(source);
+      } finally {
+        openSettled = true;
+        if (cancelled) disposeBook();
+      }
+      if (cancelled) return;
+      view.renderer?.addEventListener('page-sync', onPageSync);
+      view.renderer?.addEventListener('unload', onUnload);
+      const secLen = view.book.sections?.length ?? 0;
+      if (secLen === 0) throw new Error('Book has no readable sections');
+
+      // Extract real TOC, spine count, and section byte sizes when opening a real EPUB/MOBI/AZW3
+      if (usesFileSource) {
+        setSectionCount(secLen);
+        const sizes = (view.book.sections ?? []).map((s: any) =>
+          s?.linear !== 'no' && typeof s?.size === 'number' && s.size > 0 ? s.size : 0
+        );
+        setSectionSizes(sizes);
+
+        const parsedToc = flattenFoliateToc(view.book);
+        cacheBookToc(book, parsedToc);
+        setRealToc(
+          parsedToc.map((item) => ({
+            index: item.index,
+            title: `${'  '.repeat(Math.min(2, item.depth ?? 0))}${item.title}`,
+            href: item.href,
+          }))
+        );
+      } else {
+        setRealToc([]);
+        setSectionCount(Math.max(1, book.chapters.length));
+      }
+
+      applyFoliateLayout(view.renderer, settingsRef.current, window.innerWidth);
+      const explicit = initialLocationRef.current;
+      if (explicit) {
+        await moveToLocation(view, { ...explicit, chapterIndex: clampSection(explicit.chapterIndex, secLen) });
+      } else {
+        const resume = book.lastCfi && view.resolveNavigation(book.lastCfi)
+          ? book.lastCfi
+          : book.currentChapterIndex > 0
+            ? clampSection(book.currentChapterIndex, secLen)
+            : book.progressPercent > 0
+              ? { fraction: Math.min(0.99, Math.max(0.01, book.progressPercent / 100)) }
+              : undefined;
+        await view.init({ lastLocation: resume, showTextStart: resume == null });
+      }
+      if (cancelled) return;
+      if (!view.lastLocation) throw new Error('Could not display the first section');
+      setOpenState('ready');
+    })().catch((error: unknown) => {
+      if (cancelled) return;
+      console.error(error);
+      setOpenState('error');
+    });
+
+    return () => {
+      cancelled = true;
+      for (const cleanup of docCleanups.values()) cleanup();
+      docCleanups.clear();
+      wheelCtrl.disconnect();
+      view.removeEventListener('relocate', onRelocate);
+      view.removeEventListener('load', onLoad);
+      view.removeEventListener('link', onLink);
+      view.removeEventListener('draw-annotation', onDrawAnnotation);
+      view.removeEventListener('create-overlay', onCreateOverlay);
+      view.renderer?.removeEventListener('page-sync', onPageSync);
+      view.renderer?.removeEventListener('unload', onUnload);
+      disposeBook();
+      view.remove();
+      foliateViewRef.current = null;
+    };
+  }, [book.id, book.epubUrl, book.localFile, isPdf, usesFileSource, openAttempt, handleSharedKeyDown, applyFoliateLayout, syncAnnotations]);
+
+  // Live-update FoliateView layout & typography without reloading book
+  useEffect(() => {
+    const view = foliateViewRef.current;
+    if (!view?.renderer || isPdf) return;
+    applyFoliateLayout(view.renderer, settings, viewportWidth);
+  }, [
+    isPdf,
+    settings,
+    viewportWidth,
+    applyFoliateLayout,
+  ]);
+
+  // Wheel gestures on PDF stage
+  useEffect(() => {
+    const el = pdfScrollRef.current;
+    if (!isPdf || !el) return;
+    const ctrl = createPaginatedWheelController({
+      onNext: () => handlersRef.current.next(),
+      onPrev: () => handlersRef.current.prev(),
+      shouldIgnore: (e) => {
+        if (handlersRef.current.activePopover !== 'none' || handlersRef.current.customizeOpen) return true;
+        if (settings.pdfViewMode === 'fit-width' && Math.abs(e.deltaY) >= Math.abs(e.deltaX)) {
+          const canScrollDown = el.scrollTop + el.clientHeight < el.scrollHeight - 4;
+          const canScrollUp = el.scrollTop > 4;
+          if ((e.deltaY > 0 && canScrollDown) || (e.deltaY < 0 && canScrollUp)) {
+            return true;
+          }
+        }
+        return false;
+      },
+    });
+    ctrl.observe(el);
+    return () => ctrl.disconnect();
+  }, [isPdf, settings.pdfViewMode]);
+
+  const TOC_ROW_HEIGHT = 38;
+
+  const cancelTocLocateMotion = useCallback(() => {
+    if (tocScrollAnimRef.current !== null) {
+      window.cancelAnimationFrame(tocScrollAnimRef.current);
+      tocScrollAnimRef.current = null;
+    }
+    if (tocLocateStartTimerRef.current !== null) {
+      window.clearTimeout(tocLocateStartTimerRef.current);
+      tocLocateStartTimerRef.current = null;
+    }
+    if (tocLocateEndTimerRef.current !== null) {
+      window.clearTimeout(tocLocateEndTimerRef.current);
+      tocLocateEndTimerRef.current = null;
+    }
+  }, []);
+
+  const updateTocOffscreenState = useCallback(
+    (container: HTMLDivElement | null) => {
+      if (!container || activeTocPos < 0) {
+        setTocActiveOffscreen(false);
+        return;
+      }
+      const vh = container.clientHeight || 440;
+      const top = container.scrollTop;
+      const rowTop =
+        effectiveToc.length > 350
+          ? activeTocPos * TOC_ROW_HEIGHT
+          : (container.querySelector<HTMLElement>('.ab-toc-row.active')?.offsetTop ?? activeTocPos * TOC_ROW_HEIGHT);
+      const rowBottom = rowTop + TOC_ROW_HEIGHT;
+      const offscreen = rowBottom < top + 12 || rowTop > top + vh - 12;
+      setTocActiveOffscreen((prev) => (prev === offscreen ? prev : offscreen));
+    },
+    [activeTocPos, effectiveToc.length]
+  );
+
+  const runTocLocate = useCallback(
+    (mode: 'open' | 'manual') => {
+      cancelTocLocateMotion();
+      setTocLocating(false);
+
+      const container = tocListRef.current;
+      if (!container || activeTocPos < 0) return;
+
+      const vh = container.clientHeight || 440;
+      setTocViewportHeight(vh);
+
+      const isVirtual = effectiveToc.length > 350;
+      const activeEl = !isVirtual ? container.querySelector<HTMLElement>('.ab-toc-row.active') : null;
+      const rowTop = isVirtual
+        ? 6 + activeTocPos * TOC_ROW_HEIGHT
+        : (activeEl ? activeEl.offsetTop : 6 + activeTocPos * TOC_ROW_HEIGHT);
+      const rowHeight = activeEl?.offsetHeight || TOC_ROW_HEIGHT;
+      const totalHeight = isVirtual ? 16 + effectiveToc.length * TOC_ROW_HEIGHT : container.scrollHeight;
+      const maxScroll = Math.max(0, totalHeight - vh);
+      const targetTop = Math.max(0, Math.min(maxScroll, rowTop - vh / 2 + rowHeight / 2));
+
+      const reducedMotion =
+        typeof window !== 'undefined' &&
+        window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+      const scheduleSpotlight = (delayMs: number) => {
+        tocLocateStartTimerRef.current = window.setTimeout(() => {
+          tocLocateStartTimerRef.current = null;
+          setTocLocating(true);
+          setTocLocateSeq((s) => s + 1);
+          setTocActiveOffscreen(false);
+          tocLocateEndTimerRef.current = window.setTimeout(() => {
+            tocLocateEndTimerRef.current = null;
+            setTocLocating(false);
+          }, reducedMotion ? 650 : 1300);
+        }, Math.max(16, delayMs));
+      };
+
+      if (reducedMotion) {
+        container.scrollTop = targetTop;
+        if (isVirtual) setTocScrollTop(targetTop);
+        scheduleSpotlight(mode === 'open' ? 80 : 16);
+        return;
+      }
+
+      let startTop: number;
+      if (mode === 'open') {
+        if (targetTop > 260) {
+          // Pre-position slightly above target so long books still glide briskly into vertical center
+          startTop = Math.max(0, targetTop - 220);
+          container.scrollTop = startTop;
+          if (isVirtual) setTocScrollTop(startTop);
+        } else {
+          startTop = 0;
+        }
+      } else {
+        const current = container.scrollTop;
+        if (Math.abs(targetTop - current) > 520) {
+          startTop = targetTop > current ? Math.max(0, targetTop - 320) : Math.min(maxScroll, targetTop + 320);
+          container.scrollTop = startTop;
+          if (isVirtual) setTocScrollTop(startTop);
+        } else {
+          startTop = current;
+        }
+      }
+
+      const delta = targetTop - startTop;
+      if (Math.abs(delta) < 4) {
+        container.scrollTop = targetTop;
+        if (isVirtual) setTocScrollTop(targetTop);
+        scheduleSpotlight(mode === 'open' ? 120 : 20);
+        return;
+      }
+
+      const duration = Math.min(380, Math.max(240, Math.round(Math.abs(delta) * 1.05)));
+      const startedAt = performance.now();
+      const step = (now: number) => {
+        const t = Math.min(1, (now - startedAt) / duration);
+        const eased = 1 - Math.pow(1 - t, 4);
+        const nextTop = startTop + delta * eased;
+        container.scrollTop = nextTop;
+        if (isVirtual) setTocScrollTop(nextTop);
+        if (t < 1) {
+          tocScrollAnimRef.current = window.requestAnimationFrame(step);
+        } else {
+          tocScrollAnimRef.current = null;
+          setTocActiveOffscreen(false);
+        }
+      };
+      tocScrollAnimRef.current = window.requestAnimationFrame(step);
+      scheduleSpotlight(Math.max(130, Math.round(duration * 0.56)));
+    },
+    [activeTocPos, cancelTocLocateMotion, effectiveToc.length]
+  );
+
+  // Smoothly glide & spotlight-locate the active chapter whenever TOC popover opens
+  const hasEffectiveToc = effectiveToc.length > 0;
+  useEffect(() => {
+    if (activePopover !== 'toc') {
+      cancelTocLocateMotion();
+      setTocLocating(false);
+      setTocActiveOffscreen(false);
+      return;
+    }
+    if (!hasEffectiveToc) return;
+    const rafId = window.requestAnimationFrame(() => {
+      runTocLocate('open');
+    });
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      cancelTocLocateMotion();
+    };
+    // Trigger once per TOC open session (or once TOC arrives right after open)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activePopover, hasEffectiveToc]);
+
+  // Focus search input when search popover opens
+  useEffect(() => {
+    if (activePopover !== 'search') return;
+    window.setTimeout(() => searchInputRef.current?.focus(), 30);
+  }, [activePopover]);
+
+  // Close bookmark context menu on outside click
+  useEffect(() => {
+    if (!bookmarkMenu) return;
+    const close = () => setBookmarkMenu(null);
+    window.addEventListener('click', close);
+    return () => window.removeEventListener('click', close);
+  }, [bookmarkMenu]);
+
+  // Real EPUB search via foliate-js view.search()
+  useEffect(() => {
+    const q = searchTerm.trim();
+    if (!q || !usesFileSource || openState !== 'ready' || activePopover !== 'search') {
+      setEpubSearchResults([]);
+      setIsSearchingEpub(false);
+      return;
+    }
+    const view = foliateViewRef.current;
+    if (!view?.search) return;
+
+    let cancelled = false;
+    setIsSearchingEpub(true);
+    setEpubSearchResults([]);
+
+    const timer = window.setTimeout(async () => {
+      try {
+        const collected: Array<{ chapterIndex: number; title: string; pageNumber: number; snippet: string; cfi?: string }> = [];
+        for await (const item of view.search({ query: q })) {
+          if (cancelled) break;
+          if (!item || typeof item === 'string' || item === 'done') continue;
+          if (item.cfi && item.excerpt) {
+            const nav = view.resolveNavigation?.(item.cfi);
+            const idx = typeof nav?.index === 'number' ? nav.index : 0;
+            const excerptText =
+              typeof item.excerpt === 'string'
+                ? item.excerpt
+                : `${item.excerpt.pre ?? ''}${item.excerpt.match ?? q}${item.excerpt.post ?? ''}`;
+            const tocLabel = effectiveToc.find((t) => t.index === idx)?.title ?? `第 ${idx + 1} 节`;
+            collected.push({
+              chapterIndex: idx,
+              title: tocLabel.trim(),
+              pageNumber: pageMetrics.chapterStarts[idx] ?? idx + 1,
+              snippet: excerptText.trim(),
+              cfi: item.cfi,
+            });
+            if (collected.length >= 60) break;
+          } else if (Array.isArray(item.subitems)) {
+            const tocLabel = item.label ? String(item.label).trim() : '搜索结果';
+            for (const sub of item.subitems) {
+              if (cancelled) break;
+              const nav = sub.cfi ? view.resolveNavigation?.(sub.cfi) : null;
+              const idx = typeof nav?.index === 'number' ? nav.index : 0;
+              const excerptText =
+                typeof sub.excerpt === 'string'
+                  ? sub.excerpt
+                  : `${sub.excerpt?.pre ?? ''}${sub.excerpt?.match ?? q}${sub.excerpt?.post ?? ''}`;
+              collected.push({
+                chapterIndex: idx,
+                title: tocLabel,
+                pageNumber: pageMetrics.chapterStarts[idx] ?? idx + 1,
+                snippet: excerptText.trim(),
+                cfi: sub.cfi,
+              });
+              if (collected.length >= 60) break;
+            }
+          }
+          if (!cancelled && collected.length > 0) {
+            setEpubSearchResults([...collected]);
+          }
+          if (collected.length >= 60) break;
+        }
+        if (!cancelled) {
+          setEpubSearchResults(collected);
+          setIsSearchingEpub(false);
+        }
+      } catch {
+        if (!cancelled) setIsSearchingEpub(false);
+      }
+    }, 220);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [searchTerm, usesFileSource, openState, activePopover, effectiveToc, pageMetrics.chapterStarts]);
+
+  // Search matches across book chapters (fallback for non-EPUB / TXT / MD / PDF)
+  const searchResults = useMemo(() => {
+    if (usesFileSource) return epubSearchResults;
+    const q = searchTerm.trim().toLowerCase();
+    if (!q) return [];
+    const out: Array<{ chapterIndex: number; title: string; pageNumber: number; snippet: string; cfi?: string }> = [];
+    for (const ch of book.chapters) {
+      for (const p of ch.paragraphs) {
+        const idx = p.toLowerCase().indexOf(q);
+        if (idx >= 0) {
+          const start = Math.max(0, idx - 18);
+          const end = Math.min(p.length, idx + q.length + 34);
+          out.push({
+            chapterIndex: ch.index,
+            title: ch.title,
+            pageNumber: pageMetrics.chapterStarts[ch.index] ?? ch.index + 1,
+            snippet: `${start > 0 ? '…' : ''}${p.slice(start, end)}${end < p.length ? '…' : ''}`,
+          });
+          break;
+        }
+      }
+      if (out.length >= 60) break;
+    }
+    return out;
+  }, [usesFileSource, epubSearchResults, book.chapters, searchTerm, pageMetrics.chapterStarts]);
+
+  // Seamless virtualized TOC for massive books (e.g., 1600+ chapters): full scrollbar & instant scroll across all chapters
+  const tocVirtual = useMemo(() => {
+    const total = effectiveToc.length;
+    if (total <= 350) {
+      return { virtualized: false, totalHeight: 0, offsetY: 0, start: 0, items: effectiveToc };
+    }
+    const start = Math.max(0, Math.floor(tocScrollTop / TOC_ROW_HEIGHT) - 10);
+    const visibleCount = Math.ceil(tocViewportHeight / TOC_ROW_HEIGHT) + 20;
+    const end = Math.min(total, start + visibleCount);
+    return {
+      virtualized: true,
+      totalHeight: total * TOC_ROW_HEIGHT,
+      offsetY: start * TOC_ROW_HEIGHT,
+      start,
+      items: effectiveToc.slice(start, end),
+    };
+  }, [effectiveToc, tocScrollTop, tocViewportHeight]);
+
+  const handleSelectTheme = (id: ReaderThemeId) => {
+    const preset = APPLE_BOOK_THEMES[id];
+    const savedCustom = settings.customizedThemes[id];
+    const typo = savedCustom ? { ...preset.defaults, ...savedCustom } : preset.defaults;
+    onUpdateSettings({
+      theme: id,
+      ...typo,
+    });
+  };
+
+  const handleSaveCustomTheme = (config: ThemeTypographyConfig, isReset?: boolean) => {
+    const nextMap = { ...settings.customizedThemes };
+    if (isReset) {
+      delete nextMap[settings.theme];
+    } else {
+      nextMap[settings.theme] = config;
+    }
+    onUpdateSettings({
+      ...config,
+      customizedThemes: nextMap,
+    });
+    setCustomizeOpen(false);
+  };
+
+  const handleApplyHighlight = (color: HighlightColor, note?: string) => {
+    if (!selectionMenu) return;
+    const chTitle =
+      currentTocTitle ||
+      effectiveToc.find((t) => t.index === selectionMenu.chapterIndex)?.title ||
+      book.chapters[selectionMenu.chapterIndex]?.title ||
+      book.title;
+    onAddHighlight(
+      selectionMenu.chapterIndex,
+      selectionMenu.pageNumber,
+      selectionMenu.text,
+      color,
+      note?.trim() || undefined,
+      chTitle,
+      selectionMenu.cfi
+    );
+    // Clear iframe selection
+    const contents = foliateViewRef.current?.renderer?.getContents?.() ?? [];
+    contents.forEach((c) => c.doc?.getSelection?.()?.removeAllRanges());
+    setSelectionMenu(null);
+    setNoteDraft('');
+  };
+
+  const togglePopover = (next: ActivePopover) => {
+    setBookmarkMenu(null);
+    setSelectionMenu(null);
+    setActivePopover((cur) => (cur === next ? 'none' : next));
+  };
+
+  const pdfCropPx =
+    settings.pdfMarginCrop === 'off' ? 36 : settings.pdfMarginCrop === 'auto' ? 18 : Math.max(8, 38 - settings.pdfCropPercent);
+
+  const scrubberPage = scrubberDragPage ?? currentBookPage;
+  const scrubberPercent = ((scrubberPage - 1) / Math.max(1, pageMetrics.totalPages - 1)) * 100;
+
+  const scrubberLocation = (page: number): JumpTarget => {
+    let low = 0;
+    let high = pageMetrics.chapterStarts.length - 1;
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      if (pageMetrics.chapterStarts[mid] > page) high = mid - 1;
+      else low = mid;
+    }
+    const offset = page - (pageMetrics.chapterStarts[low] ?? 1);
+    const length = pageMetrics.chapterLens[low] ?? 1;
+    return {
+      chapterIndex: low,
+      sectionPage: offset + 1,
+      anchor: offset / Math.max(1, length - 1),
+    };
+  };
+
+  const commitScrubber = (page: number) => {
+    if (page !== currentBookPage) jumpToLocation(scrubberLocation(page), true);
+    setScrubberDragPage(null);
+  };
+
+  const previewChapter = scrubberDragPage == null ? null : scrubberLocation(scrubberDragPage).chapterIndex;
+
+  const sampleExcerpt =
+    liveExcerpt ||
+    chapter?.paragraphs.slice(0, 2).join('') ||
+    book.description ||
+    '“两位，这边请。”萧炎二人刚刚落稳身子，一道身着甲胄的药族之人便是迅速走来，然后将两人引上了一头巨鸟背上。';
+
+  return (
+    <div
+      className={`ab-reader-shell ${palette.isDark ? 'theme-dark' : 'theme-light'} ${isExiting ? 'exiting' : ''}`}
+      style={{
+        background: palette.bg,
+        color: palette.fg,
+        ['--ab-bg' as string]: palette.bg,
+        ['--ab-fg' as string]: palette.fg,
+        ['--ab-muted' as string]: palette.muted,
+        ['--ab-border' as string]: palette.border,
+        ['--ab-jump-arrow' as string]: palette.isDark ? '#1C1C1E' : '#FFFFFF',
+      }}
+      onMouseMove={(e) => {
+        const inZone =
+          e.clientY < 76 ||
+          e.clientY > window.innerHeight - 72 ||
+          e.clientX < 64 ||
+          e.clientX > window.innerWidth - 64;
+        cursorInChromeZoneRef.current = inZone;
+        if (inZone) {
+          revealChrome(false);
+        }
+      }}
+    >
+      {/* Always-present gentle running book title (top center) */}
+      <div className="ab-running-title" style={{ color: palette.muted }}>
+        {book.title}
+      </div>
+
+      {/* Floating macOS Liquid Glass Top Controls */}
+      <header className={`ab-floating-topbar ${chromeVisible ? 'visible' : 'hidden'}`}>
+        {/* Left cluster: Back pill + 3-button glass pill (TOC / Bookmarks / Highlights & Notes) */}
+        <div className="ab-topbar-left">
+          <button
+            type="button"
+            className="ab-glass-circle"
+            onClick={handleExit}
+            title="返回书库"
+            aria-label="返回书库"
+          >
+            <IconBackChevron size={16} />
+          </button>
+
+          <div className="ab-glass-pill ab-left-pill">
+            <button
+              type="button"
+              className={`ab-pill-btn ${activePopover === 'toc' ? 'active' : ''}`}
+              onClick={() => togglePopover('toc')}
+              title="目录 (·)"
+              aria-label="目录"
+            >
+              <IconTocList size={18} />
+            </button>
+            <button
+              type="button"
+              className={`ab-pill-btn ${activePopover === 'bookmarks' ? 'active' : ''}`}
+              onClick={() => togglePopover('bookmarks')}
+              title="书签"
+              aria-label="书签"
+            >
+              <IconBookmarksList size={18} />
+            </button>
+            <button
+              type="button"
+              className={`ab-pill-btn ${activePopover === 'notes' ? 'active' : ''}`}
+              onClick={() => togglePopover('notes')}
+              title="高亮标记和笔记"
+              aria-label="高亮标记和笔记"
+            >
+              <IconHighlightsNotes size={18} />
+            </button>
+          </div>
+        </div>
+
+        {/* Right cluster: 2-button glass pill (大小 / Search) + standalone Bookmark circular pill */}
+        <div className="ab-topbar-right">
+          <div className="ab-glass-pill ab-right-pill">
+            <button
+              type="button"
+              className={`ab-pill-btn ab-daxiao-btn ${activePopover === 'theme' ? 'active' : ''}`}
+              onClick={() => togglePopover('theme')}
+              title={isPdf ? 'PDF 视图与主题' : '主题与设置'}
+              aria-label="主题与设置"
+            >
+              <span className="ab-daxiao-text">
+                <span className="ab-daxiao-big">大</span>
+                <span className="ab-daxiao-small">小</span>
+              </span>
+            </button>
+            <button
+              type="button"
+              className={`ab-pill-btn ${activePopover === 'search' ? 'active' : ''}`}
+              onClick={() => togglePopover('search')}
+              title="搜索 (⌘F)"
+              aria-label="搜索"
+            >
+              <IconSearch size={17} />
+            </button>
+          </div>
+
+          <button
+            type="button"
+            className={`ab-glass-circle ab-bookmark-btn ${isBookmarkedHere ? 'bookmarked' : ''} ${bookmarkPopAnim ? 'pop' : ''}`}
+            onClick={toggleCurrentBookmark}
+            title={isBookmarkedHere ? '移除书签' : '添加书签'}
+            aria-label={isBookmarkedHere ? '移除书签' : '添加书签'}
+          >
+            <IconBookmarkRibbon
+              size={17}
+              filled={isBookmarkedHere}
+              color={isBookmarkedHere ? '#FE2F33' : 'currentColor'}
+            />
+          </button>
+        </div>
+      </header>
+
+      {/* Persistent floating Red Bookmark badge when toolbar is hidden & page is bookmarked (exact match to Apple Books!) */}
+      {!chromeVisible && isBookmarkedHere && (
+        <button
+          type="button"
+          className="ab-glass-circle ab-persistent-bookmark"
+          onClick={toggleCurrentBookmark}
+          title="已添加书签（点击移除）"
+          aria-label="已添加书签"
+        >
+          <IconBookmarkRibbon size={17} filled color="#FE2F33" />
+        </button>
+      )}
+
+      {/* Main Reading Stage */}
+      <div className="ab-stage">
+        {/* Left & Right slender Apple Books page-turn chevrons */}
+        {openState === 'ready' && !isScrollMode && (chapterIndex > 0 || sectionPage > 1) && (
+          <button
+            type="button"
+            className={`ab-edge-chevron left ${chromeVisible ? 'visible' : ''}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              turnPrevPage();
+            }}
+            title="上一页 (←)"
+            aria-label="上一页"
+          >
+            <IconPageChevron dir="left" />
+          </button>
+        )}
+
+        {openState === 'ready' && !isScrollMode && (chapterIndex < totalSections - 1 || sectionPage < sectionTotalPages) && (
+          <button
+            type="button"
+            className={`ab-edge-chevron right ${chromeVisible ? 'visible' : ''}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              turnNextPage();
+            }}
+            title="下一页 (→)"
+            aria-label="下一页"
+          >
+            <IconPageChevron dir="right" />
+          </button>
+        )}
+
+        {isPdf ? (
+          /* Dedicated PDF Reader Stage inside Apple Books chrome */
+          <div
+            ref={pdfScrollRef}
+            className="pdf-scroll-stage"
+            onClick={(e) => {
+              const sel = window.getSelection()?.toString() ?? '';
+              if (sel.trim().length > 0) return;
+              if (activePopover !== 'none') {
+                setActivePopover('none');
+                return;
+              }
+              const rect = e.currentTarget.getBoundingClientRect();
+              const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
+              if (relX < 0.22) turnPrevPage();
+              else if (relX > 0.78) turnNextPage();
+              else setChromeVisible((v) => !v);
+            }}
+          >
+            <div
+              className="pdf-spread-row"
+              style={{
+                width:
+                  book.chapters.length === 0 && book.epubUrl
+                    ? 'min(1120px, 100%)'
+                    : settings.pdfViewMode === 'dual'
+                    ? `${Math.min(1180, Math.round(920 * (settings.pdfZoom / 100)))}px`
+                    : settings.pdfViewMode === 'fit-page'
+                      ? `${Math.min(720, Math.round(560 * (settings.pdfZoom / 100)))}px`
+                      : `${Math.min(960, Math.round(740 * (settings.pdfZoom / 100)))}px`,
+              }}
+            >
+              {book.chapters.length === 0 && book.epubUrl ? (
+                <iframe
+                  src={book.epubUrl}
+                  title={book.title}
+                  style={{
+                    width: '100%',
+                    height: 'calc(100vh - 120px)',
+                    border: 'none',
+                    borderRadius: 8,
+                    background: '#ffffff',
+                    filter: palette.isDark && settings.pdfInvertDark ? 'invert(0.88) hue-rotate(180deg)' : 'none',
+                  }}
+                />
+              ) : (
+              pdfSpreadIndices.map((idx) => {
+                const pg = book.chapters[idx];
+                if (!pg) return null;
+                return (
+                  <div
+                    key={idx}
+                    className="pdf-page-sheet"
+                    style={{
+                      flex: 1,
+                      minHeight: settings.pdfViewMode === 'fit-page' ? 'calc(100vh - 148px)' : '620px',
+                      padding: `${pdfCropPx}px`,
+                      filter:
+                        palette.isDark && settings.pdfInvertDark
+                          ? 'invert(0.88) hue-rotate(180deg)'
+                          : 'none',
+                    }}
+                  >
+                    <div>
+                      <div
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          fontSize: 11,
+                          color: '#86868b',
+                          marginBottom: 14,
+                        }}
+                      >
+                        <span>PDF · 第 {idx + 1} / {book.chapters.length} 页</span>
+                        <span>
+                          {settings.pdfViewMode === 'fit-width'
+                            ? '适应宽度'
+                            : settings.pdfViewMode === 'fit-page'
+                              ? '适应单页'
+                              : '双页对开'} · {settings.pdfZoom}%
+                        </span>
+                      </div>
+                      <h2 style={{ fontFamily: 'Georgia, serif', fontSize: 19, margin: '0 0 14px' }}>
+                        {pg.title}
+                      </h2>
+                      {pg.paragraphs.map((p, pIdx) => (
+                        <p
+                          key={pIdx}
+                          style={{
+                            fontFamily: '"PingFang SC", -apple-system, sans-serif',
+                            fontSize: 14.5,
+                            lineHeight: 1.72,
+                            marginBottom: 12,
+                          }}
+                        >
+                          {p}
+                        </p>
+                      ))}
+                    </div>
+                    <div
+                      style={{
+                        borderTop: '1px solid #eceae4',
+                        paddingTop: 10,
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        fontSize: 11,
+                        color: '#86868b',
+                      }}
+                    >
+                      <span>{book.title}</span>
+                      <span>Page {idx + 1}</span>
+                    </div>
+                  </div>
+                );
+              })
+              )}
+            </div>
+          </div>
+        ) : (
+          /* Reflowable Engine powered by foliate-js + Apple Books Sheet-Slide animation */
+          <div
+            ref={foliateHostRef}
+            className="foliate-host"
+            style={{ width: '100%', height: '100%', position: 'relative' }}
+          />
+        )}
+
+        {openState !== 'ready' && (
+          <div
+            style={{
+              position: 'absolute',
+              inset: 0,
+              display: 'grid',
+              placeContent: 'center',
+              justifyItems: 'center',
+              padding: 24,
+              gap: 12,
+              background: palette.bg,
+              color: palette.fg,
+              textAlign: 'center',
+            }}
+            role={openState === 'error' ? 'alert' : 'status'}
+          >
+            {openState === 'error' ? (
+              <>
+                <strong>无法打开电子书</strong>
+                <span style={{ color: palette.muted }}>请检查文件或网络，也可以返回书库后重新导入。</span>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button type="button" className="btn btn-primary" onClick={() => setOpenAttempt((n) => n + 1)}>重试</button>
+                  <button type="button" className="btn" onClick={handleExit}>返回书库</button>
+                </div>
+              </>
+            ) : '正在打开电子书…'}
+          </div>
+        )}
+      </div>
+
+      {/* Idle Footer: minimalist centered page number (exact match to Apple Books idle state) */}
+      <div className={`ab-idle-footer ${chromeVisible || openState !== 'ready' ? 'hidden' : 'visible'}`} style={{ color: palette.muted }}>
+        {currentBookPage}
+      </div>
+
+      {/* Active Footer: Jump-back ↶ | Page X/Y 页 | 本章还剩N页 + bottom pill scrubber */}
+      <footer className={`ab-active-footer ${chromeVisible && openState === 'ready' ? 'visible' : 'hidden'}`}>
+        <div className="ab-footer-row">
+          <div className="ab-footer-left">
+            {jumpStack.length > 0 && (
+              <button
+                type="button"
+                className="ab-jump-back-btn"
+                onClick={handleJumpBack}
+                title="返回跳转前位置"
+              >
+                <IconJumpBack size={15} color={palette.fg} />
+                <span>{jumpStack[jumpStack.length - 1].pageNumber}</span>
+              </button>
+            )}
+          </div>
+
+          <div className="ab-footer-center" style={{ color: palette.muted }}>
+            {previewChapter !== null
+              ? `${effectiveToc.find((t) => t.index === previewChapter)?.title ?? `第 ${previewChapter + 1} 节`} · ${scrubberPage}/${pageMetrics.totalPages} 页`
+              : `${currentBookPage}/${pageMetrics.totalPages} 页`}
+          </div>
+
+          <div className="ab-footer-right" style={{ color: palette.muted }}>
+            {isPdf
+              ? `第 ${chapterIndex + 1} / ${book.chapters.length} 页`
+              : isScrollMode
+                ? `连续滚动 · ${bookPercent}%`
+                : remainingInChapter > 0
+                  ? `本章还剩${remainingInChapter}页`
+                  : '本章最后一页'}
+          </div>
+        </div>
+
+        {/* Subtle bottom pill scrubber track (matching Apple Books bottom pill indicator) */}
+        <div className="ab-scrubber-track">
+          <div
+            className="ab-scrubber-pill"
+            style={{
+              left: `calc(${Math.max(0, Math.min(100, scrubberPercent))}% - 14px)`,
+            }}
+          />
+          <input
+            type="range"
+            className="ab-scrubber-input"
+            aria-label="阅读进度滑块"
+            min={1}
+            max={pageMetrics.totalPages}
+            value={scrubberPage}
+            disabled={pageMetrics.totalPages <= 1}
+            onPointerDown={(e) => {
+              const rect = e.currentTarget.getBoundingClientRect();
+              const currentX = rect.left + rect.width * scrubberPercent / 100;
+              scrubberPointerRef.current = { x: e.clientX, atCurrentPage: Math.abs(e.clientX - currentX) <= 14 };
+            }}
+            onChange={(e) => {
+              const page = Number(e.currentTarget.value);
+              if (scrubberPointerRef.current) setScrubberDragPage(page);
+              else commitScrubber(page);
+            }}
+            onPointerUp={(e) => {
+              const start = scrubberPointerRef.current;
+              scrubberPointerRef.current = null;
+              if (!start) return;
+              if (start.atCurrentPage && Math.abs(e.clientX - start.x) <= 4) setScrubberDragPage(null);
+              else commitScrubber(Number(e.currentTarget.value));
+            }}
+            onPointerCancel={() => {
+              scrubberPointerRef.current = null;
+              setScrubberDragPage(null);
+            }}
+          />
+        </div>
+      </footer>
+
+      {/* ==================== 5 APPLE BOOKS FLOATING LIQUID GLASS POPOVERS ==================== */}
+
+      {/* 1. 目录 (TOC Popover) */}
+      {activePopover === 'toc' && (
+        <div className="ab-popover ab-popover-left ab-popover-toc" onClick={(e) => e.stopPropagation()}>
+          <div className="ab-popover-caret" style={{ left: 18 }} />
+          <div className="ab-popover-header ab-popover-toc-header">
+            <span>目录</span>
+            {activeTocPos >= 0 && (
+              <button
+                type="button"
+                className={`ab-toc-locate-btn ${tocActiveOffscreen ? 'is-offscreen' : ''}`}
+                title="定位当前章节"
+                aria-label="定位当前章节"
+                onClick={() => runTocLocate('manual')}
+              >
+                <IconLocateTarget size={14} />
+              </button>
+            )}
+          </div>
+          <div
+            ref={tocListRef}
+            className={`ab-popover-scroll ${tocLocating ? 'is-locating-list' : ''}`}
+            onWheel={() => {
+              if (tocScrollAnimRef.current !== null) {
+                window.cancelAnimationFrame(tocScrollAnimRef.current);
+                tocScrollAnimRef.current = null;
+              }
+            }}
+            onPointerDown={() => {
+              if (tocScrollAnimRef.current !== null) {
+                window.cancelAnimationFrame(tocScrollAnimRef.current);
+                tocScrollAnimRef.current = null;
+              }
+            }}
+            onTouchStart={() => {
+              if (tocScrollAnimRef.current !== null) {
+                window.cancelAnimationFrame(tocScrollAnimRef.current);
+                tocScrollAnimRef.current = null;
+              }
+            }}
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              if (tocVirtual.virtualized) {
+                setTocScrollTop(el.scrollTop);
+              }
+              if (tocScrollAnimRef.current === null) {
+                updateTocOffscreenState(el);
+              }
+            }}
+          >
+            {tocVirtual.virtualized ? (
+              <div style={{ position: 'relative', height: `${tocVirtual.totalHeight}px` }}>
+                <div style={{ transform: `translateY(${tocVirtual.offsetY}px)` }}>
+                  {tocVirtual.items.map((ch, i) => {
+                    const globalIdx = tocVirtual.start + i;
+                    const active = globalIdx === activeTocPos;
+                    const locating = active && tocLocating;
+                    return (
+                      <button
+                        key={`${ch.index}-${globalIdx}`}
+                        type="button"
+                        className={`ab-toc-row ${active ? 'active' : ''} ${locating ? 'is-locating' : ''}`}
+                        aria-current={active ? 'location' : undefined}
+                        onClick={() => {
+                          jumpToChapter(ch.index, true, ch.href);
+                          setActivePopover('none');
+                        }}
+                      >
+                        {active && (
+                          <span
+                            key={`bar-${tocLocateSeq}`}
+                            className="ab-toc-active-bar"
+                            aria-hidden="true"
+                          />
+                        )}
+                        {locating && (
+                          <span
+                            key={`fx-${tocLocateSeq}`}
+                            className="ab-toc-locate-clip"
+                            aria-hidden="true"
+                          >
+                            <span className="ab-toc-locate-sweep" />
+                          </span>
+                        )}
+                        <span className="ab-toc-title-wrap">
+                          {active && (
+                            <span
+                              key={`dot-${tocLocateSeq}`}
+                              className={`ab-toc-beacon ${locating ? 'is-pinging' : ''}`}
+                              aria-hidden="true"
+                            />
+                          )}
+                          <span className="ab-toc-title">{ch.title}</span>
+                        </span>
+                        <span className="ab-toc-page">{pageMetrics.chapterStarts[ch.index] ?? ch.index + 1}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              tocVirtual.items.map((ch, i) => {
+                const active = i === activeTocPos;
+                const locating = active && tocLocating;
+                return (
+                  <button
+                    key={`${ch.index}-${i}`}
+                    type="button"
+                    className={`ab-toc-row ${active ? 'active' : ''} ${locating ? 'is-locating' : ''}`}
+                    aria-current={active ? 'location' : undefined}
+                    onClick={() => {
+                      jumpToChapter(ch.index, true, ch.href);
+                      setActivePopover('none');
+                    }}
+                  >
+                    {active && (
+                      <span
+                        key={`bar-${tocLocateSeq}`}
+                        className="ab-toc-active-bar"
+                        aria-hidden="true"
+                      />
+                    )}
+                    {locating && (
+                      <span
+                        key={`fx-${tocLocateSeq}`}
+                        className="ab-toc-locate-clip"
+                        aria-hidden="true"
+                      >
+                        <span className="ab-toc-locate-sweep" />
+                      </span>
+                    )}
+                    <span className="ab-toc-title-wrap">
+                      {active && (
+                        <span
+                          key={`dot-${tocLocateSeq}`}
+                          className={`ab-toc-beacon ${locating ? 'is-pinging' : ''}`}
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span className="ab-toc-title">{ch.title}</span>
+                    </span>
+                    <span className="ab-toc-page">{pageMetrics.chapterStarts[ch.index] ?? ch.index + 1}</span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 2. 书签 (Bookmarks Popover — faithful Apple Books layout, WITHOUT Apple's "无书名" bug!) */}
+      {activePopover === 'bookmarks' && (
+        <div className="ab-popover ab-popover-left ab-popover-bookmarks" onClick={(e) => e.stopPropagation()}>
+          <div className="ab-popover-caret" style={{ left: 54 }} />
+          <div className="ab-popover-header">书签</div>
+          <div className="ab-popover-scroll">
+            {bookmarks.length === 0 ? (
+              <div className="ab-empty-popover">
+                <div className="ab-empty-title">无书签</div>
+                <div className="ab-empty-sub">若要为页面添加书签，请点按工具栏中的书签图标。</div>
+              </div>
+            ) : (
+              <div className="ab-bookmark-list">
+                {bookmarks.map((bm) => (
+                  <div
+                    key={bm.id}
+                    className={`ab-bookmark-row ${bookmarkMenu?.id === bm.id ? 'context-active' : ''}`}
+                    onClick={() => {
+                      jumpToLocation(bm, true);
+                      setActivePopover('none');
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setBookmarkMenu({ id: bm.id, x: e.clientX, y: e.clientY });
+                    }}
+                  >
+                    <div className="ab-bookmark-top">
+                      <span className="ab-bookmark-title">{bm.chapterTitle || book.title}</span>
+                      <span className="ab-bookmark-page">
+                        {bm.pageNumber ?? pageMetrics.chapterStarts[bm.chapterIndex] ?? bm.chapterIndex + 1}
+                      </span>
+                    </div>
+                    <div className="ab-bookmark-meta">
+                      <span>{formatRelativeDate(bm.createdAt)}</span>
+                      {bm.excerpt && <span className="ab-bookmark-excerpt">{bm.excerpt}</span>}
+                    </div>
+                    <button
+                      type="button"
+                      className="ab-bookmark-more"
+                      title="书签选项"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const r = e.currentTarget.getBoundingClientRect();
+                        setBookmarkMenu({ id: bm.id, x: r.left - 36, y: r.bottom + 4 });
+                      }}
+                    >
+                      ···
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Exact macOS Bookmark Context Menu (选择 / 删除 — matching v2/f_059.png & v2/f_060.png!) */}
+      {bookmarkMenu && (
+        <div
+          className="ab-context-menu"
+          style={{ left: bookmarkMenu.x, top: bookmarkMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="ab-context-item"
+            onClick={() => {
+              const target = bookmarks.find((b) => b.id === bookmarkMenu.id);
+              if (target) jumpToLocation(target, true);
+              setBookmarkMenu(null);
+              setActivePopover('none');
+            }}
+          >
+            选择
+          </button>
+          <button
+            type="button"
+            className="ab-context-item destructive"
+            onClick={() => {
+              onDeleteBookmark(bookmarkMenu.id);
+              setBookmarkMenu(null);
+            }}
+          >
+            删除
+          </button>
+        </div>
+      )}
+
+      {/* 3. 高亮标记和笔记 (Highlights & Notes Popover) */}
+      {activePopover === 'notes' && (
+        <div className="ab-popover ab-popover-left ab-popover-notes" onClick={(e) => e.stopPropagation()}>
+          <div className="ab-popover-caret" style={{ left: 90 }} />
+          <div className="ab-popover-header">高亮标记和笔记</div>
+          <div className="ab-popover-scroll">
+            {highlights.length === 0 ? (
+              <div className="ab-empty-popover">
+                <div className="ab-empty-title">无高亮标记或笔记</div>
+                <div className="ab-empty-sub">
+                  选择文本，点按高亮标记菜单，再选取颜色或点按“添加笔记”。
+                </div>
+              </div>
+            ) : (
+              <div className="ab-notes-list">
+                {highlights.map((hl) => (
+                  <div
+                    key={hl.id}
+                    className="ab-note-item"
+                    onClick={() => {
+                      jumpToLocation(hl, true);
+                      setActivePopover('none');
+                    }}
+                  >
+                    <div className="ab-note-head">
+                      <span className="ab-note-ch">{hl.chapterTitle}</span>
+                      <span className="ab-note-page">{hl.pageNumber}</span>
+                    </div>
+                    <div className={`ab-note-quote ab-stripe-${hl.color}`}>{hl.text}</div>
+                    {editingNoteId === hl.id ? (
+                      <div className="ab-note-editor" onClick={(e) => e.stopPropagation()}>
+                        <input
+                          value={editingNoteText}
+                          onChange={(e) => setEditingNoteText(e.target.value)}
+                          placeholder="输入笔记…"
+                          autoFocus
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                              onUpdateHighlightNote(hl.id, editingNoteText);
+                              setEditingNoteId(null);
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onUpdateHighlightNote(hl.id, editingNoteText);
+                            setEditingNoteId(null);
+                          }}
+                        >
+                          保存
+                        </button>
+                      </div>
+                    ) : (
+                      hl.note && <div className="ab-note-body">{hl.note}</div>
+                    )}
+                    <div className="ab-note-actions" onClick={(e) => e.stopPropagation()}>
+                      <span>{formatRelativeDate(hl.createdAt)}</span>
+                      <div style={{ display: 'flex', gap: 10 }}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingNoteId(hl.id);
+                            setEditingNoteText(hl.note ?? '');
+                          }}
+                        >
+                          {hl.note ? '编辑笔记' : '添加笔记'}
+                        </button>
+                        <button
+                          type="button"
+                          className="danger"
+                          onClick={() => onDeleteHighlight(hl.id)}
+                        >
+                          删除
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 4. 主题与设置 (Theme & Settings Popover — exact 1:1 recreation of theme_crop.png!) */}
+      {activePopover === 'theme' && (
+        <div className="ab-popover ab-popover-right ab-popover-theme" onClick={(e) => e.stopPropagation()}>
+          <div className="ab-popover-caret" style={{ right: 97 }} />
+          <div className="ab-popover-header">{isPdf ? 'PDF 视图与主题' : '主题与设置'}</div>
+
+          <div className="ab-theme-content">
+            {isPdf ? (
+              <div className="ab-pdf-panel">
+                <div className="ab-pdf-seg">
+                  {(
+                    [
+                      ['fit-width', '适应宽度'],
+                      ['fit-page', '适应单页'],
+                      ['dual', '双页对开'],
+                    ] as [PdfViewMode, string][]
+                  ).map(([mode, label]) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      className={settings.pdfViewMode === mode ? 'active' : ''}
+                      onClick={() => onUpdateSettings({ pdfViewMode: mode })}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="ab-pdf-zoom-row">
+                  <span>缩放</span>
+                  <div className="ab-size-capsule" style={{ width: 132, height: 34 }}>
+                    <button
+                      type="button"
+                      onClick={() => onUpdateSettings({ pdfZoom: Math.max(70, settings.pdfZoom - 10) })}
+                    >
+                      −
+                    </button>
+                    <span className="ab-size-divider" />
+                    <button
+                      type="button"
+                      onClick={() => onUpdateSettings({ pdfZoom: Math.min(180, settings.pdfZoom + 10) })}
+                    >
+                      +
+                    </button>
+                  </div>
+                  <span style={{ fontVariantNumeric: 'tabular-nums', fontSize: 12, opacity: 0.7 }}>
+                    {settings.pdfZoom}%
+                  </span>
+                </div>
+
+                <label className="ab-pdf-check">
+                  <span>暗色主题智能反色</span>
+                  <input
+                    type="checkbox"
+                    checked={settings.pdfInvertDark}
+                    onChange={(e) => onUpdateSettings({ pdfInvertDark: e.target.checked })}
+                  />
+                </label>
+
+                <label className="ab-pdf-check">
+                  <span>封面单页独立显示</span>
+                  <input
+                    type="checkbox"
+                    checked={settings.pdfSeparateCover}
+                    onChange={(e) => onUpdateSettings({ pdfSeparateCover: e.target.checked })}
+                  />
+                </label>
+              </div>
+            ) : (
+              <>
+                {/* Row 1: [ 小 | 大 ] segmented capsule + [ ◐ ] dark appearance button */}
+                <div className="ab-theme-top-controls">
+                  <div className="ab-size-capsule">
+                    <button
+                      type="button"
+                      className="ab-size-btn small"
+                      disabled={settings.fontSize <= 14}
+                      onClick={() => onUpdateSettings({ fontSize: Math.max(14, settings.fontSize - 1) })}
+                      title="减小字号"
+                    >
+                      小
+                    </button>
+                    <span className="ab-size-divider" />
+                    <button
+                      type="button"
+                      className="ab-size-btn large"
+                      disabled={settings.fontSize >= 32}
+                      onClick={() => onUpdateSettings({ fontSize: Math.min(32, settings.fontSize + 1) })}
+                      title="增大字号"
+                    >
+                      大
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    className={`ab-appearance-btn ${settings.darkAppearance ? 'active' : ''}`}
+                    onClick={() => onUpdateSettings({ darkAppearance: !settings.darkAppearance })}
+                    title={settings.darkAppearance ? '切换浅色外观' : '切换深色外观'}
+                    aria-label="切换深浅外观"
+                  >
+                    <IconAppearanceToggle size={19} active={settings.darkAppearance} />
+                  </button>
+                </div>
+
+                {/* Row 2 & 3: Exact 3×2 Apple Books Theme Grid */}
+                <div className="ab-theme-grid">
+                  {APPLE_THEME_ORDER.map((id) => {
+                    const preset = APPLE_BOOK_THEMES[id];
+                    const selected = settings.theme === id;
+                    const hasCustom = Boolean(settings.customizedThemes[id]);
+                    const tileBg = settings.darkAppearance ? preset.dark.bg : preset.swatchBg;
+                    const tileFg = settings.darkAppearance ? preset.dark.fg : preset.swatchFg;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        className={`ab-theme-tile ${selected ? 'selected' : ''}`}
+                        style={{
+                          background: tileBg,
+                          color: tileFg,
+                        }}
+                        onClick={() => handleSelectTheme(id)}
+                      >
+                        {hasCustom && <span className="ab-theme-star">*</span>}
+                        <span
+                          className="ab-theme-glyph"
+                          style={{
+                            fontWeight: preset.swatchBold ? 700 : 500,
+                            fontFamily:
+                              id === 'calm'
+                                ? '"Songti SC", "STSong", serif'
+                                : '"PingFang SC", -apple-system, sans-serif',
+                          }}
+                        >
+                          <span className="b">大</span>
+                          <span className="s">小</span>
+                        </span>
+                        <span className="ab-theme-name">{preset.name}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Row 4: Bottom full-width ⚙ 自定义 pill button */}
+                <button
+                  type="button"
+                  className="ab-customize-trigger"
+                  title="自定义 (E)"
+                  onClick={() => {
+                    setActivePopover('none');
+                    setCustomizeOpen(true);
+                  }}
+                >
+                  <IconGearApple size={16} />
+                  <span>自定义</span>
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 5. 搜索 (Search Popover) */}
+      {activePopover === 'search' && (
+        <div className="ab-popover ab-popover-right ab-popover-search" onClick={(e) => e.stopPropagation()}>
+          <div className="ab-popover-caret" style={{ right: 58 }} />
+          <div className="ab-popover-header">搜索</div>
+          <div className="ab-search-input-wrap">
+            <IconSearch size={14} className="ab-search-ico" />
+            <input
+              ref={searchInputRef}
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+              placeholder="搜索本书"
+            />
+            {searchTerm && (
+              <button type="button" className="ab-search-clear" onClick={() => setSearchTerm('')}>
+                ×
+              </button>
+            )}
+          </div>
+          <div className="ab-popover-scroll">
+            {!searchTerm.trim() ? (
+              <div className="ab-empty-popover" style={{ minHeight: 160 }}>
+                <div className="ab-empty-sub">输入关键词搜索全书正文</div>
+              </div>
+            ) : isSearchingEpub && searchResults.length === 0 ? (
+              <div className="ab-empty-popover" style={{ minHeight: 160 }}>
+                <div className="ab-empty-sub">正在搜索全书…</div>
+              </div>
+            ) : searchResults.length === 0 ? (
+              <div className="ab-empty-popover" style={{ minHeight: 160 }}>
+                <div className="ab-empty-title">无结果</div>
+                <div className="ab-empty-sub">未找到“{searchTerm}”</div>
+              </div>
+            ) : (
+              <div className="ab-search-list">
+                {searchResults.map((res, idx) => (
+                  <button
+                    key={`${res.chapterIndex}-${idx}`}
+                    type="button"
+                    className="ab-search-row"
+                    onClick={() => {
+                      jumpToLocation(res, true);
+                      setActivePopover('none');
+                    }}
+                  >
+                    <div className="ab-search-row-head">
+                      <span>{res.title}</span>
+                      <span className="ab-toc-page">{res.pageNumber}</span>
+                    </div>
+                    <div className="ab-search-snippet">{res.snippet}</div>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Floating Apple Books Text-Selection Highlight Popover */}
+      {selectionMenu && (
+        <div
+          className="ab-selection-bar"
+          style={{ left: selectionMenu.x, top: selectionMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {selectionMenu.showNoteInput ? (
+            <div className="ab-sel-note-box">
+              <input
+                value={noteDraft}
+                onChange={(e) => setNoteDraft(e.target.value)}
+                placeholder="输入笔记内容…"
+                autoFocus
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                    handleApplyHighlight('yellow', noteDraft);
+                  }
+                }}
+              />
+              <button type="button" onClick={() => handleApplyHighlight('yellow', noteDraft)}>
+                完成
+              </button>
+            </div>
+          ) : (
+            <div className="ab-sel-actions">
+              {HIGHLIGHT_SWATCHES.map((sw) => (
+                <button
+                  key={sw.id}
+                  type="button"
+                  className="ab-hl-dot"
+                  style={{ background: sw.color }}
+                  title={`${sw.label}高亮`}
+                  onClick={() => handleApplyHighlight(sw.id)}
+                />
+              ))}
+              <button
+                type="button"
+                className="ab-hl-underline-btn"
+                title="下划线"
+                onClick={() => handleApplyHighlight('underline')}
+              >
+                U
+              </button>
+              <span className="ab-sel-sep" />
+              <button
+                type="button"
+                className="ab-sel-text-btn"
+                onClick={() => setSelectionMenu((s) => (s ? { ...s, showNoteInput: true } : null))}
+              >
+                添加笔记
+              </button>
+              <button
+                type="button"
+                className="ab-sel-text-btn"
+                onClick={() => {
+                  navigator.clipboard?.writeText(selectionMenu.text).catch(() => {});
+                  setSelectionMenu(null);
+                }}
+              >
+                复制
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Apple Books Centered Customize Theme Modal */}
+      {customizeOpen && (
+        <AppleCustomizeThemeModal
+          settings={settings}
+          sampleExcerpt={sampleExcerpt}
+          onCancel={() => setCustomizeOpen(false)}
+          onSave={handleSaveCustomTheme}
+        />
+      )}
+
+      {/* Footnote card */}
+      {activeFootnote && (
+        <div
+          className="ab-footnote-card"
+          style={{ background: palette.cardBg, color: palette.fg, borderColor: palette.border }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginBottom: 6 }}>
+            <strong style={{ fontSize: 12 }}>{activeFootnote.label}</strong>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              {activeFootnote.href && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const href = activeFootnote.href;
+                    setActiveFootnote(null);
+                    if (!href || !foliateViewRef.current) return;
+                    const view = foliateViewRef.current;
+                    setJumpStack((prev) => [
+                      ...prev.slice(-7),
+                      {
+                        chapterIndex,
+                        sectionPage,
+                        pageNumber: currentBookPage,
+                        cfi: locationCfi,
+                      },
+                    ]);
+                    void view.goTo(href);
+                  }}
+                  style={{ fontSize: 11.5, color: palette.accent, opacity: 0.92, cursor: 'pointer' }}
+                >
+                  跳转至原处 →
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setActiveFootnote(null)}
+                style={{ fontSize: 14, opacity: 0.6, cursor: 'pointer' }}
+                aria-label="关闭注释"
+              >
+                ×
+              </button>
+            </div>
+          </div>
+          <div style={{ fontSize: 13, lineHeight: 1.65 }}>{activeFootnote.text}</div>
+        </div>
+      )}
+
+      {/* Illustration Lightbox */}
+      {lightboxOpen && chapter?.illustration && (
+        <div className="lightbox-backdrop" onClick={() => setLightboxOpen(false)}>
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: 'min(720px, 100%)',
+              borderRadius: 18,
+              overflow: 'hidden',
+              background: '#1C1C1E',
+              color: '#F5F5F7',
+              boxShadow: '0 24px 64px rgba(0,0,0,0.48)',
+            }}
+          >
+            <div
+              style={{
+                height: 300,
+                background: `linear-gradient(135deg, ${chapter.illustration.palette[0]}, ${chapter.illustration.palette[1]})`,
+                display: 'grid',
+                placeItems: 'center',
+                padding: 28,
+                textAlign: 'center',
+              }}
+            >
+              <div>
+                <div style={{ fontSize: 22, fontWeight: 600, marginBottom: 10 }}>
+                  {chapter.illustration.caption}
+                </div>
+                <div style={{ fontSize: 14, opacity: 0.92 }}>{chapter.illustration.subtitle}</div>
+              </div>
+            </div>
+            <div
+              style={{
+                padding: '12px 18px',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                fontSize: 12,
+                color: '#A1A1A6',
+              }}
+            >
+              <span>按 Esc 或点击空白关闭</span>
+              <button type="button" onClick={() => setLightboxOpen(false)} style={{ color: '#FFFFFF', fontWeight: 500 }}>
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

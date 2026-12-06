@@ -1,0 +1,53 @@
+# Folio API 契约
+
+除 `/healthz`（本地直连探活）与精确声明的图标文件外，所有 `/folio/` 路径均受 ServerPortal 设备认证保护。写请求同时校验本地回环与受信任 HTTPS `Origin`（由 `FOLIO_ORIGINS` 声明）。
+
+## 1. 书库与书籍管理
+
+| 方法与路径 | 职责 | 关键参数与行为 |
+| --- | --- | --- |
+| `GET /healthz` | 本地健康检查 | 校验 SQLite 连通性 |
+| `GET /folio/healthz` | 前缀健康检查 | 经认证入口校验服务可用性 |
+| `GET /folio/api/library` | 书库概览 | 返回藏书列表、书签、划线批注、近 7 天阅读统计、年度目标、标签列表、系列汇总、状态统计及今日/本周阅读时长 |
+| `GET /folio/api/books` | 查询书籍 | 支持 `q`（书名/作者/系列）、`status`、`format`、`tag`、`series`、`trashed`、`sort`、`limit`/`offset` |
+| `GET /folio/api/books/{id}` | 书籍详情 | 返回完整元数据、标签、目录树 `toc`、最新阅读进度、书签与划线批注 |
+| `PATCH /folio/api/books/{id}` | 更新元数据与状态 | 修改书名、作者、系列、卷号、出版信息、简介、标签、`shelfStatus`，保持原件字节不变 |
+| `POST /folio/api/books/{id}/cover` | 替换封面 | 接收 `multipart/form-data` 图片并规范化缩放为安全 JPEG 存入 `derived/`，置 `cover_source='custom'` 并刷新调色板 |
+| `DELETE /folio/api/books/{id}` | 移入回收站 | 写入 `trashed_at`，保留原件、进度、书签与划线 |
+| `POST /folio/api/books/{id}/restore` | 恢复书籍 | 清空 `trashed_at` |
+| `POST /folio/api/books/purge` | 永久删除 | 明确确认后删除回收站条目，并清理无其他引用的原件与封面派生 |
+
+## 2. 原件流式读取与章节拉取
+
+| 方法与路径 | 职责 | 关键行为 |
+| --- | --- | --- |
+| `GET \| HEAD /folio/api/books/{id}/file` | 流式读取原件 | 供 `foliate-js` / 浏览器 PDF 加载；完整支持 `Range`、`ETag` 与 `Content-Length` |
+| `GET /folio/api/books/{id}/download` | 下载原件 | 附带原始文件名与 `Content-Disposition: attachment`，返回未改写字节 |
+| `GET /folio/api/books/{id}/cover` | 读取封面 | 返回归一化后的 JPEG 封面缩略图 |
+| `GET /folio/api/books/{id}/chapters` | 读取全部章节 | 返回 TXT/MD 解析后的全部章节标题与分段正文 |
+| `GET /folio/api/books/{id}/chapters/{index}` | 读取单章 | 返回指定章节的 UTF-8 标题与分段正文 |
+
+## 3. 阅读进度、书签、划线批注、全文检索与统计
+
+| 方法与路径 | 职责 | 关键行为 |
+| --- | --- | --- |
+| `PUT /folio/api/books/{id}/progress` | 同步阅读进度 | 传入 `locator`/`cfi`、`chapterIndex`、`chapterTitle`、`percent`、`deviceLabel`；校验时间戳防止旧端覆盖 |
+| `POST /folio/api/books/{id}/bookmarks` | 添加书签 | 传入 `locator`/`cfi`、`chapterIndex`、`chapterTitle`、`pageNumber`、`sectionPage`、`excerpt`、`percent` |
+| `DELETE /folio/api/books/{id}/bookmarks/{bid}` | 删除书签 | 移除指定书签 |
+| `POST /folio/api/books/{id}/highlights` | 新增或更新划线 | 传入 `chapterIndex`、`cfi`、`chapterTitle`、`pageNumber`、`text`、`note`、`color`（同书同 `cfi` 原地更新） |
+| `PATCH /folio/api/books/{id}/highlights/{hid}` | 修改划线笔记 | 更新指定划线的 `note` 字段 |
+| `DELETE /folio/api/books/{id}/highlights/{hid}` | 删除划线 | 移除指定划线批注 |
+| `GET /folio/api/books/{id}/search?q=...` | 书内全文检索 | 返回命中列表（`chapterIndex`、`chapterTitle`、`snippet`）；`>=3` 字符走 FTS5 trigram，`<3` 字符自动回退 `LIKE` |
+| `POST /folio/api/stats/sessions` | 上报阅读时长 | 按会话 UUID 幂等更新 `activeSeconds` 与完读标记，并返回最新近 7 天统计 |
+| `GET /folio/api/stats?range=7d\|30d\|all` | 获取阅读统计 | 返回按日分布、年度目标、已读书籍数与累计时长 |
+| `PUT /folio/api/settings/goal` | 设置年度目标 | 更新 `kv_settings` 中的 `annual_goal`（1–365 本） |
+
+## 4. 分片断点续传
+
+| 方法与路径 | 职责 | 关键行为 |
+| --- | --- | --- |
+| `GET /folio/api/uploads` | 查询未完成上传 | 返回服务端持久偏移 `uploadedOffset` |
+| `POST /folio/api/uploads` | 初始化上传 | 校验完整 `sha256`、`filename` 与 `totalSize`；若书库已存在同字节原件直接返回既有书籍 |
+| `PATCH /folio/api/uploads/{id}` | 上传分片 | 单片上限 32 MiB，落盘 `fsync` 后返回最新权威偏移 |
+| `POST /folio/api/uploads/{id}/complete` | 提交入库 | 校验总大小与服务端 SHA-256，移入 `originals/` 并完成元数据、封面与章节索引构建 |
+| `DELETE /folio/api/uploads/{id}` | 丢弃未完成上传 | 清理暂存分片与上传记录，不影响已入库原件 |

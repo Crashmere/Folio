@@ -1,0 +1,85 @@
+# Folio 架构与数据设计
+
+## 1. 整体定位与技术选型
+
+Folio 采用 **Go 1.24 + 嵌入式 React 19 前端**编译为单个静态 Linux amd64 二进制，沿用 `Lilt` 与 `Curio` 的单机架构与运维体系：
+
+- **服务端**：Go 标准库 HTTP 服务 + `modernc.org/sqlite`（无 CGo 依赖），负责原件托管、元数据与章节提取、封面派生、FTS5 全文检索、阅读状态持久化与断点续传。
+- **前端**：React 19 + TypeScript + Vite，编译产物通过 `go:embed` 嵌入二进制。流式电子书（EPUB / MOBI / AZW3）使用 `foliate-js` 渲染，版式文档（PDF）使用 `pdf.js` 渲染，TXT / Markdown 使用自研章节阅读器。
+
+---
+
+## 2. 格式支持与处理边界
+
+阅读排版与渲染全部在浏览器端完成，服务端只负责入库解析、索引构建与原件分发。
+
+| 格式 | 前端阅读引擎 | 服务端入库解析 | 核心边界 |
+| --- | --- | --- | --- |
+| **EPUB** | `foliate-js` | 解析 OPF/NCX 提取书名、作者、简介、封面、目录树与章节纯文本 | 支持分页与连续滚动、自定义字体/字号/行高/主题 |
+| **MOBI / AZW3** | `foliate-js` | 入库时提取元数据、封面与可读文本写入章节表与 FTS5 索引 | 由 `foliate-js` 原生解析，不在 `nas` 维护 Calibre 转码环境 |
+| **TXT / Markdown** | 自研轻量章节阅读器 | 统一检测编码（UTF-8 / GB18030）并按规则切分章节存入 `book_chapters` | 服务端预切分章节，前端按需拉取单章，避免大体积文本一次性载入卡顿 |
+| **PDF** | `pdf.js` | 抽取首页生成 JPEG 封面缩略图，提取内嵌文本层写入 FTS5（纯扫描版跳过文本索引） | 支持适应宽度/整页、缩放、目录跳转、双页视图与 HTTP `Range` 分片加载 |
+
+> **原件不可变原则**：所有上传电子书按完整 SHA-256 存入 `data/originals/`，保留原始字节。修改书名、作者、标签或替换封面仅更新 `folio.sqlite` 与 `data/derived/`，绝不改写原件。
+
+---
+
+## 3. 目录与存储布局
+
+本地源码仓库位于 `~/ali/Folio`，`nas` 运行目录位于 `/opt/folio/`：
+
+| `nas` 路径 | 属主与权限 | 用途与备份范围 |
+| --- | --- | --- |
+| `/opt/folio/bin/folio` | `root:root` `0755` | 静态主程序（内嵌 `web/dist`） |
+| `/opt/folio/config/` | `root:folio` `0750` | `env`、systemd 单元源、`nginx-location.conf`、`portal.json` |
+| `/opt/folio/data/folio.sqlite` | `folio:folio` `0700` | 单一 WAL 模式数据库，纳入 `server-recovery` 全量备份 |
+| `/opt/folio/data/originals/` | `folio:folio` `0700` | 按 SHA-256 前缀分桶存放的电子书原件，纳入全量备份 |
+| `/opt/folio/data/uploads/` | `folio:folio` `0700` | 断点续传分片暂存，纳入全量备份 |
+| `/opt/folio/data/derived/` | `folio:folio` `0700` | 提取或自定义生成的 JPEG 封面缩略图，可从原件再生 |
+
+---
+
+## 4. SQLite 数据库设计（`folio.sqlite`）
+
+启动时强制启用 `PRAGMA journal_mode = WAL;` 与 `PRAGMA foreign_keys = ON;`。
+
+### 4.1 核心业务表
+
+| 表名 | 关键字段与约束 | 说明 |
+| --- | --- | --- |
+| `books` | `id TEXT PK`, `sha256 TEXT UNIQUE NOT NULL`, `format TEXT NOT NULL`, `original_filename TEXT NOT NULL`, `file_size INTEGER NOT NULL`, `title TEXT NOT NULL`, `author TEXT NOT NULL`, `series TEXT`, `series_index REAL`, `publisher TEXT`, `published_date TEXT`, `language TEXT`, `description TEXT`, `shelf_status TEXT NOT NULL DEFAULT 'unread'`, `cover_source TEXT NOT NULL DEFAULT 'none'`, `cover_path TEXT`, `page_count INTEGER DEFAULT 0`, `word_count INTEGER DEFAULT 0`, `toc_json TEXT NOT NULL DEFAULT '[]'`, `index_status TEXT NOT NULL DEFAULT 'pending'`, `index_error TEXT`, `trashed_at TEXT`, `created_at TEXT NOT NULL`, `updated_at TEXT NOT NULL` | `format` 限定 `epub`/`pdf`/`mobi`/`azw3`/`txt`/`md`；`shelf_status` 限定 `unread`/`reading`/`finished`/`archived`；`trashed_at` 非空表示在回收站 |
+| `tags` | `id TEXT PK`, `name TEXT UNIQUE NOT NULL`, `created_at TEXT NOT NULL` | 书库标签 |
+| `book_tags` | `book_id TEXT`, `tag_id TEXT`, `PRIMARY KEY(book_id, tag_id)` | 书籍与标签关联，级联删除 |
+| `reading_progress` | `book_id TEXT PK`, `locator TEXT NOT NULL`, `chapter_index INTEGER DEFAULT 0`, `chapter_title TEXT`, `percent REAL NOT NULL DEFAULT 0`, `device_label TEXT`, `updated_at TEXT NOT NULL` | 每本书一条最新进度（EPUB/MOBI 存 CFI，PDF 存页码与缩放模式，TXT 存章节号与滚动比例） |
+| `bookmarks` | `id TEXT PK`, `book_id TEXT NOT NULL`, `chapter_index INTEGER DEFAULT 0`, `section_page INTEGER`, `page_number INTEGER`, `cfi TEXT`, `locator TEXT NOT NULL`, `chapter_title TEXT`, `excerpt TEXT`, `percent INTEGER DEFAULT 0`, `created_at TEXT NOT NULL` | 书签与位置摘录 |
+| `highlights` | `id TEXT PK`, `book_id TEXT NOT NULL`, `chapter_index INTEGER DEFAULT 0`, `cfi TEXT`, `chapter_title TEXT`, `page_number INTEGER DEFAULT 1`, `text TEXT NOT NULL`, `note TEXT`, `color TEXT NOT NULL DEFAULT 'gold'`, `created_at TEXT NOT NULL`, `updated_at TEXT NOT NULL` | 划线与批注笔记 |
+| `reading_sessions` | `id TEXT PK`, `book_id TEXT NOT NULL`, `started_at TEXT NOT NULL`, `ended_at TEXT NOT NULL`, `active_seconds INTEGER NOT NULL DEFAULT 0`, `completed INTEGER NOT NULL DEFAULT 0`, `updated_at TEXT NOT NULL` | 客户端按会话 UUID 幂等上报阅读时长，防止重复累加 |
+| `uploads` | `id TEXT PK`, `sha256 TEXT NOT NULL`, `filename TEXT NOT NULL`, `format TEXT NOT NULL`, `total_size INTEGER NOT NULL`, `uploaded_offset INTEGER NOT NULL DEFAULT 0`, `status TEXT NOT NULL DEFAULT 'uploading'`, `created_at TEXT NOT NULL`, `updated_at TEXT NOT NULL` | 持久化分片上传偏移与校验状态 |
+| `kv_settings` | `key TEXT PK`, `value TEXT NOT NULL`, `updated_at TEXT NOT NULL` | 全局设置（如年度阅读目标 `annual_goal`） |
+
+### 4.2 章节内容与全文检索
+
+- **`book_chapters`**：`id INTEGER PK`, `book_id TEXT NOT NULL`, `chapter_index INTEGER NOT NULL`, `title TEXT NOT NULL`, `content TEXT NOT NULL`。保存按章节切分后的纯文本，供 TXT/MD 阅读器按章拉取与短词兜底检索。
+- **`book_fts`**：`CREATE VIRTUAL TABLE book_fts USING fts5(book_id UNINDEXED, chapter_index UNINDEXED, title, content, tokenize='trigram')`。
+  - 查询词长度 `>= 3` 字符时走 `book_fts` 倒排检索。
+  - 查询词为 `1～2` 个字符（如短中文词）时，服务端自动对该书的 `book_chapters` 退化为 `LIKE '%词%'` 扫描并截取上下文片段。
+
+---
+
+## 5. 多端阅读与共享交互规范
+
+1. **三端布局适配**：
+   - **桌面端**：可折叠侧边目录/书签栏 + 单栏或双栏仿真翻页 + 方向键/空格翻页与快捷键唤起书内搜索。
+   - **平板（横竖屏）**：横屏支持双页视图，竖屏自动切换单页，适配点击热区与滑动翻页。
+   - **手机端**：全屏沉浸阅读（点击中央呼出上下控制栏，左右热区翻页），配置 180×180 不透明 PNG 图标支持添加到 iPhone 主屏幕。
+2. **键盘与焦点策略**：启动时全局拦截普通 `Tab` / `Shift+Tab` 控件焦点切换，CSS 移除所有控件的焦点高亮外框；保留文本输入框光标、选区、IME 组合态与 `Ctrl`/`Cmd`/`Alt` 快捷键。
+3. **页面连续性**：切换书籍、翻章、增删书签、编辑元数据与同步进度均在单页内原地更新状态，避免整页重载或骨架屏闪烁。
+4. **导航隔离**：应用内不提供任何返回 ServerPortal 的按钮或链接。
+
+---
+
+## 6. 分阶段开发路线
+
+1. **阶段一（MVP 可用闭环）**：Go 后端骨架与 React 基础界面，完成分片断点上传、SHA-256 落盘、`EPUB`/`TXT`/`PDF` 解析与基础阅读器、跨设备阅读进度同步、ServerPortal 认证与三入口上线。
+2. **阶段二（完整核心能力）**：接入 `MOBI`/`AZW3` 渲染、SQLite FTS5 书内全文检索与直达跳转、书签管理、阅读时长统计面板、书籍元数据与封面编辑。
+3. **阶段三（体验打磨）**：大 PDF 分片加载与缩略图缓存、大 TXT 编码与分章容错、字体/配色主题持久化与手机端手势翻页细节优化。

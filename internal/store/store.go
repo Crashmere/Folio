@@ -1,0 +1,1942 @@
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/Crashmere/Folio/internal/ingest"
+	_ "modernc.org/sqlite"
+)
+
+const (
+	MaxChunkBytes = 32 << 20 // 32 MiB
+	MaxBookBytes  = 2 << 30  // 2 GiB
+)
+
+var validFormats = map[string]bool{
+	"epub": true, "pdf": true, "mobi": true, "azw3": true, "txt": true, "md": true,
+}
+
+var validShelfStatuses = map[string]bool{
+	"unread": true, "reading": true, "finished": true, "archived": true,
+}
+
+var validHighlightColors = map[string]bool{
+	"yellow": true, "green": true, "blue": true, "pink": true, "purple": true, "underline": true,
+}
+
+type Store struct {
+	db      *sql.DB
+	dataDir string
+	prefix  string
+}
+
+func Open(dataDir, prefix string) (*Store, error) {
+	if dataDir == "" {
+		return nil, fmt.Errorf("data directory is required")
+	}
+	absData, err := filepath.Abs(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	for _, sub := range []string{"", "originals", "uploads", "derived", "work"} {
+		dir := filepath.Join(absData, sub)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("create data subdir %s: %w", sub, err)
+		}
+	}
+	dbPath := filepath.Join(absData, "folio.sqlite")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+
+	s := &Store{db: db, dataDir: absData, prefix: prefix}
+	if err := s.initSchema(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) Close() error {
+	if s.db != nil {
+		return s.db.Close()
+	}
+	return nil
+}
+
+func (s *Store) DataDir() string {
+	return s.dataDir
+}
+
+func (s *Store) Ping(ctx context.Context) error {
+	var v int
+	return s.db.QueryRowContext(ctx, "SELECT 1").Scan(&v)
+}
+
+func Check(ctx context.Context, dataDir string) (map[string]any, error) {
+	st, err := Open(dataDir, "/folio/")
+	if err != nil {
+		return nil, err
+	}
+	defer st.Close()
+
+	var integrity string
+	if err := st.db.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&integrity); err != nil {
+		return nil, err
+	}
+	if integrity != "ok" {
+		return nil, fmt.Errorf("sqlite integrity_check failed: %s", integrity)
+	}
+	rows, err := st.db.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if rows.Next() {
+		return nil, fmt.Errorf("sqlite foreign_key_check failed")
+	}
+	var bookCount int
+	if err := st.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM books").Scan(&bookCount); err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"status": "ok",
+		"books":  bookCount,
+	}, nil
+}
+
+func (s *Store) initSchema() error {
+	pragmas := []string{
+		"PRAGMA journal_mode = WAL;",
+		"PRAGMA foreign_keys = ON;",
+		"PRAGMA busy_timeout = 5000;",
+		"PRAGMA synchronous = NORMAL;",
+	}
+	for _, p := range pragmas {
+		if _, err := s.db.Exec(p); err != nil {
+			return fmt.Errorf("pragma %s: %w", p, err)
+		}
+	}
+
+	ddl := []string{
+		`CREATE TABLE IF NOT EXISTS books (
+			id TEXT PRIMARY KEY,
+			sha256 TEXT UNIQUE NOT NULL,
+			format TEXT NOT NULL CHECK(format IN ('epub','pdf','mobi','azw3','txt','md')),
+			original_filename TEXT NOT NULL,
+			file_size INTEGER NOT NULL,
+			title TEXT NOT NULL,
+			author TEXT NOT NULL,
+			series TEXT,
+			series_index REAL,
+			publisher TEXT,
+			published_date TEXT,
+			language TEXT,
+			description TEXT NOT NULL DEFAULT '',
+			shelf_status TEXT NOT NULL DEFAULT 'unread' CHECK(shelf_status IN ('unread','reading','finished','archived')),
+			cover_source TEXT NOT NULL DEFAULT 'none' CHECK(cover_source IN ('none','embedded','custom')),
+			cover_path TEXT,
+			cover_palette TEXT NOT NULL DEFAULT '["#3D5A58","#A3B18A","#FAF9F6"]',
+			page_count INTEGER NOT NULL DEFAULT 0,
+			word_count INTEGER NOT NULL DEFAULT 0,
+			toc_json TEXT NOT NULL DEFAULT '[]',
+			index_status TEXT NOT NULL DEFAULT 'ready',
+			index_error TEXT,
+			trashed_at TEXT,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_books_status ON books(shelf_status);`,
+		`CREATE INDEX IF NOT EXISTS idx_books_series ON books(series);`,
+		`CREATE INDEX IF NOT EXISTS idx_books_trashed ON books(trashed_at);`,
+
+		`CREATE TABLE IF NOT EXISTS tags (
+			id TEXT PRIMARY KEY,
+			name TEXT UNIQUE NOT NULL,
+			created_at TEXT NOT NULL
+		);`,
+
+		`CREATE TABLE IF NOT EXISTS book_tags (
+			book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+			tag_id TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+			PRIMARY KEY (book_id, tag_id)
+		);`,
+
+		`CREATE TABLE IF NOT EXISTS reading_progress (
+			book_id TEXT PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,
+			locator TEXT NOT NULL DEFAULT '',
+			chapter_index INTEGER NOT NULL DEFAULT 0,
+			chapter_title TEXT NOT NULL DEFAULT '',
+			percent REAL NOT NULL DEFAULT 0,
+			device_label TEXT NOT NULL DEFAULT '',
+			updated_at TEXT NOT NULL
+		);`,
+
+		`CREATE TABLE IF NOT EXISTS bookmarks (
+			id TEXT PRIMARY KEY,
+			book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+			locator TEXT NOT NULL DEFAULT '',
+			chapter_index INTEGER NOT NULL DEFAULT 0,
+			chapter_title TEXT NOT NULL DEFAULT '',
+			page_number INTEGER,
+			section_page INTEGER,
+			excerpt TEXT NOT NULL DEFAULT '',
+			percent REAL NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_bookmarks_book ON bookmarks(book_id, created_at DESC);`,
+
+		`CREATE TABLE IF NOT EXISTS highlights (
+			id TEXT PRIMARY KEY,
+			book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+			chapter_index INTEGER NOT NULL DEFAULT 0,
+			cfi TEXT NOT NULL DEFAULT '',
+			chapter_title TEXT NOT NULL DEFAULT '',
+			page_number INTEGER NOT NULL DEFAULT 1,
+			text TEXT NOT NULL,
+			note TEXT NOT NULL DEFAULT '',
+			color TEXT NOT NULL DEFAULT 'yellow',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_highlights_book ON highlights(book_id, created_at DESC);`,
+
+		`CREATE TABLE IF NOT EXISTS reading_sessions (
+			id TEXT PRIMARY KEY,
+			book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+			started_at TEXT NOT NULL,
+			ended_at TEXT NOT NULL,
+			active_seconds INTEGER NOT NULL DEFAULT 0,
+			completed INTEGER NOT NULL DEFAULT 0,
+			updated_at TEXT NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_sessions_book ON reading_sessions(book_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_sessions_ended ON reading_sessions(ended_at);`,
+
+		`CREATE TABLE IF NOT EXISTS uploads (
+			id TEXT PRIMARY KEY,
+			sha256 TEXT NOT NULL,
+			filename TEXT NOT NULL,
+			format TEXT NOT NULL,
+			total_size INTEGER NOT NULL,
+			uploaded_offset INTEGER NOT NULL DEFAULT 0,
+			status TEXT NOT NULL DEFAULT 'uploading',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);`,
+
+		`CREATE TABLE IF NOT EXISTS book_chapters (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+			chapter_index INTEGER NOT NULL,
+			title TEXT NOT NULL,
+			content TEXT NOT NULL,
+			UNIQUE(book_id, chapter_index)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_chapters_book ON book_chapters(book_id, chapter_index);`,
+
+		`CREATE VIRTUAL TABLE IF NOT EXISTS book_fts USING fts5(
+			book_id UNINDEXED,
+			chapter_index UNINDEXED,
+			title,
+			content,
+			tokenize='trigram'
+		);`,
+
+		`CREATE TABLE IF NOT EXISTS kv_settings (
+			key TEXT PRIMARY KEY,
+			value TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);`,
+	}
+
+	for _, stmt := range ddl {
+		if _, err := s.db.Exec(stmt); err != nil {
+			return fmt.Errorf("init schema: %w", err)
+		}
+	}
+	return nil
+}
+
+func newID(prefix string, nbytes int) string {
+	b := make([]byte, nbytes)
+	_, _ = rand.Read(b)
+	return prefix + "_" + hex.EncodeToString(b)
+}
+
+func nowUTC() string {
+	return time.Now().UTC().Format(time.RFC3339)
+}
+
+func isValidSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Store) OriginalPath(sha, format string) string {
+	return filepath.Join(s.dataDir, "originals", sha[:2], sha+"."+format)
+}
+
+func (s *Store) CoverFilePath(coverRel string) string {
+	if coverRel == "" || strings.Contains(coverRel, "/") || strings.Contains(coverRel, "\\") || strings.Contains(coverRel, "..") {
+		return ""
+	}
+	return filepath.Join(s.dataDir, "derived", coverRel)
+}
+
+func (s *Store) uploadPartPath(id string) string {
+	return filepath.Join(s.dataDir, "uploads", id+".part")
+}
+
+// Library returns the complete bootstrap payload for Folio's UI in one round-trip.
+func (s *Store) Library(ctx context.Context) (*LibraryResponse, error) {
+	books, err := s.listBooksInternal(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	bookmarks, err := s.listBookmarksInternal(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	highlights, err := s.listHighlightsInternal(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	dailyStats, err := s.DailyStats(ctx, 7)
+	if err != nil {
+		return nil, err
+	}
+	goal := s.AnnualGoal(ctx)
+
+	statusCounts := map[string]int{
+		"unread": 0, "reading": 0, "finished": 0, "archived": 0, "trashed": 0,
+	}
+	tagSet := map[string]bool{}
+	seriesMap := map[string]*SeriesSummary{}
+
+	for _, b := range books {
+		if b.TrashedAt != "" {
+			statusCounts["trashed"]++
+			continue
+		}
+		statusCounts[b.ShelfStatus]++
+		for _, t := range b.Tags {
+			tagSet[t] = true
+		}
+		if b.Series != "" {
+			ss := seriesMap[b.Series]
+			if ss == nil {
+				ss = &SeriesSummary{Name: b.Series}
+				seriesMap[b.Series] = ss
+			}
+			ss.Count++
+			if b.ShelfStatus == "finished" || b.ProgressPercent >= 100 {
+				ss.FinishedCount++
+			}
+		}
+	}
+
+	tags := make([]string, 0, len(tagSet))
+	for t := range tagSet {
+		tags = append(tags, t)
+	}
+	sort.Strings(tags)
+
+	seriesSummary := make([]SeriesSummary, 0, len(seriesMap))
+	for _, ss := range seriesMap {
+		seriesSummary = append(seriesSummary, *ss)
+	}
+	sort.Slice(seriesSummary, func(i, j int) bool { return seriesSummary[i].Name < seriesSummary[j].Name })
+
+	todayMins := 0
+	weekMins := 0
+	if len(dailyStats) > 0 {
+		todayMins = dailyStats[len(dailyStats)-1].Minutes
+		for _, d := range dailyStats {
+			weekMins += d.Minutes
+		}
+	}
+
+	return &LibraryResponse{
+		Books:         books,
+		Bookmarks:     bookmarks,
+		Highlights:    highlights,
+		DailyStats:    dailyStats,
+		AnnualGoal:    goal,
+		Tags:          tags,
+		SeriesSummary: seriesSummary,
+		StatusCounts:  statusCounts,
+		TodayMinutes:  todayMins,
+		WeekMinutes:   weekMins,
+	}, nil
+}
+
+func (s *Store) ListBooks(ctx context.Context, filter BookFilter) ([]Book, int, error) {
+	all, err := s.listBooksInternal(ctx, true)
+	if err != nil {
+		return nil, 0, err
+	}
+	q := strings.ToLower(strings.TrimSpace(filter.Query))
+	filtered := make([]Book, 0, len(all))
+	for _, b := range all {
+		if filter.Trashed {
+			if b.TrashedAt == "" {
+				continue
+			}
+		} else {
+			if b.TrashedAt != "" {
+				continue
+			}
+			if filter.Status != "" && filter.Status != "all" && b.ShelfStatus != filter.Status {
+				continue
+			}
+			if filter.Format != "" && filter.Format != "all" && b.Format != filter.Format {
+				continue
+			}
+			if filter.Series != "" && b.Series != filter.Series {
+				continue
+			}
+			if filter.Tag != "" {
+				found := false
+				for _, t := range b.Tags {
+					if t == filter.Tag {
+						found = true
+						break
+					}
+				}
+				if !found {
+					continue
+				}
+			}
+			if q != "" {
+				if !strings.Contains(strings.ToLower(b.Title), q) &&
+					!strings.Contains(strings.ToLower(b.Author), q) &&
+					!strings.Contains(strings.ToLower(b.Series), q) {
+					continue
+				}
+			}
+		}
+		filtered = append(filtered, b)
+	}
+
+	sort.SliceStable(filtered, func(i, j int) bool {
+		a, b := filtered[i], filtered[j]
+		switch filter.Sort {
+		case "title":
+			return a.Title < b.Title
+		case "progress":
+			return a.ProgressPercent > b.ProgressPercent
+		case "added":
+			return a.AddedAt > b.AddedAt
+		default:
+			ka := a.LastReadAt
+			if ka == "" {
+				ka = a.AddedAt
+			}
+			kb := b.LastReadAt
+			if kb == "" {
+				kb = b.AddedAt
+			}
+			return ka > kb
+		}
+	})
+
+	total := len(filtered)
+	if filter.Offset > 0 {
+		if filter.Offset >= len(filtered) {
+			return []Book{}, total, nil
+		}
+		filtered = filtered[filter.Offset:]
+	}
+	if filter.Limit > 0 && len(filtered) > filter.Limit {
+		filtered = filtered[:filter.Limit]
+	}
+	return filtered, total, nil
+}
+
+func (s *Store) listBooksInternal(ctx context.Context, includeAll bool) ([]Book, error) {
+	// Tags lookup
+	tagMap := map[string][]string{}
+	tRows, err := s.db.QueryContext(ctx, `
+		SELECT bt.book_id, t.name
+		FROM book_tags bt
+		JOIN tags t ON t.id = bt.tag_id
+		ORDER BY t.name ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	for tRows.Next() {
+		var bid, name string
+		if err := tRows.Scan(&bid, &name); err != nil {
+			tRows.Close()
+			return nil, err
+		}
+		tagMap[bid] = append(tagMap[bid], name)
+	}
+	tRows.Close()
+
+	// Reading seconds lookup
+	secMap := map[string]int{}
+	sRows, err := s.db.QueryContext(ctx, `SELECT book_id, COALESCE(SUM(active_seconds), 0) FROM reading_sessions GROUP BY book_id`)
+	if err != nil {
+		return nil, err
+	}
+	for sRows.Next() {
+		var bid string
+		var secs int
+		if err := sRows.Scan(&bid, &secs); err != nil {
+			sRows.Close()
+			return nil, err
+		}
+		secMap[bid] = secs
+	}
+	sRows.Close()
+
+	query := `
+		SELECT
+			b.id, b.sha256, b.format, b.original_filename, b.file_size,
+			b.title, b.author, b.series, b.series_index, b.publisher, b.published_date,
+			b.language, b.description, b.shelf_status, b.cover_source, b.cover_path,
+			b.cover_palette, b.page_count, b.word_count, b.toc_json, b.index_status,
+			b.trashed_at, b.created_at, b.updated_at,
+			COALESCE(rp.locator, ''), COALESCE(rp.chapter_index, 0), COALESCE(rp.chapter_title, ''),
+			COALESCE(rp.percent, 0), COALESCE(rp.updated_at, '')
+		FROM books b
+		LEFT JOIN reading_progress rp ON rp.book_id = b.id
+		ORDER BY b.created_at DESC
+	`
+	rows, err := s.db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	books := make([]Book, 0)
+	for rows.Next() {
+		bk, err := s.scanBookRow(rows, tagMap, secMap)
+		if err != nil {
+			return nil, err
+		}
+		if includeAll || bk.TrashedAt == "" {
+			books = append(books, bk)
+		}
+	}
+	return books, rows.Err()
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func (s *Store) scanBookRow(sc rowScanner, tagMap map[string][]string, secMap map[string]int) (Book, error) {
+	var (
+		b            Book
+		series       sql.NullString
+		seriesIdx    sql.NullFloat64
+		publisher    sql.NullString
+		pubDate      sql.NullString
+		lang         sql.NullString
+		coverPath    sql.NullString
+		paletteJSON  string
+		tocJSON      string
+		trashedAt    sql.NullString
+		rpLocator    string
+		rpChapIdx    int
+		rpChapTitle  string
+		rpPercent    float64
+		rpUpdatedAt  string
+	)
+	err := sc.Scan(
+		&b.ID, &b.SHA256, &b.Format, &b.OriginalFilename, &b.FileSizeBytes,
+		&b.Title, &b.Author, &series, &seriesIdx, &publisher, &pubDate,
+		&lang, &b.Description, &b.ShelfStatus, &b.CoverSource, &coverPath,
+		&paletteJSON, &b.PageCount, &b.WordCount, &tocJSON, &b.IndexStatus,
+		&trashedAt, &b.AddedAt, &b.UpdatedAt,
+		&rpLocator, &rpChapIdx, &rpChapTitle, &rpPercent, &rpUpdatedAt,
+	)
+	if err != nil {
+		return Book{}, err
+	}
+	if series.Valid {
+		b.Series = series.String
+	}
+	if seriesIdx.Valid {
+		v := seriesIdx.Float64
+		b.SeriesIndex = &v
+	}
+	if publisher.Valid {
+		b.Publisher = publisher.String
+	}
+	if pubDate.Valid {
+		b.PublishedDate = pubDate.String
+	}
+	if lang.Valid {
+		b.Language = lang.String
+	}
+	if trashedAt.Valid {
+		b.TrashedAt = trashedAt.String
+	}
+	b.HasCustomCover = coverPath.Valid && coverPath.String != ""
+	if b.HasCustomCover {
+		ver := strings.TrimSuffix(coverPath.String, filepath.Ext(coverPath.String))
+		b.CoverURL = fmt.Sprintf("%sapi/books/%s/cover?v=%s", s.prefix, b.ID, ver)
+	}
+	b.EpubURL = fmt.Sprintf("%sapi/books/%s/file", s.prefix, b.ID)
+
+	if err := json.Unmarshal([]byte(paletteJSON), &b.CoverPalette); err != nil || b.CoverPalette[0] == "" {
+		b.CoverPalette = ingest.DefaultPalette(b.Title + "|" + b.Author)
+	}
+	if tocJSON != "" && tocJSON != "[]" {
+		var toc []ingest.TocItem
+		if err := json.Unmarshal([]byte(tocJSON), &toc); err == nil {
+			b.TOC = toc
+		}
+	}
+	if tags := tagMap[b.ID]; len(tags) > 0 {
+		b.Tags = tags
+	} else {
+		b.Tags = []string{}
+	}
+	b.ProgressPercent = int(math.Round(rpPercent))
+	b.CurrentChapterIndex = rpChapIdx
+	b.CurrentChapterTitle = rpChapTitle
+	b.LastCfi = rpLocator
+	b.LastReadAt = rpUpdatedAt
+	b.ReadingSeconds = secMap[b.ID]
+	b.Chapters = []Chapter{}
+	return b, nil
+}
+
+func (s *Store) GetBook(ctx context.Context, id string) (*Book, error) {
+	var tags []string
+	tRows, err := s.db.QueryContext(ctx, `
+		SELECT t.name FROM book_tags bt JOIN tags t ON t.id = bt.tag_id
+		WHERE bt.book_id = ? ORDER BY t.name ASC`, id)
+	if err != nil {
+		return nil, err
+	}
+	for tRows.Next() {
+		var n string
+		if err := tRows.Scan(&n); err != nil {
+			tRows.Close()
+			return nil, err
+		}
+		tags = append(tags, n)
+	}
+	tRows.Close()
+
+	var secs int
+	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(active_seconds), 0) FROM reading_sessions WHERE book_id = ?`, id).Scan(&secs)
+
+	row := s.db.QueryRowContext(ctx, `
+		SELECT
+			b.id, b.sha256, b.format, b.original_filename, b.file_size,
+			b.title, b.author, b.series, b.series_index, b.publisher, b.published_date,
+			b.language, b.description, b.shelf_status, b.cover_source, b.cover_path,
+			b.cover_palette, b.page_count, b.word_count, b.toc_json, b.index_status,
+			b.trashed_at, b.created_at, b.updated_at,
+			COALESCE(rp.locator, ''), COALESCE(rp.chapter_index, 0), COALESCE(rp.chapter_title, ''),
+			COALESCE(rp.percent, 0), COALESCE(rp.updated_at, '')
+		FROM books b
+		LEFT JOIN reading_progress rp ON rp.book_id = b.id
+		WHERE b.id = ?
+	`, id)
+	bk, err := s.scanBookRow(row, map[string][]string{id: tags}, map[string]int{id: secs})
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &bk, nil
+}
+
+func (s *Store) GetBookFileMeta(ctx context.Context, id string) (sha, format, origName, coverRel string, err error) {
+	var cp sql.NullString
+	err = s.db.QueryRowContext(ctx, `SELECT sha256, format, original_filename, cover_path FROM books WHERE id = ?`, id).
+		Scan(&sha, &format, &origName, &cp)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", "", "", ErrNotFound
+	}
+	if cp.Valid {
+		coverRel = cp.String
+	}
+	return sha, format, origName, coverRel, err
+}
+
+func (s *Store) PatchBook(ctx context.Context, id string, patch BookPatch) (*Book, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	var exists int
+	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM books WHERE id = ?`, id).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	} else if err != nil {
+		return nil, err
+	}
+
+	sets := []string{"updated_at = ?"}
+	args := []any{nowUTC()}
+
+	if patch.HasTitle {
+		t := strings.TrimSpace(patch.Title)
+		if t == "" {
+			return nil, fmt.Errorf("%w: title cannot be empty", ErrInvalid)
+		}
+		sets = append(sets, "title = ?")
+		args = append(args, t)
+	}
+	if patch.HasAuthor {
+		a := strings.TrimSpace(patch.Author)
+		if a == "" {
+			a = "未知作者"
+		}
+		sets = append(sets, "author = ?")
+		args = append(args, a)
+	}
+	if patch.HasSeries {
+		if patch.Series == nil || strings.TrimSpace(*patch.Series) == "" {
+			sets = append(sets, "series = NULL")
+			if !patch.HasSeriesIndex {
+				sets = append(sets, "series_index = NULL")
+			}
+		} else {
+			sets = append(sets, "series = ?")
+			args = append(args, strings.TrimSpace(*patch.Series))
+		}
+	}
+	if patch.HasSeriesIndex {
+		if patch.SeriesIndex == nil {
+			sets = append(sets, "series_index = NULL")
+		} else {
+			sets = append(sets, "series_index = ?")
+			args = append(args, *patch.SeriesIndex)
+		}
+	}
+	if patch.HasPublisher {
+		if patch.Publisher == nil || strings.TrimSpace(*patch.Publisher) == "" {
+			sets = append(sets, "publisher = NULL")
+		} else {
+			sets = append(sets, "publisher = ?")
+			args = append(args, strings.TrimSpace(*patch.Publisher))
+		}
+	}
+	if patch.HasPublishedDate {
+		if patch.PublishedDate == nil || strings.TrimSpace(*patch.PublishedDate) == "" {
+			sets = append(sets, "published_date = NULL")
+		} else {
+			sets = append(sets, "published_date = ?")
+			args = append(args, strings.TrimSpace(*patch.PublishedDate))
+		}
+	}
+	if patch.HasDescription {
+		sets = append(sets, "description = ?")
+		args = append(args, strings.TrimSpace(patch.Description))
+	}
+	if patch.HasShelfStatus {
+		if !validShelfStatuses[patch.ShelfStatus] {
+			return nil, fmt.Errorf("%w: invalid shelfStatus", ErrInvalid)
+		}
+		sets = append(sets, "shelf_status = ?")
+		args = append(args, patch.ShelfStatus)
+	}
+
+	args = append(args, id)
+	if _, err := tx.ExecContext(ctx, "UPDATE books SET "+strings.Join(sets, ", ")+" WHERE id = ?", args...); err != nil {
+		return nil, err
+	}
+
+	if patch.HasTags {
+		if err := replaceBookTagsTx(ctx, tx, id, ingest.NormalizeTags(patch.Tags)); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return s.GetBook(ctx, id)
+}
+
+func replaceBookTagsTx(ctx context.Context, tx *sql.Tx, bookID string, tags []string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM book_tags WHERE book_id = ?`, bookID); err != nil {
+		return err
+	}
+	now := nowUTC()
+	for _, name := range tags {
+		var tagID string
+		err := tx.QueryRowContext(ctx, `SELECT id FROM tags WHERE name = ?`, name).Scan(&tagID)
+		if errors.Is(err, sql.ErrNoRows) {
+			tagID = newID("tg", 12)
+			if _, err := tx.ExecContext(ctx, `INSERT INTO tags (id, name, created_at) VALUES (?, ?, ?)`, tagID, name, now); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO book_tags (book_id, tag_id) VALUES (?, ?)`, bookID, tagID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) ReplaceCover(ctx context.Context, id string, rawImage []byte) (*Book, error) {
+	var oldCover sql.NullString
+	if err := s.db.QueryRowContext(ctx, `SELECT cover_path FROM books WHERE id = ?`, id).Scan(&oldCover); errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	} else if err != nil {
+		return nil, err
+	}
+
+	jpg, palette, err := ingest.NormalizeCoverJPEG(rawImage, 1000)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid cover image: %v", ErrInvalid, err)
+	}
+	sum := sha256.Sum256(jpg)
+	coverRel := fmt.Sprintf("%s_%s.jpg", id, hex.EncodeToString(sum[:4]))
+	dst := filepath.Join(s.dataDir, "derived", coverRel)
+	if err := writeAtomic(dst, jpg, 0o600); err != nil {
+		return nil, err
+	}
+
+	palJSON, _ := json.Marshal(palette)
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE books
+		SET cover_source = 'custom', cover_path = ?, cover_palette = ?, updated_at = ?
+		WHERE id = ?`, coverRel, string(palJSON), nowUTC(), id); err != nil {
+		_ = os.Remove(dst)
+		return nil, err
+	}
+	if oldCover.Valid && oldCover.String != "" && oldCover.String != coverRel {
+		if oldPath := s.CoverFilePath(oldCover.String); oldPath != "" {
+			_ = os.Remove(oldPath)
+		}
+	}
+	return s.GetBook(ctx, id)
+}
+
+func (s *Store) TrashBook(ctx context.Context, id string) (*Book, error) {
+	now := nowUTC()
+	res, err := s.db.ExecContext(ctx, `UPDATE books SET trashed_at = ?, updated_at = ? WHERE id = ?`, now, now, id)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, ErrNotFound
+	}
+	return s.GetBook(ctx, id)
+}
+
+func (s *Store) RestoreBook(ctx context.Context, id string) (*Book, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE books SET trashed_at = NULL, updated_at = ? WHERE id = ?`, nowUTC(), id)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, ErrNotFound
+	}
+	return s.GetBook(ctx, id)
+}
+
+func (s *Store) PurgeBooks(ctx context.Context, ids []string) (int, error) {
+	if len(ids) == 0 {
+		return 0, fmt.Errorf("%w: ids required", ErrInvalid)
+	}
+	type purgeFile struct {
+		sha, format, coverRel string
+	}
+	var toClean []purgeFile
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	purged := 0
+	for _, id := range ids {
+		var sha, format string
+		var coverRel, trashedAt sql.NullString
+		err := tx.QueryRowContext(ctx, `SELECT sha256, format, cover_path, trashed_at FROM books WHERE id = ?`, id).
+			Scan(&sha, &format, &coverRel, &trashedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		if !trashedAt.Valid || trashedAt.String == "" {
+			return 0, fmt.Errorf("%w: book must be in trash before permanent purge", ErrInvalid)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM book_fts WHERE book_id = ?`, id); err != nil {
+			return 0, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM books WHERE id = ?`, id); err != nil {
+			return 0, err
+		}
+		purged++
+		toClean = append(toClean, purgeFile{sha: sha, format: format, coverRel: coverRel.String})
+	}
+	// Clean orphan tags
+	_, _ = tx.ExecContext(ctx, `DELETE FROM tags WHERE id NOT IN (SELECT DISTINCT tag_id FROM book_tags)`)
+
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+
+	// Remove unreferenced originals and covers on disk after commit
+	for _, pf := range toClean {
+		var refs int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM books WHERE sha256 = ?`, pf.sha).Scan(&refs); err == nil && refs == 0 {
+			_ = os.Remove(s.OriginalPath(pf.sha, pf.format))
+		}
+		if pf.coverRel != "" {
+			if p := s.CoverFilePath(pf.coverRel); p != "" {
+				_ = os.Remove(p)
+			}
+		}
+	}
+	return purged, nil
+}
+
+// Chapters for TXT / MD reader
+func (s *Store) ListChapters(ctx context.Context, bookID string) ([]Chapter, error) {
+	var exists int
+	if err := s.db.QueryRowContext(ctx, `SELECT 1 FROM books WHERE id = ?`, bookID).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	} else if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT chapter_index, title, content FROM book_chapters
+		WHERE book_id = ? ORDER BY chapter_index ASC`, bookID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Chapter, 0)
+	for rows.Next() {
+		var ch Chapter
+		if err := rows.Scan(&ch.Index, &ch.Title, &ch.Content); err != nil {
+			return nil, err
+		}
+		ch.Paragraphs = splitParagraphs(ch.Content)
+		out = append(out, ch)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetChapter(ctx context.Context, bookID string, index int) (*Chapter, error) {
+	var ch Chapter
+	err := s.db.QueryRowContext(ctx, `
+		SELECT chapter_index, title, content FROM book_chapters
+		WHERE book_id = ? AND chapter_index = ?`, bookID, index).Scan(&ch.Index, &ch.Title, &ch.Content)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	ch.Paragraphs = splitParagraphs(ch.Content)
+	return &ch, nil
+}
+
+func splitParagraphs(content string) []string {
+	raw := strings.Split(content, "\n")
+	out := make([]string, 0, len(raw))
+	for _, line := range raw {
+		if t := strings.TrimSpace(line); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// Reading progress
+func (s *Store) SaveProgress(ctx context.Context, bookID string, in ProgressInput) (*Book, error) {
+	var currentStatus string
+	if err := s.db.QueryRowContext(ctx, `SELECT shelf_status FROM books WHERE id = ?`, bookID).Scan(&currentStatus); errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	} else if err != nil {
+		return nil, err
+	}
+
+	pct := in.Percent
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	locator := strings.TrimSpace(in.Locator)
+	if locator == "" {
+		locator = strings.TrimSpace(in.Cfi)
+	}
+	ts := nowUTC()
+	if in.UpdatedAt != "" {
+		if parsed, err := time.Parse(time.RFC3339, in.UpdatedAt); err == nil {
+			// Guard against stale client timestamp overwriting newer server progress
+			var prevTS string
+			if err := s.db.QueryRowContext(ctx, `SELECT updated_at FROM reading_progress WHERE book_id = ?`, bookID).Scan(&prevTS); err == nil && prevTS != "" {
+				if prevParsed, err := time.Parse(time.RFC3339, prevTS); err == nil && parsed.Before(prevParsed) {
+					return s.GetBook(ctx, bookID)
+				}
+			}
+		}
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO reading_progress (book_id, locator, chapter_index, chapter_title, percent, device_label, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(book_id) DO UPDATE SET
+			locator = CASE WHEN excluded.locator <> '' THEN excluded.locator ELSE reading_progress.locator END,
+			chapter_index = excluded.chapter_index,
+			chapter_title = CASE WHEN excluded.chapter_title <> '' THEN excluded.chapter_title ELSE reading_progress.chapter_title END,
+			percent = excluded.percent,
+			device_label = excluded.device_label,
+			updated_at = excluded.updated_at
+	`, bookID, locator, in.ChapterIndex, strings.TrimSpace(in.ChapterTitle), pct, strings.TrimSpace(in.DeviceLabel), ts); err != nil {
+		return nil, err
+	}
+
+	nextStatus := currentStatus
+	if pct >= 100 {
+		nextStatus = "finished"
+	} else if currentStatus == "unread" || (currentStatus == "finished" && pct < 98) {
+		nextStatus = "reading"
+	}
+	if nextStatus != currentStatus {
+		if _, err := tx.ExecContext(ctx, `UPDATE books SET shelf_status = ?, updated_at = ? WHERE id = ?`, nextStatus, ts, bookID); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return s.GetBook(ctx, bookID)
+}
+
+// Bookmarks
+func (s *Store) ListBookmarks(ctx context.Context, bookID string) ([]Bookmark, error) {
+	return s.listBookmarksInternal(ctx, bookID)
+}
+
+func (s *Store) listBookmarksInternal(ctx context.Context, bookID string) ([]Bookmark, error) {
+	var rows *sql.Rows
+	var err error
+	if bookID != "" {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, book_id, locator, chapter_index, chapter_title, page_number, section_page, excerpt, percent, created_at
+			FROM bookmarks WHERE book_id = ? ORDER BY created_at DESC`, bookID)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, book_id, locator, chapter_index, chapter_title, page_number, section_page, excerpt, percent, created_at
+			FROM bookmarks ORDER BY created_at DESC`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Bookmark, 0)
+	for rows.Next() {
+		var bm Bookmark
+		var pageNum, secPage sql.NullInt64
+		var pct float64
+		if err := rows.Scan(&bm.ID, &bm.BookID, &bm.Locator, &bm.ChapterIndex, &bm.ChapterTitle, &pageNum, &secPage, &bm.Excerpt, &pct, &bm.CreatedAt); err != nil {
+			return nil, err
+		}
+		bm.Cfi = bm.Locator
+		bm.Percent = int(math.Round(pct))
+		if pageNum.Valid {
+			v := int(pageNum.Int64)
+			bm.PageNumber = &v
+		}
+		if secPage.Valid {
+			v := int(secPage.Int64)
+			bm.SectionPage = &v
+		}
+		out = append(out, bm)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) AddBookmark(ctx context.Context, bookID string, in BookmarkInput) (*Bookmark, error) {
+	var exists int
+	if err := s.db.QueryRowContext(ctx, `SELECT 1 FROM books WHERE id = ?`, bookID).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	} else if err != nil {
+		return nil, err
+	}
+	loc := strings.TrimSpace(in.Locator)
+	if loc == "" {
+		loc = strings.TrimSpace(in.Cfi)
+	}
+	bm := Bookmark{
+		ID:           newID("bm", 12),
+		BookID:       bookID,
+		Locator:      loc,
+		Cfi:          loc,
+		ChapterIndex: in.ChapterIndex,
+		ChapterTitle: strings.TrimSpace(in.ChapterTitle),
+		PageNumber:   in.PageNumber,
+		SectionPage:  in.SectionPage,
+		Excerpt:      strings.TrimSpace(in.Excerpt),
+		Percent:      in.Percent,
+		CreatedAt:    nowUTC(),
+	}
+	var pNum, sPage any
+	if bm.PageNumber != nil {
+		pNum = *bm.PageNumber
+	}
+	if bm.SectionPage != nil {
+		sPage = *bm.SectionPage
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO bookmarks (id, book_id, locator, chapter_index, chapter_title, page_number, section_page, excerpt, percent, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, bm.ID, bm.BookID, bm.Locator, bm.ChapterIndex, bm.ChapterTitle, pNum, sPage, bm.Excerpt, bm.Percent, bm.CreatedAt); err != nil {
+		return nil, err
+	}
+	return &bm, nil
+}
+
+func (s *Store) DeleteBookmark(ctx context.Context, bookID, bookmarkID string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM bookmarks WHERE id = ? AND book_id = ?`, bookmarkID, bookID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// Highlights
+func (s *Store) ListHighlights(ctx context.Context, bookID string) ([]Highlight, error) {
+	return s.listHighlightsInternal(ctx, bookID)
+}
+
+func (s *Store) listHighlightsInternal(ctx context.Context, bookID string) ([]Highlight, error) {
+	var rows *sql.Rows
+	var err error
+	if bookID != "" {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, book_id, chapter_index, cfi, chapter_title, page_number, text, note, color, created_at
+			FROM highlights WHERE book_id = ? ORDER BY created_at DESC`, bookID)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, book_id, chapter_index, cfi, chapter_title, page_number, text, note, color, created_at
+			FROM highlights ORDER BY created_at DESC`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Highlight, 0)
+	for rows.Next() {
+		var h Highlight
+		if err := rows.Scan(&h.ID, &h.BookID, &h.ChapterIndex, &h.Cfi, &h.ChapterTitle, &h.PageNumber, &h.Text, &h.Note, &h.Color, &h.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SaveHighlight(ctx context.Context, bookID string, in HighlightInput) (*Highlight, error) {
+	var exists int
+	if err := s.db.QueryRowContext(ctx, `SELECT 1 FROM books WHERE id = ?`, bookID).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	} else if err != nil {
+		return nil, err
+	}
+	text := strings.TrimSpace(in.Text)
+	if text == "" {
+		return nil, fmt.Errorf("%w: highlight text required", ErrInvalid)
+	}
+	color := strings.TrimSpace(in.Color)
+	if !validHighlightColors[color] {
+		color = "yellow"
+	}
+	now := nowUTC()
+	cfi := strings.TrimSpace(in.Cfi)
+
+	// Upsert if exact same bookId + cfi already exists
+	if cfi != "" {
+		var existingID, createdAt, existingNote string
+		err := s.db.QueryRowContext(ctx, `SELECT id, created_at, note FROM highlights WHERE book_id = ? AND cfi = ?`, bookID, cfi).
+			Scan(&existingID, &createdAt, &existingNote)
+		if err == nil {
+			note := in.Note
+			if note == "" {
+				note = existingNote
+			}
+			if _, err := s.db.ExecContext(ctx, `
+				UPDATE highlights SET color = ?, note = ?, updated_at = ? WHERE id = ?`,
+				color, note, now, existingID); err != nil {
+				return nil, err
+			}
+			return &Highlight{
+				ID:           existingID,
+				BookID:       bookID,
+				ChapterIndex: in.ChapterIndex,
+				Cfi:          cfi,
+				ChapterTitle: strings.TrimSpace(in.ChapterTitle),
+				PageNumber:   max(1, in.PageNumber),
+				Text:         text,
+				Note:         note,
+				Color:        color,
+				CreatedAt:    createdAt,
+			}, nil
+		}
+	}
+
+	h := Highlight{
+		ID:           newID("hl", 12),
+		BookID:       bookID,
+		ChapterIndex: in.ChapterIndex,
+		Cfi:          cfi,
+		ChapterTitle: strings.TrimSpace(in.ChapterTitle),
+		PageNumber:   max(1, in.PageNumber),
+		Text:         text,
+		Note:         strings.TrimSpace(in.Note),
+		Color:        color,
+		CreatedAt:    now,
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO highlights (id, book_id, chapter_index, cfi, chapter_title, page_number, text, note, color, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, h.ID, h.BookID, h.ChapterIndex, h.Cfi, h.ChapterTitle, h.PageNumber, h.Text, h.Note, h.Color, h.CreatedAt, now); err != nil {
+		return nil, err
+	}
+	return &h, nil
+}
+
+func (s *Store) UpdateHighlight(ctx context.Context, bookID, highlightID string, note *string, color *string) (*Highlight, error) {
+	var h Highlight
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, book_id, chapter_index, cfi, chapter_title, page_number, text, note, color, created_at
+		FROM highlights WHERE id = ? AND book_id = ?`, highlightID, bookID).
+		Scan(&h.ID, &h.BookID, &h.ChapterIndex, &h.Cfi, &h.ChapterTitle, &h.PageNumber, &h.Text, &h.Note, &h.Color, &h.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if note != nil {
+		h.Note = strings.TrimSpace(*note)
+	}
+	if color != nil && validHighlightColors[*color] {
+		h.Color = *color
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE highlights SET note = ?, color = ?, updated_at = ? WHERE id = ?`,
+		h.Note, h.Color, nowUTC(), h.ID); err != nil {
+		return nil, err
+	}
+	return &h, nil
+}
+
+func (s *Store) DeleteHighlight(ctx context.Context, bookID, highlightID string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM highlights WHERE id = ? AND book_id = ?`, highlightID, bookID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// Full-text search inside a book: FTS5 trigram for >= 3 runes, LIKE fallback for 1-2 runes.
+func (s *Store) SearchBook(ctx context.Context, bookID, query string) ([]SearchMatch, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return []SearchMatch{}, nil
+	}
+	var exists int
+	if err := s.db.QueryRowContext(ctx, `SELECT 1 FROM books WHERE id = ?`, bookID).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	} else if err != nil {
+		return nil, err
+	}
+
+	matches := make([]SearchMatch, 0)
+	if utf8.RuneCountInString(q) >= 3 {
+		// Quote query for literal FTS5 phrase matching
+		escaped := `"` + strings.ReplaceAll(q, `"`, `""`) + `"`
+		rows, err := s.db.QueryContext(ctx, `
+			SELECT chapter_index, title, snippet(book_fts, 3, '', '', '…', 20)
+			FROM book_fts
+			WHERE book_id = ? AND book_fts MATCH ?
+			ORDER BY chapter_index ASC
+			LIMIT 80
+		`, bookID, escaped)
+		if err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var m SearchMatch
+				if err := rows.Scan(&m.ChapterIndex, &m.ChapterTitle, &m.Snippet); err == nil {
+					matches = append(matches, m)
+				}
+			}
+			return matches, nil
+		}
+	}
+
+	// Short query (< 3 runes) or FTS fallback: LIKE scan on book_chapters
+	likeArg := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT chapter_index, title, content
+		FROM book_chapters
+		WHERE book_id = ? AND (content LIKE ? ESCAPE '\' OR title LIKE ? ESCAPE '\')
+		ORDER BY chapter_index ASC
+		LIMIT 80
+	`, bookID, likeArg, likeArg)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	lowerQ := strings.ToLower(q)
+	for rows.Next() {
+		var idx int
+		var title, content string
+		if err := rows.Scan(&idx, &title, &content); err != nil {
+			continue
+		}
+		snippet := extractSnippet(content, lowerQ)
+		if snippet == "" {
+			snippet = title
+		}
+		matches = append(matches, SearchMatch{
+			ChapterIndex: idx,
+			ChapterTitle: title,
+			Snippet:      snippet,
+		})
+	}
+	return matches, nil
+}
+
+func extractSnippet(content, lowerQuery string) string {
+	lower := strings.ToLower(content)
+	byteIdx := strings.Index(lower, lowerQuery)
+	if byteIdx < 0 {
+		return ""
+	}
+	runes := []rune(content)
+	runePos := utf8.RuneCountInString(content[:byteIdx])
+	qLen := utf8.RuneCountInString(lowerQuery)
+	start := max(0, runePos-24)
+	end := min(len(runes), runePos+qLen+40)
+	prefix := ""
+	suffix := ""
+	if start > 0 {
+		prefix = "…"
+	}
+	if end < len(runes) {
+		suffix = "…"
+	}
+	return prefix + strings.ReplaceAll(string(runes[start:end]), "\n", " ") + suffix
+}
+
+// Reading sessions & statistics
+func (s *Store) RecordSession(ctx context.Context, in SessionInput) error {
+	if strings.TrimSpace(in.ID) == "" || len(in.ID) > 128 {
+		return fmt.Errorf("%w: session id required", ErrInvalid)
+	}
+	if in.ActiveSeconds < 0 || in.ActiveSeconds > 86400 {
+		return fmt.Errorf("%w: invalid activeSeconds", ErrInvalid)
+	}
+	var exists int
+	if err := s.db.QueryRowContext(ctx, `SELECT 1 FROM books WHERE id = ?`, in.BookID).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return err
+	}
+	now := nowUTC()
+	started := in.StartedAt
+	if started == "" {
+		started = now
+	}
+	ended := in.EndedAt
+	if ended == "" {
+		ended = now
+	}
+	completed := 0
+	if in.Completed {
+		completed = 1
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO reading_sessions (id, book_id, started_at, ended_at, active_seconds, completed, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			ended_at = excluded.ended_at,
+			active_seconds = MAX(reading_sessions.active_seconds, excluded.active_seconds),
+			completed = MAX(reading_sessions.completed, excluded.completed),
+			updated_at = excluded.updated_at
+	`, in.ID, in.BookID, started, ended, in.ActiveSeconds, completed, now)
+	return err
+}
+
+var weekdayLabels = [7]string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}
+
+func (s *Store) DailyStats(ctx context.Context, days int) ([]DailyStat, error) {
+	if days <= 0 {
+		days = 7
+	}
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		loc = time.FixedZone("CST", 8*3600)
+	}
+	nowLocal := time.Now().In(loc)
+	todayStart := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, loc)
+	startDay := todayStart.AddDate(0, 0, -(days - 1))
+
+	type dayAgg struct {
+		secs    int
+		bookSet map[string]bool
+	}
+	buckets := make(map[string]*dayAgg, days)
+	order := make([]string, 0, days)
+	labels := make(map[string]string, days)
+	for i := 0; i < days; i++ {
+		d := startDay.AddDate(0, 0, i)
+		key := d.Format("2006-01-02")
+		order = append(order, key)
+		buckets[key] = &dayAgg{bookSet: map[string]bool{}}
+		if i == days-1 {
+			labels[key] = "今天"
+		} else if days <= 7 {
+			labels[key] = weekdayLabels[d.Weekday()]
+		} else {
+			labels[key] = d.Format("01/02")
+		}
+	}
+
+	sinceUTC := startDay.Add(-24 * time.Hour).UTC().Format(time.RFC3339)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT book_id, ended_at, active_seconds
+		FROM reading_sessions
+		WHERE ended_at >= ?
+	`, sinceUTC)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var bid, endedAt string
+		var secs int
+		if err := rows.Scan(&bid, &endedAt, &secs); err != nil {
+			continue
+		}
+		t, err := time.Parse(time.RFC3339, endedAt)
+		if err != nil {
+			continue
+		}
+		key := t.In(loc).Format("2006-01-02")
+		if agg := buckets[key]; agg != nil {
+			agg.secs += secs
+			if secs > 0 {
+				agg.bookSet[bid] = true
+			}
+		}
+	}
+
+	out := make([]DailyStat, 0, days)
+	for _, key := range order {
+		agg := buckets[key]
+		bookIDs := make([]string, 0, len(agg.bookSet))
+		for bid := range agg.bookSet {
+			bookIDs = append(bookIDs, bid)
+		}
+		sort.Strings(bookIDs)
+		mins := 0
+		if agg.secs > 0 {
+			mins = max(1, int(math.Round(float64(agg.secs)/60.0)))
+		}
+		out = append(out, DailyStat{
+			Date:    key,
+			Label:   labels[key],
+			Minutes: mins,
+			BookIDs: bookIDs,
+		})
+	}
+	return out, nil
+}
+
+func (s *Store) AnnualGoal(ctx context.Context) int {
+	var raw string
+	if err := s.db.QueryRowContext(ctx, `SELECT value FROM kv_settings WHERE key = 'annual_goal'`).Scan(&raw); err == nil {
+		var g int
+		if _, err := fmt.Sscanf(raw, "%d", &g); err == nil && g >= 1 && g <= 365 {
+			return g
+		}
+	}
+	return 24
+}
+
+func (s *Store) SetAnnualGoal(ctx context.Context, goal int) error {
+	if goal < 1 || goal > 365 {
+		return fmt.Errorf("%w: annual goal must be 1..365", ErrInvalid)
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO kv_settings (key, value, updated_at) VALUES ('annual_goal', ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+	`, fmt.Sprintf("%d", goal), nowUTC())
+	return err
+}
+
+func (s *Store) StatsSummary(ctx context.Context, rng string) (map[string]any, error) {
+	days := 7
+	switch rng {
+	case "30d":
+		days = 30
+	case "all":
+		days = 90
+	}
+	daily, err := s.DailyStats(ctx, days)
+	if err != nil {
+		return nil, err
+	}
+	var totalSeconds int
+	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(active_seconds), 0) FROM reading_sessions`).Scan(&totalSeconds)
+	var finishedCount int
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM books WHERE trashed_at IS NULL AND shelf_status = 'finished'`).Scan(&finishedCount)
+
+	bookTotals := map[string]int{}
+	rows, err := s.db.QueryContext(ctx, `SELECT book_id, COALESCE(SUM(active_seconds), 0) FROM reading_sessions GROUP BY book_id`)
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var bid string
+			var secs int
+			if err := rows.Scan(&bid, &secs); err == nil {
+				bookTotals[bid] = secs
+			}
+		}
+	}
+	return map[string]any{
+		"range":         rng,
+		"dailyStats":    daily,
+		"totalSeconds":  totalSeconds,
+		"finishedCount": finishedCount,
+		"annualGoal":    s.AnnualGoal(ctx),
+		"bookTotals":    bookTotals,
+	}, nil
+}
+
+// Resumable chunked uploads
+func (s *Store) ListUploads(ctx context.Context) ([]Upload, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, sha256, filename, format, total_size, uploaded_offset, status, created_at, updated_at
+		FROM uploads WHERE status = 'uploading' ORDER BY created_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Upload, 0)
+	for rows.Next() {
+		var u Upload
+		if err := rows.Scan(&u.ID, &u.SHA256, &u.Filename, &u.Format, &u.TotalSize, &u.UploadedOffset, &u.Status, &u.CreatedAt, &u.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) StartUpload(ctx context.Context, sha, filename string, totalSize int64) (*Upload, *Book, bool, error) {
+	sha = strings.ToLower(strings.TrimSpace(sha))
+	if !isValidSHA256(sha) {
+		return nil, nil, false, fmt.Errorf("%w: valid 64-hex sha256 required", ErrInvalid)
+	}
+	filename = filepath.Base(strings.TrimSpace(filename))
+	if filename == "" || filename == "." || filename == "/" {
+		return nil, nil, false, fmt.Errorf("%w: filename required", ErrInvalid)
+	}
+	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(filename), "."))
+	if !validFormats[ext] {
+		return nil, nil, false, fmt.Errorf("%w: unsupported format %q", ErrInvalid, ext)
+	}
+	if totalSize <= 0 || totalSize > MaxBookBytes {
+		return nil, nil, false, fmt.Errorf("%w: invalid totalSize", ErrInvalid)
+	}
+
+	// Deduplicate by SHA-256 against existing library
+	var existingID string
+	err := s.db.QueryRowContext(ctx, `SELECT id FROM books WHERE sha256 = ?`, sha).Scan(&existingID)
+	if err == nil {
+		bk, err := s.GetBook(ctx, existingID)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		return nil, bk, true, nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, false, err
+	}
+
+	// Resume existing incomplete upload for same SHA-256 & size if present
+	var existing Upload
+	err = s.db.QueryRowContext(ctx, `
+		SELECT id, sha256, filename, format, total_size, uploaded_offset, status, created_at, updated_at
+		FROM uploads WHERE sha256 = ? AND total_size = ? AND status = 'uploading'
+		ORDER BY created_at DESC LIMIT 1`, sha, totalSize).
+		Scan(&existing.ID, &existing.SHA256, &existing.Filename, &existing.Format, &existing.TotalSize, &existing.UploadedOffset, &existing.Status, &existing.CreatedAt, &existing.UpdatedAt)
+	if err == nil {
+		partPath := s.uploadPartPath(existing.ID)
+		if st, statErr := os.Stat(partPath); statErr == nil && st.Size() >= existing.UploadedOffset {
+			return &existing, nil, false, nil
+		}
+		// Part file missing; reset offset cleanly
+		existing.UploadedOffset = 0
+		_, _ = s.db.ExecContext(ctx, `UPDATE uploads SET uploaded_offset = 0, updated_at = ? WHERE id = ?`, nowUTC(), existing.ID)
+		return &existing, nil, false, nil
+	}
+
+	now := nowUTC()
+	u := Upload{
+		ID:             newID("u", 16),
+		SHA256:         sha,
+		Filename:       filename,
+		Format:         ext,
+		TotalSize:      totalSize,
+		UploadedOffset: 0,
+		Status:         "uploading",
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO uploads (id, sha256, filename, format, total_size, uploaded_offset, status, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, 0, 'uploading', ?, ?)
+	`, u.ID, u.SHA256, u.Filename, u.Format, u.TotalSize, u.CreatedAt, u.UpdatedAt); err != nil {
+		return nil, nil, false, err
+	}
+	f, err := os.OpenFile(s.uploadPartPath(u.ID), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		_, _ = s.db.ExecContext(ctx, `DELETE FROM uploads WHERE id = ?`, u.ID)
+		return nil, nil, false, err
+	}
+	f.Close()
+	return &u, nil, false, nil
+}
+
+func (s *Store) AppendUpload(ctx context.Context, id string, offset int64, body io.Reader) (*Upload, error) {
+	var u Upload
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, sha256, filename, format, total_size, uploaded_offset, status, created_at, updated_at
+		FROM uploads WHERE id = ?`, id).
+		Scan(&u.ID, &u.SHA256, &u.Filename, &u.Format, &u.TotalSize, &u.UploadedOffset, &u.Status, &u.CreatedAt, &u.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if u.Status != "uploading" {
+		return nil, fmt.Errorf("%w: upload is not active", ErrConflict)
+	}
+	if offset != u.UploadedOffset {
+		return nil, fmt.Errorf("%w: offset mismatch (expected %d, got %d)", ErrConflict, u.UploadedOffset, offset)
+	}
+
+	partPath := s.uploadPartPath(u.ID)
+	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return nil, err
+	}
+	n, err := io.Copy(f, io.LimitReader(body, MaxChunkBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if n > MaxChunkBytes {
+		_ = f.Truncate(offset)
+		return nil, fmt.Errorf("%w: chunk exceeds 32 MiB limit", ErrInvalid)
+	}
+	if offset+n > u.TotalSize {
+		_ = f.Truncate(offset)
+		return nil, fmt.Errorf("%w: upload exceeds declared totalSize", ErrInvalid)
+	}
+	if err := f.Sync(); err != nil {
+		return nil, err
+	}
+
+	u.UploadedOffset = offset + n
+	u.UpdatedAt = nowUTC()
+	if _, err := s.db.ExecContext(ctx, `UPDATE uploads SET uploaded_offset = ?, updated_at = ? WHERE id = ?`, u.UploadedOffset, u.UpdatedAt, u.ID); err != nil {
+		return nil, err
+	}
+	return &u, nil
+}
+
+func (s *Store) CompleteUpload(ctx context.Context, id string) (*Book, bool, error) {
+	var u Upload
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, sha256, filename, format, total_size, uploaded_offset, status, created_at, updated_at
+		FROM uploads WHERE id = ?`, id).
+		Scan(&u.ID, &u.SHA256, &u.Filename, &u.Format, &u.TotalSize, &u.UploadedOffset, &u.Status, &u.CreatedAt, &u.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, ErrNotFound
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if u.Status != "uploading" {
+		return nil, false, fmt.Errorf("%w: upload already finalized", ErrConflict)
+	}
+	if u.UploadedOffset != u.TotalSize {
+		return nil, false, fmt.Errorf("%w: incomplete upload (%d/%d bytes)", ErrConflict, u.UploadedOffset, u.TotalSize)
+	}
+
+	partPath := s.uploadPartPath(u.ID)
+	actualSize, actualSHA, err := hashFile(partPath)
+	if err != nil {
+		return nil, false, err
+	}
+	if actualSize != u.TotalSize || actualSHA != u.SHA256 {
+		return nil, false, fmt.Errorf("%w: file integrity verification failed", ErrInvalid)
+	}
+
+	// Check concurrent duplicate upload
+	var existingID string
+	if err := s.db.QueryRowContext(ctx, `SELECT id FROM books WHERE sha256 = ?`, u.SHA256).Scan(&existingID); err == nil {
+		_ = os.Remove(partPath)
+		_, _ = s.db.ExecContext(ctx, `DELETE FROM uploads WHERE id = ?`, u.ID)
+		bk, err := s.GetBook(ctx, existingID)
+		return bk, true, err
+	}
+
+	// Atomically move immutable original into originals/<sha[:2]>/<sha>.<format>
+	origDst := s.OriginalPath(u.SHA256, u.Format)
+	if err := os.MkdirAll(filepath.Dir(origDst), 0o700); err != nil {
+		return nil, false, err
+	}
+	if _, err := os.Stat(origDst); err != nil {
+		if err := os.Rename(partPath, origDst); err != nil {
+			return nil, false, err
+		}
+		_ = os.Chmod(origDst, 0o400) // immutable original
+	} else {
+		_ = os.Remove(partPath)
+	}
+
+	// Parse metadata, cover, TOC, chapters & FTS
+	parsed, err := ingest.ParseBook(origDst, u.Format, u.Filename)
+	if err != nil {
+		_ = os.Remove(origDst)
+		_, _ = s.db.ExecContext(ctx, `DELETE FROM uploads WHERE id = ?`, u.ID)
+		return nil, false, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+
+	bookID := newID("b", 16)
+	coverSource := "none"
+	coverRel := ""
+	if len(parsed.CoverJPEG) > 0 {
+		csum := sha256.Sum256(parsed.CoverJPEG)
+		coverRel = fmt.Sprintf("%s_%s.jpg", bookID, hex.EncodeToString(csum[:4]))
+		if err := writeAtomic(filepath.Join(s.dataDir, "derived", coverRel), parsed.CoverJPEG, 0o600); err == nil {
+			coverSource = "embedded"
+		} else {
+			coverRel = ""
+		}
+	}
+
+	palJSON, _ := json.Marshal(parsed.CoverPalette)
+	tocJSON := "[]"
+	if len(parsed.TOC) > 0 {
+		if b, err := json.Marshal(parsed.TOC); err == nil {
+			tocJSON = string(b)
+		}
+	}
+
+	now := nowUTC()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	defer tx.Rollback()
+
+	var seriesArg, pubArg, dateArg, langArg, coverPathArg any
+	if parsed.Series != "" {
+		seriesArg = parsed.Series
+	}
+	var seriesIdxArg any
+	if parsed.SeriesIndex != nil {
+		seriesIdxArg = *parsed.SeriesIndex
+	}
+	if parsed.Publisher != "" {
+		pubArg = parsed.Publisher
+	}
+	if parsed.PublishedDate != "" {
+		dateArg = parsed.PublishedDate
+	}
+	if parsed.Language != "" {
+		langArg = parsed.Language
+	}
+	if coverRel != "" {
+		coverPathArg = coverRel
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO books (
+			id, sha256, format, original_filename, file_size,
+			title, author, series, series_index, publisher, published_date, language,
+			description, shelf_status, cover_source, cover_path, cover_palette,
+			page_count, word_count, toc_json, index_status, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unread', ?, ?, ?, ?, ?, ?, 'ready', ?, ?)
+	`,
+		bookID, u.SHA256, u.Format, u.Filename, u.TotalSize,
+		parsed.Title, parsed.Author, seriesArg, seriesIdxArg, pubArg, dateArg, langArg,
+		parsed.Description, coverSource, coverPathArg, string(palJSON),
+		parsed.PageCount, parsed.WordCount, tocJSON, now, now,
+	); err != nil {
+		return nil, false, err
+	}
+
+	if len(parsed.Tags) > 0 {
+		if err := replaceBookTagsTx(ctx, tx, bookID, parsed.Tags); err != nil {
+			return nil, false, err
+		}
+	}
+
+	if len(parsed.Chapters) > 0 {
+		chStmt, err := tx.PrepareContext(ctx, `INSERT INTO book_chapters (book_id, chapter_index, title, content) VALUES (?, ?, ?, ?)`)
+		if err != nil {
+			return nil, false, err
+		}
+		ftsStmt, err := tx.PrepareContext(ctx, `INSERT INTO book_fts (book_id, chapter_index, title, content) VALUES (?, ?, ?, ?)`)
+		if err != nil {
+			chStmt.Close()
+			return nil, false, err
+		}
+		for _, ch := range parsed.Chapters {
+			if _, err := chStmt.ExecContext(ctx, bookID, ch.Index, ch.Title, ch.Content); err != nil {
+				chStmt.Close()
+				ftsStmt.Close()
+				return nil, false, err
+			}
+			if _, err := ftsStmt.ExecContext(ctx, bookID, ch.Index, ch.Title, ch.Content); err != nil {
+				chStmt.Close()
+				ftsStmt.Close()
+				return nil, false, err
+			}
+		}
+		chStmt.Close()
+		ftsStmt.Close()
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM uploads WHERE id = ?`, u.ID); err != nil {
+		return nil, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, err
+	}
+
+	bk, err := s.GetBook(ctx, bookID)
+	return bk, false, err
+}
+
+func (s *Store) CancelUpload(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM uploads WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	_ = os.Remove(s.uploadPartPath(id))
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func hashFile(path string) (int64, string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return 0, "", err
+	}
+	return n, hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func writeAtomic(dst string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(dst)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, mode); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		return err
+	}
+	ok = true
+	return nil
+}
