@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, BookOpen, Bookmark as BookmarkIcon, Check, Download, Edit3, ImagePlus, Layers, Trash2 } from 'lucide-react';
 import { Book, Bookmark, ReadingLocation, ShelfStatus, TocItem } from '../types';
 import { BookCover } from '../components/BookCover';
@@ -54,6 +54,8 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
 }) => {
   const [draft, setDraft] = useState<MetadataDraft | null>(null);
   const coverInputRef = useRef<HTMLInputElement | null>(null);
+  const seriesListRef = useRef<HTMLDivElement | null>(null);
+  const activeSeriesItemRef = useRef<HTMLButtonElement | null>(null);
   useEscapeHandler(() => {
     setDraft(null);
   }, draft !== null, 40);
@@ -134,6 +136,19 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
   useEffect(() => {
     setDraft(null);
   }, [book.id]);
+
+  useLayoutEffect(() => {
+    const list = seriesListRef.current;
+    const activeEl = activeSeriesItemRef.current;
+    if (!list || !activeEl) return;
+    const listRect = list.getBoundingClientRect();
+    const itemRect = activeEl.getBoundingClientRect();
+    if (listRect.width <= 0) return;
+    const targetLeft =
+      list.scrollLeft + (itemRect.left - listRect.left) - (listRect.width - itemRect.width) / 2;
+    const maxScroll = Math.max(0, list.scrollWidth - list.clientWidth);
+    list.scrollLeft = Math.max(0, Math.min(maxScroll, targetLeft));
+  }, [book.id, book.series, book.seriesIndex, seriesPeers.length]);
 
   const handleEdit = () => {
     setDraft({
@@ -362,15 +377,17 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
               查看系列合集 →
             </button>
           </div>
-          <div className="detail-series-list">
+          <div ref={seriesListRef} className="detail-series-list">
             {seriesPeers.map((peer) => {
               const isCurrent = peer.id === book.id;
               const idxLabel = formatSeriesIndex(peer.seriesIndex);
               return (
                 <button
                   key={peer.id}
+                  ref={isCurrent ? activeSeriesItemRef : undefined}
                   type="button"
                   className={`detail-series-item ${isCurrent ? 'active' : ''}`}
+                  aria-current={isCurrent ? 'true' : undefined}
                   onClick={() => {
                     if (!isCurrent) onOpenBook(peer.id);
                   }}
