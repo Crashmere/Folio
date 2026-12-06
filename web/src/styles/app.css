@@ -217,6 +217,10 @@ button {
   background: var(--ui-bg);
 }
 
+.app-shell img {
+  -webkit-user-drag: none;
+}
+
 .sidebar {
   width: 224px;
   flex-shrink: 0;

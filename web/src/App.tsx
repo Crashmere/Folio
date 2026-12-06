@@ -186,6 +186,7 @@ export const App: React.FC = () => {
   const nextImportId = useRef(0);
   const dragDepth = useRef(0);
   const dragIdleTimer = useRef<number | undefined>(undefined);
+  const internalDragRef = useRef(false);
 
   // Debounced progress persistence
   const progressTimerRef = useRef<number | null>(null);
@@ -251,6 +252,31 @@ export const App: React.FC = () => {
     window.clearTimeout(dragIdleTimer.current);
     dragIdleTimer.current = window.setTimeout(hideDropOverlay, 1000);
   };
+
+  const isExternalFileDrag = (dt: DataTransfer | null): boolean => {
+    if (!dt || internalDragRef.current) return false;
+    const types = Array.from(dt.types);
+    if (!types.includes('Files')) return false;
+    if (types.includes('text/html') || types.includes('text/uri-list')) return false;
+    return true;
+  };
+
+  // Track drags initiated inside the page so dragging covers/links/text never triggers file import
+  useEffect(() => {
+    const onDragStart = () => {
+      internalDragRef.current = true;
+      hideDropOverlay();
+    };
+    const onDragEnd = () => {
+      internalDragRef.current = false;
+    };
+    window.addEventListener('dragstart', onDragStart, true);
+    window.addEventListener('dragend', onDragEnd, true);
+    return () => {
+      window.removeEventListener('dragstart', onDragStart, true);
+      window.removeEventListener('dragend', onDragEnd, true);
+    };
+  }, []);
 
   // Global keyboard policy: block ordinary Tab / Shift+Tab focus traversal
   useEffect(() => {
@@ -687,12 +713,12 @@ export const App: React.FC = () => {
     <div
       className="app-shell"
       onDragEnter={(e) => {
-        if (readerBook || !e.dataTransfer.types.includes('Files')) return;
+        if (readerBook || !isExternalFileDrag(e.dataTransfer)) return;
         dragDepth.current += 1;
         showDropOverlay();
       }}
       onDragOver={(e) => {
-        if (!e.dataTransfer.types.includes('Files')) return;
+        if (!isExternalFileDrag(e.dataTransfer)) return;
         e.preventDefault();
         e.dataTransfer.dropEffect = readerBook ? 'none' : 'copy';
         if (!readerBook) showDropOverlay();
@@ -702,8 +728,11 @@ export const App: React.FC = () => {
         if (!dragDepth.current) hideDropOverlay();
       }}
       onDrop={(e) => {
-        const { files, types } = e.dataTransfer;
-        if (!files.length && !types.includes('Files')) return;
+        if (!isExternalFileDrag(e.dataTransfer)) {
+          hideDropOverlay();
+          return;
+        }
+        const { files } = e.dataTransfer;
         e.preventDefault();
         hideDropOverlay();
         if (!readerBook && files.length) importFiles(files);
