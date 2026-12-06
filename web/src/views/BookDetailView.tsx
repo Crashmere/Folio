@@ -1,5 +1,19 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, BookOpen, Bookmark as BookmarkIcon, Check, Download, Edit3, ImagePlus, Layers, Trash2 } from 'lucide-react';
+import {
+  ArrowLeft,
+  ArrowUp,
+  BookOpen,
+  Bookmark as BookmarkIcon,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Crosshair,
+  Download,
+  Edit3,
+  ImagePlus,
+  Layers,
+  Trash2,
+} from 'lucide-react';
 import { Book, Bookmark, ReadingLocation, ShelfStatus, TocItem } from '../types';
 import { BookCover } from '../components/BookCover';
 import { getBookDownloadUrl } from '../api';
@@ -39,6 +53,8 @@ interface MetadataDraft {
   tags: string;
 }
 
+const TOC_BUCKET_SIZE = 100;
+
 export const BookDetailView: React.FC<BookDetailViewProps> = ({
   book,
   allBooks,
@@ -56,6 +72,9 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
   const coverInputRef = useRef<HTMLInputElement | null>(null);
   const seriesListRef = useRef<HTMLDivElement | null>(null);
   const activeSeriesItemRef = useRef<HTMLButtonElement | null>(null);
+  const detailSectionRef = useRef<HTMLElement | null>(null);
+  const activeTocItemRef = useRef<HTMLButtonElement | null>(null);
+  const locateTimerRef = useRef<number | null>(null);
   useEscapeHandler(() => {
     setDraft(null);
   }, draft !== null, 40);
@@ -83,7 +102,10 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
     return best >= 0 ? best : 0;
   }, [tocItems, book.currentChapterIndex]);
 
-  const [tocBucket, setTocBucket] = useState(() => Math.max(0, Math.floor(Math.max(0, activeTocPos) / 100)));
+  const [tocBucket, setTocBucket] = useState(() => Math.max(0, Math.floor(Math.max(0, activeTocPos) / TOC_BUCKET_SIZE)));
+  const [pendingLocateActive, setPendingLocateActive] = useState(false);
+  const [locatingActive, setLocatingActive] = useState(false);
+  const [locatePulseSeq, setLocatePulseSeq] = useState(0);
 
   useEffect(() => {
     const cached = getCachedBookToc(book);
@@ -122,16 +144,73 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
   }, [book.id, book.sha256, book.epubUrl, book.localFile, book.format, book.chapters, book.toc]);
 
   useEffect(() => {
-    setTocBucket(Math.max(0, Math.floor(Math.max(0, activeTocPos) / 100)));
+    setTocBucket(Math.max(0, Math.floor(Math.max(0, activeTocPos) / TOC_BUCKET_SIZE)));
   }, [book.id, tocItems.length]);
 
   const hasNestedToc = useMemo(() => tocItems.some((item) => (item.depth ?? 0) > 0), [tocItems]);
-  const bucketCount = Math.ceil(tocItems.length / 100);
+  const hasActiveToc = activeTocPos >= 0 && book.progressPercent > 0;
+  const bucketCount = Math.ceil(tocItems.length / TOC_BUCKET_SIZE);
   const safeBucket = Math.max(0, Math.min(Math.max(0, bucketCount - 1), tocBucket));
   const visibleChapters =
-    tocItems.length > 100
-      ? tocItems.slice(safeBucket * 100, (safeBucket + 1) * 100)
+    tocItems.length > TOC_BUCKET_SIZE
+      ? tocItems.slice(safeBucket * TOC_BUCKET_SIZE, (safeBucket + 1) * TOC_BUCKET_SIZE)
       : tocItems;
+
+  useEffect(
+    () => () => {
+      if (locateTimerRef.current) window.clearTimeout(locateTimerRef.current);
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!pendingLocateActive || activeTab !== 'toc') return;
+    const targetBucket = Math.floor(Math.max(0, activeTocPos) / TOC_BUCKET_SIZE);
+    if (tocItems.length > TOC_BUCKET_SIZE && safeBucket !== targetBucket) return;
+    const el = activeTocItemRef.current;
+    setPendingLocateActive(false);
+    if (!el) return;
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setLocatingActive(true);
+    setLocatePulseSeq((n) => n + 1);
+    if (locateTimerRef.current) window.clearTimeout(locateTimerRef.current);
+    locateTimerRef.current = window.setTimeout(() => {
+      setLocatingActive(false);
+      locateTimerRef.current = null;
+    }, 1400);
+  }, [pendingLocateActive, activeTab, activeTocPos, safeBucket, tocItems.length]);
+
+  const scrollToDetailSectionTop = () => {
+    const section = detailSectionRef.current;
+    if (!section) return;
+    const topbarHeight =
+      parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--topbar-height')) || 60;
+    const rect = section.getBoundingClientRect();
+    if (rect.top < topbarHeight) {
+      const targetY = Math.max(0, window.scrollY + rect.top - topbarHeight);
+      window.scrollTo({ top: targetY, behavior: 'smooth' });
+    }
+  };
+
+  const handleSelectTab = (tab: 'toc' | 'bookmarks' | 'file') => {
+    setActiveTab(tab);
+    scrollToDetailSectionTop();
+  };
+
+  const handleChangeTocBucket = (nextBucket: number) => {
+    const clamped = Math.max(0, Math.min(Math.max(0, bucketCount - 1), nextBucket));
+    setTocBucket(clamped);
+    scrollToDetailSectionTop();
+  };
+
+  const handleLocateCurrentToc = () => {
+    if (!hasActiveToc) return;
+    const targetBucket = Math.floor(activeTocPos / TOC_BUCKET_SIZE);
+    if (targetBucket !== safeBucket) {
+      setTocBucket(targetBucket);
+    }
+    setPendingLocateActive(true);
+  };
 
   useEffect(() => {
     setDraft(null);
@@ -417,151 +496,204 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
       )}
 
       {/* Bottom Tabs: TOC / Bookmarks / File Info */}
-      <div className="segmented" style={{ marginBottom: 16 }}>
-        <button className={activeTab === 'toc' ? 'active' : ''} onClick={() => setActiveTab('toc')}>
-          目录大纲{tocItems.length > 0 ? ` (${tocItems.length})` : ''}
-        </button>
-        <button className={activeTab === 'bookmarks' ? 'active' : ''} onClick={() => setActiveTab('bookmarks')}>
-          书签 ({bookmarks.length})
-        </button>
-        <button className={activeTab === 'file' ? 'active' : ''} onClick={() => setActiveTab('file')}>
-          原件与索引信息
-        </button>
-      </div>
+      <section ref={detailSectionRef} className="detail-bottom-section">
+        <div className="detail-tabs-bar">
+          <div className="segmented">
+            <button className={activeTab === 'toc' ? 'active' : ''} onClick={() => handleSelectTab('toc')}>
+              目录大纲{tocItems.length > 0 ? ` (${tocItems.length})` : ''}
+            </button>
+            <button className={activeTab === 'bookmarks' ? 'active' : ''} onClick={() => handleSelectTab('bookmarks')}>
+              书签 ({bookmarks.length})
+            </button>
+            <button className={activeTab === 'file' ? 'active' : ''} onClick={() => handleSelectTab('file')}>
+              原件与索引信息
+            </button>
+          </div>
 
-      <div
-        style={{
-          background: 'var(--ui-surface)',
-          border: '1px solid var(--ui-border)',
-          borderRadius: 12,
-          padding: 16,
-        }}
-      >
-        {activeTab === 'toc' && (
-          <div>
-            {tocLoading && (
-              <div style={{ color: 'var(--ui-text-secondary)', fontSize: 13 }}>正在解析目录大纲...</div>
-            )}
-            {!tocLoading && tocItems.length === 0 && (
-              <div style={{ color: 'var(--ui-text-secondary)', fontSize: 13 }}>
-                {tocError ? '目录解析失败，可在阅读器中查看。' : '本书暂无可解析的目录大纲。'}
-              </div>
-            )}
-            {tocItems.length > 100 && (
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center', marginBottom: 12 }}>
-                <select
-                  value={safeBucket}
-                  onChange={(e) => setTocBucket(Number(e.target.value))}
-                  style={{
-                    padding: '5px 10px',
-                    borderRadius: 8,
-                    border: '1px solid var(--ui-border)',
-                    background: 'var(--ui-surface)',
-                    fontSize: 13,
-                  }}
+          {activeTab === 'toc' && !tocLoading && tocItems.length > 0 && (
+            <div className="detail-toc-controls">
+              {tocItems.length > TOC_BUCKET_SIZE && (
+                <div className="detail-toc-pager">
+                  <button
+                    type="button"
+                    className="icon-btn detail-toc-pager-btn"
+                    disabled={safeBucket <= 0}
+                    onClick={() => handleChangeTocBucket(safeBucket - 1)}
+                    title="上一组目录"
+                    aria-label="上一组目录"
+                  >
+                    <ChevronLeft size={15} />
+                  </button>
+                  <select
+                    className="detail-toc-select"
+                    value={safeBucket}
+                    onChange={(e) => handleChangeTocBucket(Number(e.target.value))}
+                    aria-label="选择目录区间"
+                  >
+                    {Array.from({ length: bucketCount }, (_, i) => {
+                      const start = i * TOC_BUCKET_SIZE + 1;
+                      const end = Math.min(tocItems.length, (i + 1) * TOC_BUCKET_SIZE);
+                      return (
+                        <option key={i} value={i}>
+                          第 {start} – {end} 项
+                        </option>
+                      );
+                    })}
+                  </select>
+                  <button
+                    type="button"
+                    className="icon-btn detail-toc-pager-btn"
+                    disabled={safeBucket >= bucketCount - 1}
+                    onClick={() => handleChangeTocBucket(safeBucket + 1)}
+                    title="下一组目录"
+                    aria-label="下一组目录"
+                  >
+                    <ChevronRight size={15} />
+                  </button>
+                </div>
+              )}
+              {hasActiveToc && (
+                <button
+                  type="button"
+                  className="btn btn-secondary detail-toc-locate-btn"
+                  onClick={handleLocateCurrentToc}
                 >
-                  {Array.from({ length: bucketCount }, (_, i) => {
-                    const start = i * 100 + 1;
-                    const end = Math.min(tocItems.length, (i + 1) * 100);
+                  <Crosshair size={14} /> 定位当前位置
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className={`detail-tab-panel ${activeTab === 'toc' ? 'is-toc' : ''}`}>
+          {activeTab === 'toc' && (
+            <div>
+              {tocLoading && (
+                <div className="detail-toc-empty">正在解析目录大纲...</div>
+              )}
+              {!tocLoading && tocItems.length === 0 && (
+                <div className="detail-toc-empty">
+                  {tocError ? '目录解析失败，可在阅读器中查看。' : '本书暂无可解析的目录大纲。'}
+                </div>
+              )}
+              {visibleChapters.length > 0 && (
+                <div className="detail-toc-list">
+                  {visibleChapters.map((ch, idx) => {
+                    const globalPos = (tocItems.length > TOC_BUCKET_SIZE ? safeBucket * TOC_BUCKET_SIZE : 0) + idx;
+                    const isActive = globalPos === activeTocPos && book.progressPercent > 0;
+                    const depth = Math.min(3, ch.depth ?? 0);
                     return (
-                      <option key={i} value={i}>
-                        第 {start} – {end} 项
-                      </option>
+                      <button
+                        key={`${ch.index}-${ch.href ?? globalPos}`}
+                        ref={isActive ? activeTocItemRef : undefined}
+                        type="button"
+                        className={`detail-toc-item depth-${depth} ${isActive ? 'active' : ''} ${hasNestedToc && depth === 0 ? 'is-section-head' : ''} ${isActive && locatingActive ? 'is-locating' : ''}`}
+                        style={{ '--toc-depth': depth } as React.CSSProperties}
+                        aria-current={isActive ? 'location' : undefined}
+                        onClick={() => onOpenReader({ chapterIndex: ch.index, href: ch.href })}
+                      >
+                        <span className="detail-toc-title">{ch.title}</span>
+                        {isActive ? (
+                          <span key={`badge-${locatePulseSeq}`} className="detail-toc-badge">
+                            当前阅读
+                          </span>
+                        ) : (
+                          <span className="detail-toc-hint">点击跳转</span>
+                        )}
+                      </button>
                     );
                   })}
-                </select>
-                {activeTocPos >= 0 && (
-                  <button
-                    className="btn btn-secondary"
-                    onClick={() => setTocBucket(Math.floor(activeTocPos / 100))}
-                  >
-                    定位当前阅读位置
-                  </button>
-                )}
-              </div>
-            )}
-            {visibleChapters.length > 0 && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 2, maxHeight: 440, overflowY: 'auto' }}>
-                {visibleChapters.map((ch, idx) => {
-                  const globalPos = (tocItems.length > 100 ? safeBucket * 100 : 0) + idx;
-                  const isActive = globalPos === activeTocPos && book.progressPercent > 0;
-                  const depth = Math.min(3, ch.depth ?? 0);
-                  return (
+                </div>
+              )}
+              {tocItems.length > TOC_BUCKET_SIZE && (
+                <div className="detail-toc-footer">
+                  <span className="detail-toc-footer-meta">
+                    第 {safeBucket * TOC_BUCKET_SIZE + 1} – {Math.min(tocItems.length, (safeBucket + 1) * TOC_BUCKET_SIZE)} 项，共 {tocItems.length.toLocaleString()} 项
+                  </span>
+                  <div className="detail-toc-footer-actions">
                     <button
-                      key={`${ch.index}-${ch.href ?? globalPos}`}
-                      className={`nav-item ${isActive ? 'active' : ''}`}
-                      style={{
-                        paddingLeft: 10 + depth * 18,
-                        fontWeight: isActive ? 600 : hasNestedToc && depth === 0 ? 500 : 400,
-                      }}
-                      onClick={() => onOpenReader({ chapterIndex: ch.index, href: ch.href })}
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={safeBucket <= 0}
+                      onClick={() => handleChangeTocBucket(safeBucket - 1)}
                     >
-                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {ch.title}
-                      </span>
-                      <span style={{ fontSize: 12, color: 'var(--ui-text-secondary)', flexShrink: 0 }}>
-                        点击跳转
-                      </span>
+                      <ChevronLeft size={14} /> 上一组
                     </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        )}
-
-        {activeTab === 'bookmarks' && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {bookmarks.length === 0 ? (
-              <div style={{ color: 'var(--ui-text-secondary)', fontSize: 13 }}>暂无书签，可在阅读器内点击书签图标添加。</div>
-            ) : (
-              bookmarks.map((bm) => (
-                <button
-                  key={bm.id}
-                  style={{
-                    textAlign: 'left',
-                    padding: 12,
-                    borderRadius: 8,
-                    border: '1px solid var(--ui-border)',
-                  }}
-                  onClick={() => onOpenReader({ chapterIndex: bm.chapterIndex, sectionPage: bm.sectionPage, cfi: bm.cfi })}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: 'var(--ui-accent)', marginBottom: 4 }}>
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                      <BookmarkIcon size={12} /> {bm.chapterTitle}
-                    </span>
-                    <span>{bm.percent}%</span>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={safeBucket >= bucketCount - 1}
+                      onClick={() => handleChangeTocBucket(safeBucket + 1)}
+                    >
+                      下一组 <ChevronRight size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={scrollToDetailSectionTop}
+                      title="回到目录顶部"
+                    >
+                      <ArrowUp size={14} /> 回到顶部
+                    </button>
                   </div>
-                  <div style={{ fontSize: 13, lineHeight: 1.5 }}>{bm.excerpt}</div>
-                </button>
-              ))
-            )}
-          </div>
-        )}
-
-        {activeTab === 'file' && (
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 14, fontSize: 13 }}>
-            <div>
-              <div style={{ color: 'var(--ui-text-secondary)', fontSize: 12 }}>原始文件名</div>
-              <div style={{ fontWeight: 500, marginTop: 2 }}>{book.originalFilename}</div>
+                </div>
+              )}
             </div>
-            <div>
-              <div style={{ color: 'var(--ui-text-secondary)', fontSize: 12 }}>体量 / 目录</div>
-              <div style={{ fontWeight: 500, marginTop: 2 }}>
-                {formatWordCount(book.wordCount)} · {tocItems.length > 0 ? `${tocItems.length.toLocaleString()} 项` : '—'} · {formatBytes(book.fileSizeBytes)}
+          )}
+
+          {activeTab === 'bookmarks' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              {bookmarks.length === 0 ? (
+                <div style={{ color: 'var(--ui-text-secondary)', fontSize: 13 }}>暂无书签，可在阅读器内点击书签图标添加。</div>
+              ) : (
+                bookmarks.map((bm) => (
+                  <button
+                    key={bm.id}
+                    style={{
+                      textAlign: 'left',
+                      padding: 12,
+                      borderRadius: 8,
+                      border: '1px solid var(--ui-border)',
+                    }}
+                    onClick={() => onOpenReader({ chapterIndex: bm.chapterIndex, sectionPage: bm.sectionPage, cfi: bm.cfi })}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: 'var(--ui-accent)', marginBottom: 4 }}>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                        <BookmarkIcon size={12} /> {bm.chapterTitle}
+                      </span>
+                      <span>{bm.percent}%</span>
+                    </div>
+                    <div style={{ fontSize: 13, lineHeight: 1.5 }}>{bm.excerpt}</div>
+                  </button>
+                ))
+              )}
+            </div>
+          )}
+
+          {activeTab === 'file' && (
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 14, fontSize: 13 }}>
+              <div>
+                <div style={{ color: 'var(--ui-text-secondary)', fontSize: 12 }}>原始文件名</div>
+                <div style={{ fontWeight: 500, marginTop: 2 }}>{book.originalFilename}</div>
+              </div>
+              <div>
+                <div style={{ color: 'var(--ui-text-secondary)', fontSize: 12 }}>体量 / 目录</div>
+                <div style={{ fontWeight: 500, marginTop: 2 }}>
+                  {formatWordCount(book.wordCount)} · {tocItems.length > 0 ? `${tocItems.length.toLocaleString()} 项` : '—'} · {formatBytes(book.fileSizeBytes)}
+                </div>
+              </div>
+              <div>
+                <div style={{ color: 'var(--ui-text-secondary)', fontSize: 12 }}>累计阅读时长</div>
+                <div style={{ fontWeight: 500, marginTop: 2 }}>{book.readingSeconds > 0 ? formatDuration(book.readingSeconds) : '尚未开始'}</div>
+              </div>
+              <div>
+                <div style={{ color: 'var(--ui-text-secondary)', fontSize: 12 }}>SHA-256 指纹</div>
+                <div style={{ fontFamily: 'monospace', fontSize: 12, wordBreak: 'break-all', marginTop: 2 }}>{book.sha256}</div>
               </div>
             </div>
-            <div>
-              <div style={{ color: 'var(--ui-text-secondary)', fontSize: 12 }}>累计阅读时长</div>
-              <div style={{ fontWeight: 500, marginTop: 2 }}>{book.readingSeconds > 0 ? formatDuration(book.readingSeconds) : '尚未开始'}</div>
-            </div>
-            <div>
-              <div style={{ color: 'var(--ui-text-secondary)', fontSize: 12 }}>SHA-256 指纹</div>
-              <div style={{ fontFamily: 'monospace', fontSize: 12, wordBreak: 'break-all', marginTop: 2 }}>{book.sha256}</div>
-            </div>
-          </div>
-        )}
-      </div>
+          )}
+        </div>
+      </section>
     </div>
   );
 };
