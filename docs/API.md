@@ -21,7 +21,7 @@
 
 | 方法与路径 | 职责 | 关键行为 |
 | --- | --- | --- |
-| `GET \| HEAD /folio/api/books/{id}/file` | 流式读取原件 | 供 `foliate-js` / 浏览器 PDF 加载；完整支持 `Range`、`ETag` 与 `Content-Length` |
+| `GET \| HEAD /folio/api/books/{id}/file` | 流式读取原件 | 供 `foliate-js` / 浏览器 PDF 加载；完整支持 `Range`、`ETag` 与 `Content-Length`；附带匹配 `?v=<sha前缀>` 时返回不可变缓存，无版本参数时返回 `private, no-cache` |
 | `GET /folio/api/books/{id}/download` | 下载原件 | 附带原始文件名与 `Content-Disposition: attachment`，返回未改写字节 |
 | `GET /folio/api/books/{id}/cover` | 读取封面 | 返回归一化后的 JPEG 封面缩略图 |
 | `GET /folio/api/books/{id}/chapters` | 读取全部章节 | 返回 TXT/MD 解析后的全部章节标题与分段正文 |
@@ -49,5 +49,5 @@
 | `GET /folio/api/uploads` | 查询未完成上传 | 返回服务端持久偏移 `uploadedOffset` |
 | `POST /folio/api/uploads` | 初始化上传 | 校验完整 `sha256`、`filename` 与 `totalSize`；若书库已存在同字节原件直接返回既有书籍 |
 | `PATCH /folio/api/uploads/{id}` | 上传分片 | 单片上限 32 MiB，落盘 `fsync` 后返回最新权威偏移 |
-| `POST /folio/api/uploads/{id}/complete` | 提交入库 | 校验总大小与服务端 SHA-256，移入 `originals/` 并完成元数据、封面与章节索引构建 |
+| `POST /folio/api/uploads/{id}/complete` | 提交入库 / 原地替换 | 校验总大小与服务端 SHA-256，移入 `originals/` 并完成元数据、封面与章节/FTS5 索引构建；可选 JSON 请求体传入 `replaceBookId`、`preserveCustomCover`、`preserveTags` 以原地升级既有书籍原件（保留 `book_id`、书架状态、阅读进度、书签、划线与阅读时长统计，并清理无其他引用的旧原件与旧封面） |
 | `DELETE /folio/api/uploads/{id}` | 丢弃未完成上传 | 清理暂存分片与上传记录，不影响已入库原件 |

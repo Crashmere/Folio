@@ -113,7 +113,7 @@
     {"method": "GET", "path": "/folio/api/uploads", "description": "读取可断点续传的未完成上传会话"},
     {"method": "POST", "path": "/folio/api/uploads", "description": "初始化电子书上传并执行 SHA-256 秒传去重检查"},
     {"method": "PATCH", "path": "/folio/api/uploads/{id}", "description": "写入最多 32 MiB 原始分段，持久落盘后返回确认偏移"},
-    {"method": "POST", "path": "/folio/api/uploads/{id}/complete", "description": "校验完整 SHA-256、提取元数据与封面、构建全文索引并入库"},
+    {"method": "POST", "path": "/folio/api/uploads/{id}/complete", "description": "校验完整 SHA-256、提取元数据与封面、构建全文索引并入库（可选传入 replaceBookId 原地升级既有书籍原件）"},
     {"method": "DELETE", "path": "/folio/api/uploads/{id}", "description": "取消未完成上传会话并清理暂存"}
   ]
 }

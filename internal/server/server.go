@@ -524,7 +524,12 @@ func (s *Server) bookFile(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", contentTypeForFormat(format))
 	w.Header().Set("ETag", `"`+sha+`"`)
-	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	v := r.URL.Query().Get("v")
+	if v != "" && (v == sha || (len(sha) >= 12 && v == sha[:12])) {
+		w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	} else {
+		w.Header().Set("Cache-Control", "private, no-cache")
+	}
 	http.ServeContent(w, r, origName, info.ModTime(), f)
 }
 
@@ -786,12 +791,18 @@ func (s *Server) appendUpload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) completeUpload(w http.ResponseWriter, r *http.Request) {
-	bk, dup, err := s.store.CompleteUpload(r.Context(), r.PathValue("id"))
+	var opts store.CompleteUploadOptions
+	if err := decodeJSON(w, r, &opts, true); err != nil {
+		apiError(w, err)
+		return
+	}
+	bk, dup, err := s.store.CompleteUploadWithOptions(r.Context(), r.PathValue("id"), opts)
 	if err != nil {
 		apiError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"book": bk, "duplicate": dup})
+	replaced := strings.TrimSpace(opts.ReplaceBookID) != "" && !dup
+	writeJSON(w, http.StatusOK, map[string]any{"book": bk, "duplicate": dup, "replaced": replaced})
 }
 
 func (s *Server) cancelUpload(w http.ResponseWriter, r *http.Request) {

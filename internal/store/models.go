@@ -102,6 +102,12 @@ type Upload struct {
 	UpdatedAt      string `json:"updatedAt"`
 }
 
+type CompleteUploadOptions struct {
+	ReplaceBookID       string `json:"replaceBookId"`
+	PreserveCustomCover bool   `json:"preserveCustomCover"`
+	PreserveTags        bool   `json:"preserveTags"`
+}
+
 type SearchMatch struct {
 	ChapterIndex int    `json:"chapterIndex"`
 	ChapterTitle string `json:"chapterTitle"`

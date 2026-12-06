@@ -608,7 +608,14 @@ func (s *Store) scanBookRow(sc rowScanner, tagMap map[string][]string, secMap ma
 		ver := strings.TrimSuffix(coverPath.String, filepath.Ext(coverPath.String))
 		b.CoverURL = fmt.Sprintf("%sapi/books/%s/cover?v=%s", s.prefix, b.ID, ver)
 	}
-	b.EpubURL = fmt.Sprintf("%sapi/books/%s/file", s.prefix, b.ID)
+	if ver := b.SHA256; ver != "" {
+		if len(ver) > 12 {
+			ver = ver[:12]
+		}
+		b.EpubURL = fmt.Sprintf("%sapi/books/%s/file?v=%s", s.prefix, b.ID, ver)
+	} else {
+		b.EpubURL = fmt.Sprintf("%sapi/books/%s/file", s.prefix, b.ID)
+	}
 
 	if err := json.Unmarshal([]byte(paletteJSON), &b.CoverPalette); err != nil || b.CoverPalette[0] == "" {
 		b.CoverPalette = ingest.DefaultPalette(b.Title + "|" + b.Author)
@@ -1712,6 +1719,10 @@ func (s *Store) AppendUpload(ctx context.Context, id string, offset int64, body 
 }
 
 func (s *Store) CompleteUpload(ctx context.Context, id string) (*Book, bool, error) {
+	return s.CompleteUploadWithOptions(ctx, id, CompleteUploadOptions{})
+}
+
+func (s *Store) CompleteUploadWithOptions(ctx context.Context, id string, opts CompleteUploadOptions) (*Book, bool, error) {
 	var u Upload
 	err := s.db.QueryRowContext(ctx, `
 		SELECT id, sha256, filename, format, total_size, uploaded_offset, status, created_at, updated_at
@@ -1739,6 +1750,11 @@ func (s *Store) CompleteUpload(ctx context.Context, id string) (*Book, bool, err
 		return nil, false, fmt.Errorf("%w: file integrity verification failed", ErrInvalid)
 	}
 
+	replaceID := strings.TrimSpace(opts.ReplaceBookID)
+	if replaceID != "" {
+		return s.completeReplaceUpload(ctx, u, partPath, replaceID, opts)
+	}
+
 	// Check concurrent duplicate upload
 	var existingID string
 	if err := s.db.QueryRowContext(ctx, `SELECT id FROM books WHERE sha256 = ?`, u.SHA256).Scan(&existingID); err == nil {
@@ -1753,11 +1769,13 @@ func (s *Store) CompleteUpload(ctx context.Context, id string) (*Book, bool, err
 	if err := os.MkdirAll(filepath.Dir(origDst), 0o700); err != nil {
 		return nil, false, err
 	}
+	createdNewOrig := false
 	if _, err := os.Stat(origDst); err != nil {
 		if err := os.Rename(partPath, origDst); err != nil {
 			return nil, false, err
 		}
 		_ = os.Chmod(origDst, 0o400) // immutable original
+		createdNewOrig = true
 	} else {
 		_ = os.Remove(partPath)
 	}
@@ -1765,7 +1783,9 @@ func (s *Store) CompleteUpload(ctx context.Context, id string) (*Book, bool, err
 	// Parse metadata, cover, TOC, chapters & FTS
 	parsed, err := ingest.ParseBook(origDst, u.Format, u.Filename)
 	if err != nil {
-		_ = os.Remove(origDst)
+		if createdNewOrig {
+			_ = os.Remove(origDst)
+		}
 		_, _ = s.db.ExecContext(ctx, `DELETE FROM uploads WHERE id = ?`, u.ID)
 		return nil, false, fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
@@ -1841,30 +1861,8 @@ func (s *Store) CompleteUpload(ctx context.Context, id string) (*Book, bool, err
 		}
 	}
 
-	if len(parsed.Chapters) > 0 {
-		chStmt, err := tx.PrepareContext(ctx, `INSERT INTO book_chapters (book_id, chapter_index, title, content) VALUES (?, ?, ?, ?)`)
-		if err != nil {
-			return nil, false, err
-		}
-		ftsStmt, err := tx.PrepareContext(ctx, `INSERT INTO book_fts (book_id, chapter_index, title, content) VALUES (?, ?, ?, ?)`)
-		if err != nil {
-			chStmt.Close()
-			return nil, false, err
-		}
-		for _, ch := range parsed.Chapters {
-			if _, err := chStmt.ExecContext(ctx, bookID, ch.Index, ch.Title, ch.Content); err != nil {
-				chStmt.Close()
-				ftsStmt.Close()
-				return nil, false, err
-			}
-			if _, err := ftsStmt.ExecContext(ctx, bookID, ch.Index, ch.Title, ch.Content); err != nil {
-				chStmt.Close()
-				ftsStmt.Close()
-				return nil, false, err
-			}
-		}
-		chStmt.Close()
-		ftsStmt.Close()
+	if err := insertBookChaptersTx(ctx, tx, bookID, parsed.Chapters); err != nil {
+		return nil, false, err
 	}
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM uploads WHERE id = ?`, u.ID); err != nil {
@@ -1876,6 +1874,232 @@ func (s *Store) CompleteUpload(ctx context.Context, id string) (*Book, bool, err
 
 	bk, err := s.GetBook(ctx, bookID)
 	return bk, false, err
+}
+
+func (s *Store) completeReplaceUpload(ctx context.Context, u Upload, partPath, replaceID string, opts CompleteUploadOptions) (*Book, bool, error) {
+	var (
+		oldSHA, oldFormat, oldCoverSource, oldCoverPalette string
+		oldCoverPath, oldTrashedAt                         sql.NullString
+	)
+	err := s.db.QueryRowContext(ctx, `
+		SELECT sha256, format, cover_source, cover_path, cover_palette, trashed_at
+		FROM books WHERE id = ?`, replaceID).
+		Scan(&oldSHA, &oldFormat, &oldCoverSource, &oldCoverPath, &oldCoverPalette, &oldTrashedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, ErrNotFound
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if oldTrashedAt.Valid && oldTrashedAt.String != "" {
+		return nil, false, fmt.Errorf("%w: cannot replace a trashed book", ErrConflict)
+	}
+
+	if oldSHA == u.SHA256 {
+		_ = os.Remove(partPath)
+		_, _ = s.db.ExecContext(ctx, `DELETE FROM uploads WHERE id = ?`, u.ID)
+		bk, err := s.GetBook(ctx, replaceID)
+		return bk, true, err
+	}
+
+	var conflictID string
+	if err := s.db.QueryRowContext(ctx, `SELECT id FROM books WHERE sha256 = ? AND id <> ?`, u.SHA256, replaceID).Scan(&conflictID); err == nil {
+		return nil, false, fmt.Errorf("%w: file already exists in library as %s", ErrConflict, conflictID)
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, false, err
+	}
+
+	// Atomically store the new immutable original under its own SHA-256 path
+	origDst := s.OriginalPath(u.SHA256, u.Format)
+	if err := os.MkdirAll(filepath.Dir(origDst), 0o700); err != nil {
+		return nil, false, err
+	}
+	createdNewOrig := false
+	if _, err := os.Stat(origDst); err != nil {
+		if err := os.Rename(partPath, origDst); err != nil {
+			return nil, false, err
+		}
+		_ = os.Chmod(origDst, 0o400)
+		createdNewOrig = true
+	} else {
+		_ = os.Remove(partPath)
+	}
+
+	parsed, err := ingest.ParseBook(origDst, u.Format, u.Filename)
+	if err != nil {
+		if createdNewOrig {
+			_ = os.Remove(origDst)
+		}
+		_, _ = s.db.ExecContext(ctx, `DELETE FROM uploads WHERE id = ?`, u.ID)
+		return nil, false, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+
+	newCoverSource := "none"
+	newCoverRel := ""
+	wroteNewCover := false
+	palJSON, _ := json.Marshal(parsed.CoverPalette)
+	newPalJSON := string(palJSON)
+
+	hasOldCustomCover := oldCoverSource == "custom" && oldCoverPath.Valid && oldCoverPath.String != ""
+	if opts.PreserveCustomCover && hasOldCustomCover {
+		newCoverSource = "custom"
+		newCoverRel = oldCoverPath.String
+		if oldCoverPalette != "" {
+			newPalJSON = oldCoverPalette
+		}
+	} else if len(parsed.CoverJPEG) > 0 {
+		csum := sha256.Sum256(parsed.CoverJPEG)
+		candidate := fmt.Sprintf("%s_%s.jpg", replaceID, hex.EncodeToString(csum[:4]))
+		if err := writeAtomic(filepath.Join(s.dataDir, "derived", candidate), parsed.CoverJPEG, 0o600); err == nil {
+			newCoverSource = "embedded"
+			newCoverRel = candidate
+			wroteNewCover = candidate != oldCoverPath.String
+		}
+	} else if hasOldCustomCover {
+		newCoverSource = "custom"
+		newCoverRel = oldCoverPath.String
+		if oldCoverPalette != "" {
+			newPalJSON = oldCoverPalette
+		}
+	}
+
+	cleanupNewFiles := func() {
+		if createdNewOrig {
+			_ = os.Remove(origDst)
+		}
+		if wroteNewCover && newCoverRel != "" {
+			if p := s.CoverFilePath(newCoverRel); p != "" {
+				_ = os.Remove(p)
+			}
+		}
+	}
+
+	tocJSON := "[]"
+	if len(parsed.TOC) > 0 {
+		if b, err := json.Marshal(parsed.TOC); err == nil {
+			tocJSON = string(b)
+		}
+	}
+
+	now := nowUTC()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		cleanupNewFiles()
+		return nil, false, err
+	}
+	defer tx.Rollback()
+
+	var seriesArg, pubArg, dateArg, langArg, coverPathArg any
+	if parsed.Series != "" {
+		seriesArg = parsed.Series
+	}
+	var seriesIdxArg any
+	if parsed.SeriesIndex != nil {
+		seriesIdxArg = *parsed.SeriesIndex
+	}
+	if parsed.Publisher != "" {
+		pubArg = parsed.Publisher
+	}
+	if parsed.PublishedDate != "" {
+		dateArg = parsed.PublishedDate
+	}
+	if parsed.Language != "" {
+		langArg = parsed.Language
+	}
+	if newCoverRel != "" {
+		coverPathArg = newCoverRel
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE books SET
+			sha256 = ?, format = ?, original_filename = ?, file_size = ?,
+			title = ?, author = ?, series = ?, series_index = ?, publisher = ?,
+			published_date = ?, language = ?, description = ?,
+			cover_source = ?, cover_path = ?, cover_palette = ?,
+			page_count = ?, word_count = ?, toc_json = ?,
+			index_status = 'ready', index_error = NULL, updated_at = ?
+		WHERE id = ?
+	`,
+		u.SHA256, u.Format, u.Filename, u.TotalSize,
+		parsed.Title, parsed.Author, seriesArg, seriesIdxArg, pubArg,
+		dateArg, langArg, parsed.Description,
+		newCoverSource, coverPathArg, newPalJSON,
+		parsed.PageCount, parsed.WordCount, tocJSON, now, replaceID,
+	); err != nil {
+		cleanupNewFiles()
+		return nil, false, err
+	}
+
+	if !opts.PreserveTags && len(parsed.Tags) > 0 {
+		if err := replaceBookTagsTx(ctx, tx, replaceID, parsed.Tags); err != nil {
+			cleanupNewFiles()
+			return nil, false, err
+		}
+		_, _ = tx.ExecContext(ctx, `DELETE FROM tags WHERE id NOT IN (SELECT DISTINCT tag_id FROM book_tags)`)
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM book_chapters WHERE book_id = ?`, replaceID); err != nil {
+		cleanupNewFiles()
+		return nil, false, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM book_fts WHERE book_id = ?`, replaceID); err != nil {
+		cleanupNewFiles()
+		return nil, false, err
+	}
+	if err := insertBookChaptersTx(ctx, tx, replaceID, parsed.Chapters); err != nil {
+		cleanupNewFiles()
+		return nil, false, err
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM uploads WHERE id = ?`, u.ID); err != nil {
+		cleanupNewFiles()
+		return nil, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		cleanupNewFiles()
+		return nil, false, err
+	}
+
+	// Clean up unreferenced old original and old derived cover after commit
+	if oldSHA != u.SHA256 {
+		var refs int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM books WHERE sha256 = ?`, oldSHA).Scan(&refs); err == nil && refs == 0 {
+			_ = os.Remove(s.OriginalPath(oldSHA, oldFormat))
+		}
+	}
+	if oldCoverPath.Valid && oldCoverPath.String != "" && oldCoverPath.String != newCoverRel {
+		if p := s.CoverFilePath(oldCoverPath.String); p != "" {
+			_ = os.Remove(p)
+		}
+	}
+
+	bk, err := s.GetBook(ctx, replaceID)
+	return bk, false, err
+}
+
+func insertBookChaptersTx(ctx context.Context, tx *sql.Tx, bookID string, chapters []ingest.ChapterData) error {
+	if len(chapters) == 0 {
+		return nil
+	}
+	chStmt, err := tx.PrepareContext(ctx, `INSERT INTO book_chapters (book_id, chapter_index, title, content) VALUES (?, ?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer chStmt.Close()
+	ftsStmt, err := tx.PrepareContext(ctx, `INSERT INTO book_fts (book_id, chapter_index, title, content) VALUES (?, ?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer ftsStmt.Close()
+	for _, ch := range chapters {
+		if _, err := chStmt.ExecContext(ctx, bookID, ch.Index, ch.Title, ch.Content); err != nil {
+			return err
+		}
+		if _, err := ftsStmt.ExecContext(ctx, bookID, ch.Index, ch.Title, ch.Content); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) CancelUpload(ctx context.Context, id string) error {
