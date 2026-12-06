@@ -480,6 +480,9 @@ export class Paginator extends HTMLElement {
     #swipe = null
     #swipeToken = 0
     #suppressRelocate = false
+    #parkedViews = []
+    #windowBlurListener
+    #visibilityChangeListener
     constructor() {
         super()
         this.#root.innerHTML = `<style>
@@ -692,7 +695,7 @@ export class Paginator extends HTMLElement {
             doc.addEventListener('keydown', () => isKeyboardSelecting = true)
             doc.addEventListener('keyup', () => isKeyboardSelecting = false)
             doc.addEventListener('selectionchange', () => {
-                if (this.scrolled) return
+                if (this.scrolled || doc !== this.#view?.document) return
                 const range = this.#lastVisibleRange
                 if (!range) return
                 const sel = doc.getSelection()
@@ -731,6 +734,17 @@ export class Paginator extends HTMLElement {
             this.#background.style.background = getBackground(this.#view.document)
         }
         this.#mediaQuery.addEventListener('change', this.#mediaQueryListener)
+
+        this.#windowBlurListener = () => {
+            if (this.#touchState?.active || (this.#swipe && !this.#swipe.settled))
+                this.#onTouchCancel()
+        }
+        this.#visibilityChangeListener = () => {
+            if (document.hidden && (this.#touchState?.active || (this.#swipe && !this.#swipe.settled)))
+                this.#onTouchCancel()
+        }
+        window.addEventListener('blur', this.#windowBlurListener)
+        document.addEventListener('visibilitychange', this.#visibilityChangeListener)
     }
     attributeChangedCallback(name, oldValue, value) {
         if (oldValue === value) return
@@ -786,10 +800,51 @@ export class Paginator extends HTMLElement {
         if (this.#swipe && !this.#swipe.loadingCrossChapter) return
         this.#scrollToAnchor(this.#anchor)
     }
+    #shouldParkViewForTouch(doc) {
+        return Boolean(
+            doc &&
+            this.#touchState?.active &&
+            this.#touchState.sourceDoc === doc
+        )
+    }
+    #parkView(view, doc) {
+        const rect = this.#container.getBoundingClientRect()
+        Object.assign(view.element.style, {
+            position: 'fixed',
+            left: '0',
+            top: '0',
+            width: `${Math.max(1, Math.round(rect.width))}px`,
+            height: `${Math.max(1, Math.round(rect.height))}px`,
+            padding: '0',
+            margin: '0',
+            opacity: '0',
+            pointerEvents: 'none',
+            overflow: 'hidden',
+            zIndex: '-1',
+        })
+        this.#parkedViews.push({ view, doc })
+    }
+    #flushParkedViews() {
+        if (!this.#parkedViews.length) return
+        const parked = this.#parkedViews
+        this.#parkedViews = []
+        for (const { view, doc } of parked) {
+            view.destroy()
+            view.element.remove()
+            if (doc) this.#styleMap.delete(doc)
+        }
+    }
     #createView() {
         if (this.#view) {
-            this.#view.destroy()
-            this.#view.element.remove()
+            const oldView = this.#view
+            const oldDoc = oldView.document
+            oldView.destroy()
+            if (this.#shouldParkViewForTouch(oldDoc)) {
+                this.#parkView(oldView, oldDoc)
+            } else {
+                oldView.element.remove()
+                if (oldDoc) this.#styleMap.delete(oldDoc)
+            }
         }
         const view = new View({
             container: this,
@@ -1307,11 +1362,60 @@ export class Paginator extends HTMLElement {
             })
         })
     }
+    #findTouchById(touchList, id) {
+        if (!touchList?.length) return null
+        if (id == null) return touchList[0]
+        for (let i = 0; i < touchList.length; i++) {
+            if (touchList[i].identifier === id) return touchList[i]
+        }
+        return null
+    }
     #onTouchStart(e) {
         const touch = e.changedTouches[0]
         if (!touch) return
         const multi = e.touches.length > 1 || (globalThis.visualViewport?.scale ?? 1) > 1
+        if (multi) {
+            const prev = this.#touchState
+            if (prev?.mode === 'apple-swipe') {
+                prev.mode = 'ignore'
+                prev.active = false
+                this.#touchScrolled = false
+                this.swipeEnd(0, 1)
+                this.#flushParkedViews()
+            } else if (prev) {
+                prev.pinched = true
+                prev.mode = 'ignore'
+            }
+            if (!prev) {
+                this.#touchState = {
+                    touchId: touch.identifier,
+                    sourceDoc: e.currentTarget,
+                    active: false,
+                    startX: touch.screenX,
+                    startY: touch.screenY,
+                    x: touch.screenX,
+                    y: touch.screenY,
+                    t: e.timeStamp,
+                    vx: 0,
+                    vy: 0,
+                    pinched: true,
+                    mode: 'ignore',
+                    samples: [],
+                }
+            }
+            return
+        }
+        if (this.#touchState?.mode === 'apple-swipe' && this.#swipe && !this.#swipe.settled) {
+            this.#touchState.mode = 'ignore'
+            this.#touchState.active = false
+            this.#touchScrolled = false
+            this.swipeEnd(0, 1)
+        }
+        this.#flushParkedViews()
         this.#touchState = {
+            touchId: touch.identifier,
+            sourceDoc: e.currentTarget,
+            active: true,
             startX: touch.screenX,
             startY: touch.screenY,
             x: touch.screenX,
@@ -1319,8 +1423,8 @@ export class Paginator extends HTMLElement {
             t: e.timeStamp,
             vx: 0,
             vy: 0,
-            pinched: multi,
-            mode: multi ? 'ignore' : 'pending',
+            pinched: false,
+            mode: 'pending',
             samples: [],
         }
     }
@@ -1332,8 +1436,10 @@ export class Paginator extends HTMLElement {
             state.pinched = zoomed
             if (state.mode === 'apple-swipe') {
                 state.mode = 'ignore'
+                state.active = false
                 this.#touchScrolled = false
                 this.swipeEnd(0, 1)
+                this.#flushParkedViews()
             }
             return
         }
@@ -1341,13 +1447,15 @@ export class Paginator extends HTMLElement {
             state.pinched = true
             if (state.mode === 'apple-swipe') {
                 state.mode = 'ignore'
+                state.active = false
                 this.#touchScrolled = false
                 this.swipeEnd(0, 1)
+                this.#flushParkedViews()
             }
             if (this.#touchScrolled) e.preventDefault()
             return
         }
-        const touch = e.changedTouches[0]
+        const touch = this.#findTouchById(e.changedTouches, state.touchId)
         if (!touch) return
         const x = touch.screenX, y = touch.screenY
         const dx = state.x - x, dy = state.y - y
@@ -1380,6 +1488,9 @@ export class Paginator extends HTMLElement {
                     this.swipeMove(totalDx, 1)
                     return
                 }
+                state.mode = 'ignore'
+                if (e.cancelable) e.preventDefault()
+                return
             }
             state.mode = 'legacy'
         }
@@ -1403,9 +1514,17 @@ export class Paginator extends HTMLElement {
     }
     #onTouchEnd(e) {
         const state = this.#touchState
+        if (state && e) {
+            const endedPrimary = this.#findTouchById(e.changedTouches, state.touchId) != null
+            if (!endedPrimary && e.touches?.length > 0) return
+        }
         const wasScrolled = this.#touchScrolled
         this.#touchScrolled = false
-        if (!state || this.scrolled) return
+        if (state) state.active = false
+        if (!state || this.scrolled) {
+            this.#flushParkedViews()
+            return
+        }
 
         if (state.mode === 'apple-swipe') {
             state.mode = 'ignore'
@@ -1419,9 +1538,11 @@ export class Paginator extends HTMLElement {
                 vx = sumDx / span
             }
             this.swipeEnd(vx, 1)
+            this.#flushParkedViews()
             return
         }
 
+        this.#flushParkedViews()
         if (state.mode !== 'legacy' || !wasScrolled) return
 
         // XXX: Firefox seems to report scale as 1... sometimes...?
@@ -1432,13 +1553,21 @@ export class Paginator extends HTMLElement {
                 this.snap(state.vx, state.vy)
         })
     }
-    #onTouchCancel() {
+    #onTouchCancel(e) {
         const state = this.#touchState
+        if (state && e) {
+            const cancelledPrimary = this.#findTouchById(e.changedTouches, state.touchId) != null
+            if (!cancelledPrimary && e.touches?.length > 0) return
+        }
         this.#touchScrolled = false
+        if (state) state.active = false
         if (state?.mode === 'apple-swipe') {
             state.mode = 'ignore'
             this.swipeEnd(0, 1)
+        } else if (!e && this.#swipe && !this.#swipe.settled) {
+            this.swipeEnd(0, 1)
         }
+        this.#flushParkedViews()
     }
     // allows one to process rects as if they were LTR and horizontal
     #getRectMapper(viewSizeOverride) {
@@ -1670,7 +1799,7 @@ export class Paginator extends HTMLElement {
             await this.scrollToAnchor((typeof anchor === 'function'
                 ? anchor(this.#view.document) : anchor) ?? 0, select)
         }
-        if (hasFocus) this.focusView()
+        if (hasFocus && !this.#swipe?.loadingCrossChapter) this.focusView()
     }
     #canGoToIndex(index) {
         return index >= 0 && index <= this.sections.length - 1
@@ -1689,6 +1818,7 @@ export class Paginator extends HTMLElement {
             return
         }
 
+        this.#flushParkedViews()
         this.#clearScrolledViews(-1)
         if (this.#view) {
             this.#view.destroy()
@@ -1993,6 +2123,7 @@ export class Paginator extends HTMLElement {
         this.#swipeToken++
         this.#swipe = null
         this.#suppressRelocate = false
+        if (this.#touchState?.mode === 'apple-swipe') this.#touchState.mode = 'ignore'
         if (s.mode === 'next' && !s.loadedSection) {
             const originOffset = this.size * (this.#rtl ? -s.originPage : s.originPage)
             this.#lastPaginatedScroll = originOffset
@@ -2036,6 +2167,7 @@ export class Paginator extends HTMLElement {
             const s = this.#swipe
             if (!s.settled) return true
             if (s.commitTarget === 'cancel') {
+                if (s.finishing) return false
                 // Mid-air catch: cancel spring-back and re-attach sheet directly to fingers!
                 if (s.settleRaf) cancelAnimationFrame(s.settleRaf)
                 if (s.settleFallback) clearTimeout(s.settleFallback)
@@ -2087,6 +2219,7 @@ export class Paginator extends HTMLElement {
             dragX: 0,
             mode: null,
             settled: false,
+            finishing: false,
             commitTarget: null,
             settleRaf: 0,
             settleFallback: 0,
@@ -2211,12 +2344,15 @@ export class Paginator extends HTMLElement {
                     this.#suppressRelocate = true
                     s.loadingCrossChapter = true
                     const token = s.token
-                    const promise = this.#goTo({ index: nextIdx, anchor: () => 0 }).then(() => {
+                    const promise = this.#goTo({ index: nextIdx, anchor: () => 0 }).catch(() => {}).then(() => {
                         if (this.#swipe?.token === token) {
                             s.loadingCrossChapter = false
                             if (s.loadedSection) s.loadedSection.ready = true
                             s.underBackdrop?.remove()
                             s.underBackdrop = null
+                            if (s.settled && s.commitTarget === 'next') {
+                                this.#emitPageSync(this.#index, this.page, this.pages)
+                            }
                         }
                     })
                     s.loadedSection = { dir: 1, index: nextIdx, promise, ready: false }
@@ -2286,7 +2422,7 @@ export class Paginator extends HTMLElement {
                     this.#suppressRelocate = true
                     s.loadingCrossChapter = true
                     const token = s.token
-                    const promise = this.#goTo({ index: prevIdx, anchor: () => 1 }).then(() => {
+                    const promise = this.#goTo({ index: prevIdx, anchor: () => 1 }).catch(() => {}).then(() => {
                         if (this.#swipe?.token === token) {
                             s.loadingCrossChapter = false
                             if (s.loadedSection) s.loadedSection.ready = true
@@ -2299,6 +2435,9 @@ export class Paginator extends HTMLElement {
                                 })
                                 s.activeSheet.replaceWith(realPrev)
                                 s.activeSheet = realPrev
+                            }
+                            if (s.settled && s.commitTarget === 'prev') {
+                                this.#emitPageSync(this.#index, this.page, this.pages)
                             }
                         }
                     })
@@ -2429,6 +2568,7 @@ export class Paginator extends HTMLElement {
 
         const finish = async () => {
             if (this.#swipe?.token !== token) return
+            s.finishing = true
             if (s.settleFallback) {
                 clearTimeout(s.settleFallback)
                 s.settleFallback = 0
@@ -2733,6 +2873,7 @@ export class Paginator extends HTMLElement {
     }
     destroy() {
         this.#abortSwipe()
+        this.#flushParkedViews()
         this.#clearAppleTurn()
         if (this.#scrollRaf) cancelAnimationFrame(this.#scrollRaf)
         if (this.#scrollRelocateTimer) clearTimeout(this.#scrollRelocateTimer)
@@ -2748,6 +2889,8 @@ export class Paginator extends HTMLElement {
             this.sections?.[this.#index]?.unload?.()
         }
         this.#mediaQuery.removeEventListener('change', this.#mediaQueryListener)
+        window.removeEventListener('blur', this.#windowBlurListener)
+        document.removeEventListener('visibilitychange', this.#visibilityChangeListener)
     }
 }
 
