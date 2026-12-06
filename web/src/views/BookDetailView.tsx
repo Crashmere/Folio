@@ -535,7 +535,7 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
                       const end = Math.min(tocItems.length, (i + 1) * TOC_BUCKET_SIZE);
                       return (
                         <option key={i} value={i}>
-                          第 {start} – {end} 项
+                          第 {start} – {end} 章
                         </option>
                       );
                     })}
@@ -608,7 +608,7 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
               {tocItems.length > TOC_BUCKET_SIZE && (
                 <div className="detail-toc-footer">
                   <span className="detail-toc-footer-meta">
-                    第 {safeBucket * TOC_BUCKET_SIZE + 1} – {Math.min(tocItems.length, (safeBucket + 1) * TOC_BUCKET_SIZE)} 项，共 {tocItems.length.toLocaleString()} 项
+                    第 {safeBucket * TOC_BUCKET_SIZE + 1} – {Math.min(tocItems.length, (safeBucket + 1) * TOC_BUCKET_SIZE)} 章，共 {tocItems.length.toLocaleString()} 章
                   </span>
                   <div className="detail-toc-footer-actions">
                     <button
@@ -679,7 +679,7 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
               <div>
                 <div style={{ color: 'var(--ui-text-secondary)', fontSize: 12 }}>体量 / 目录</div>
                 <div style={{ fontWeight: 500, marginTop: 2 }}>
-                  {formatWordCount(book.wordCount)} · {tocItems.length > 0 ? `${tocItems.length.toLocaleString()} 项` : '—'} · {formatBytes(book.fileSizeBytes)}
+                  {formatWordCount(book.wordCount)} · {tocItems.length > 0 ? `${tocItems.length.toLocaleString()} 章` : '—'} · {formatBytes(book.fileSizeBytes)}
                 </div>
               </div>
               <div>

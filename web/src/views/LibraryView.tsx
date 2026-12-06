@@ -318,7 +318,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 <div className="book-card-author">{book.author}</div>
                 <LibraryReadingProgress book={book} variant="card" />
               </button>
-              {book.series && (
+              {book.series ? (
                 <button
                   type="button"
                   className="book-card-series"
@@ -328,6 +328,10 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   <Layers size={11} />
                   <span>{formatSeriesBadge(book.series, book.seriesIndex)}</span>
                 </button>
+              ) : (
+                <div className="book-card-series is-placeholder" aria-hidden="true">
+                  <span>{'\u00A0'}</span>
+                </div>
               )}
             </div>
           ))}
