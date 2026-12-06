@@ -62,6 +62,7 @@ export interface Book {
   originalFilename: string;
   fileSizeBytes: number;
   title: string;
+  titlePinyin?: string;
   author: string;
   series?: string;
   seriesIndex?: number;

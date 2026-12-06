@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { Book } from '../types';
 import { BookCover } from '../components/BookCover';
+import { bookMatchesQuery } from '../utils/bookSearch';
 import {
   formatSeriesIndex,
   getNextSeriesIndex,
@@ -268,19 +269,9 @@ export const SeriesView: React.FC<SeriesViewProps> = ({
     pickerModal?.mode === 'create' && Boolean(normalizedPickerName && existingSeriesSet.has(normalizedPickerName));
 
   const pickerCandidateBooks = useMemo(() => {
-    const q = pickerSearch.trim().toLowerCase();
     return activeBooks
-      .filter((b) => {
-        if (pickerModal?.mode === 'add' && normalizeSeriesName(b.series) === pickerModal.seriesName) {
-          return false;
-        }
-        if (!q) return true;
-        return (
-          b.title.toLowerCase().includes(q) ||
-          b.author.toLowerCase().includes(q) ||
-          (b.series ?? '').toLowerCase().includes(q)
-        );
-      })
+      .filter((b) => pickerModal?.mode !== 'add' || normalizeSeriesName(b.series) !== pickerModal.seriesName)
+      .filter(bookMatchesQuery(pickerSearch))
       .sort((a, b) => {
         // Unassigned books first, then alphabetically
         const aHas = a.series ? 1 : 0;
@@ -681,7 +672,7 @@ export const SeriesView: React.FC<SeriesViewProps> = ({
               <input
                 value={pickerSearch}
                 onChange={(e) => setPickerSearch(e.target.value)}
-                placeholder="筛选藏书（书名、作者或已有系列）..."
+                placeholder="筛选：书名（可用拼音）、作者或系列"
               />
             </div>
 

@@ -9,13 +9,15 @@
 | `GET /healthz` | 本地健康检查 | 校验 SQLite 连通性 |
 | `GET /folio/healthz` | 前缀健康检查 | 经认证入口校验服务可用性 |
 | `GET /folio/api/library` | 书库概览 | 返回藏书列表、书签、划线批注、近 7 天阅读统计、年度目标、标签列表、系列汇总、状态统计及今日/本周阅读时长 |
-| `GET /folio/api/books` | 查询书籍 | 支持 `q`（书名/作者/系列）、`status`、`format`、`tag`、`series`、`trashed`、`sort`、`limit`/`offset` |
+| `GET /folio/api/books` | 查询书籍 | `q` 支持书名、作者和系列的文字匹配，以及书名的拼音匹配；另支持 `status`、`format`、`tag`、`series`、`trashed`、`sort`、`limit`/`offset` |
 | `GET /folio/api/books/{id}` | 书籍详情 | 返回完整元数据、标签、目录树 `toc`、最新阅读进度、书签与划线批注 |
 | `PATCH /folio/api/books/{id}` | 更新元数据与状态 | 修改书名、作者、系列、卷号、出版信息、简介、标签、`shelfStatus`，保持原件字节不变 |
 | `POST /folio/api/books/{id}/cover` | 替换封面 | 接收 `multipart/form-data` 图片并规范化缩放为安全 JPEG 存入 `derived/`，置 `cover_source='custom'` 并刷新调色板 |
 | `DELETE /folio/api/books/{id}` | 移入回收站 | 写入 `trashed_at`，保留原件、进度、书签与划线 |
 | `POST /folio/api/books/{id}/restore` | 恢复书籍 | 清空 `trashed_at` |
 | `POST /folio/api/books/purge` | 永久删除 | 明确确认后删除回收站条目，并清理无其他引用的原件与封面派生 |
+
+搜索书名时，可输入全拼、首字母或混合写法（如用 `sanguoyanyi`、`sgyy`、`sanguoyy` 查找《三国演义》），支持从书名中间开始匹配。拼音忽略大小写、空格和分音符 `'`，支持多音字及 `ü` 的 `v`、`u` 写法。藏书列表在书籍对象中提供从当前书名生成的可选字段 `titlePinyin`，供顶部搜索框和系列选书弹窗即时筛选。书籍搜索只读取藏书元数据。
 
 ## 2. 原件流式读取与章节拉取
 

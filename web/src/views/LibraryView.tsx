@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Check, Layers, LayoutGrid, List, RotateCcw, Trash2 } from 'lucide-react';
 import { Book, BookFormat, ShelfStatus } from '../types';
 import { BookCover } from '../components/BookCover';
+import { bookMatchesQuery } from '../utils/bookSearch';
 import { formatBytes, formatDuration, shelfStatusLabel } from '../utils/format';
 import { compareSeriesBooks, formatSeriesBadge, normalizeSeriesName } from '../utils/series';
 import { useEscapeHandler } from '../utils/useEscapeHandler';
@@ -107,21 +108,13 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     setPendingPurge(null);
   }, pendingPurge !== null, 60);
 
-  const q = isTrashView ? '' : searchQuery.trim().toLowerCase();
-
   const filtered = books
     .filter((b) => (isTrashView ? Boolean(b.trashedAt) : !b.trashedAt))
     .filter((b) => isTrashView || statusFilter === 'all' || b.shelfStatus === statusFilter)
     .filter((b) => isTrashView || formatFilter === 'all' || b.format === formatFilter)
     .filter((b) => isTrashView || !selectedSeries || normalizeSeriesName(b.series) === selectedSeries)
     .filter((b) => isTrashView || !selectedTag || b.tags.includes(selectedTag))
-    .filter(
-      (b) =>
-        !q ||
-        b.title.toLowerCase().includes(q) ||
-        b.author.toLowerCase().includes(q) ||
-        (b.series ?? '').toLowerCase().includes(q)
-    )
+    .filter(bookMatchesQuery(isTrashView ? '' : searchQuery))
     .sort((a, b) => {
       if (selectedSeries && sortBy === 'recent') return compareSeriesBooks(a, b);
       if (sortBy === 'title') return a.title.localeCompare(b.title, 'zh-CN');

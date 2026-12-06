@@ -104,6 +104,12 @@ function mergeServerBook(existing: Book | undefined, serverBook: Book): Book {
   };
 }
 
+function applyBookPatch(book: Book, patch: Partial<Book>): Book {
+  const updated = { ...book, ...patch };
+  if (updated.title !== book.title) updated.titlePinyin = undefined;
+  return updated;
+}
+
 function readNavigation() {
   const back = window.history.state?.folioBookBack;
   return {
@@ -440,7 +446,7 @@ export const App: React.FC = () => {
     const payload = toBookUpdatePayload(patch);
     setCatalog((prev) => ({
       ...prev,
-      books: prev.books.map((b) => (b.id === id ? { ...b, ...patch } : b)),
+      books: prev.books.map((b) => (b.id === id ? applyBookPatch(b, patch) : b)),
     }));
     if (Object.keys(payload).length === 0) {
       if (toast) showToast(toast);
@@ -467,7 +473,7 @@ export const App: React.FC = () => {
       ...prev,
       books: prev.books.map((b) => {
         const patch = patchMap.get(b.id);
-        return patch ? { ...b, ...patch } : b;
+        return patch ? applyBookPatch(b, patch) : b;
       }),
     }));
     void Promise.all(updates.map(({ id, patch }) => patchBookApi(id, toBookUpdatePayload(patch))))
@@ -829,7 +835,7 @@ export const App: React.FC = () => {
                 if (page.kind === 'library') updateLibraryFilters({ searchQuery: nextQuery });
                 else if (nextQuery) openLibrary({ searchQuery: nextQuery });
               }}
-              placeholder="搜索书名、作者或系列..."
+              placeholder="书名（可用拼音）、作者或系列"
             />
           </div>
           <div className="topbar-actions">

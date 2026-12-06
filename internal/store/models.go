@@ -19,6 +19,7 @@ type Book struct {
 	OriginalFilename    string           `json:"originalFilename"`
 	FileSizeBytes       int64            `json:"fileSizeBytes"`
 	Title               string           `json:"title"`
+	TitlePinyin         string           `json:"titlePinyin,omitempty"`
 	Author              string           `json:"author"`
 	Series              string           `json:"series,omitempty"`
 	SeriesIndex         *float64         `json:"seriesIndex,omitempty"`

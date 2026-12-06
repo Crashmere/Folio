@@ -403,6 +403,7 @@ func (s *Store) ListBooks(ctx context.Context, filter BookFilter) ([]Book, int, 
 		return nil, 0, err
 	}
 	q := strings.ToLower(strings.TrimSpace(filter.Query))
+	spelledQuery := pinyinQuery(q)
 	filtered := make([]Book, 0, len(all))
 	for _, b := range all {
 		if filter.Trashed {
@@ -437,7 +438,8 @@ func (s *Store) ListBooks(ctx context.Context, filter BookFilter) ([]Book, int, 
 			if q != "" {
 				if !strings.Contains(strings.ToLower(b.Title), q) &&
 					!strings.Contains(strings.ToLower(b.Author), q) &&
-					!strings.Contains(strings.ToLower(b.Series), q) {
+					!strings.Contains(strings.ToLower(b.Series), q) &&
+					!matchesTitlePinyin(b.TitlePinyin, spelledQuery) {
 					continue
 				}
 			}
@@ -584,6 +586,7 @@ func (s *Store) scanBookRow(sc rowScanner, tagMap map[string][]string, secMap ma
 	if err != nil {
 		return Book{}, err
 	}
+	b.TitlePinyin = spellBookTitle(b.Title)
 	if series.Valid {
 		b.Series = series.String
 	}
