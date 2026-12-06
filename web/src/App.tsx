@@ -119,7 +119,6 @@ function readNavigation() {
 
 function bookBackLabel(page: Page): string {
   switch (page.kind) {
-    case 'book': return '返回上一本';
     case 'home': return '返回书房';
     case 'stats': return '返回阅读统计';
     case 'trash': return '返回回收站';
@@ -429,7 +428,9 @@ export const App: React.FC = () => {
       openTrash();
       return;
     }
-    if (page.kind !== 'book' || page.id !== id) navigate({ kind: 'book', id });
+    if (page.kind !== 'book' || page.id !== id) {
+      navigate({ kind: 'book', id }, page.kind === 'book');
+    }
   };
 
   const backFromBook = () => {
