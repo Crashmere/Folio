@@ -4,15 +4,25 @@ import {
   ArrowUpDown,
   Check,
   ChevronRight,
+  Copy,
+  Edit3,
   FileText,
   Layers,
+  Search,
+  Star,
+  Trash2,
   X,
 } from 'lucide-react';
 import {
   Book,
   Bookmark,
+  BookNote,
+  BookNoteCreatePayload,
+  BookNotePatchPayload,
   Highlight,
   HighlightColor,
+  HighlightPatchPayload,
+  HighlightStyle,
   PdfViewMode,
   ReadingLocation,
   ReaderSettings,
@@ -67,6 +77,16 @@ import {
   IconTocList,
 } from '../components/AppleBooksIcons';
 import { AppleCustomizeThemeModal } from '../components/AppleCustomizeThemeModal';
+import { NoteEditorForm } from '../components/NoteEditorForm';
+import { ReaderNotesPanel } from '../components/ReaderNotesPanel';
+import {
+  formatSingleHighlightMarkdown,
+  getHighlightColorSpec,
+  HIGHLIGHT_COLORS,
+  HIGHLIGHT_STYLES,
+} from '../utils/noteHelpers';
+import { NoteMarkdown } from '../utils/noteMarkdown';
+import { copyTextToClipboard } from '../utils/noteExport';
 
 interface ReaderViewProps {
   book: Book;
@@ -74,6 +94,8 @@ interface ReaderViewProps {
   nextSeriesBook?: Book;
   bookmarks: Bookmark[];
   highlights: Highlight[];
+  bookNotes: BookNote[];
+  allNoteTags: string[];
   settings: ReaderSettings;
   onUpdateSettings: (patch: Partial<ReaderSettings>) => void;
   onUpdateProgress: (
@@ -100,10 +122,19 @@ interface ReaderViewProps {
     color: HighlightColor,
     note?: string,
     chapterTitle?: string,
-    cfi?: string
+    cfi?: string,
+    style?: HighlightStyle,
+    percent?: number,
+    tags?: string[],
+    pinned?: boolean
   ) => void;
-  onUpdateHighlightNote: (id: string, note: string) => void;
+  onUpdateHighlight: (id: string, patch: HighlightPatchPayload) => void;
   onDeleteHighlight: (id: string) => void;
+  onCreateBookNote: (payload: BookNoteCreatePayload) => void;
+  onUpdateBookNote: (id: string, patch: BookNotePatchPayload) => void;
+  onDeleteBookNote: (id: string) => void;
+  onOpenExport: () => void;
+  onNotify?: (msg: string) => void;
   onOpenNextBook?: (bookId: string) => void;
   onExit: () => void;
   onIframeKeyDown?: (e: KeyboardEvent) => void;
@@ -129,6 +160,19 @@ interface SelectionMenuState {
   pageNumber: number;
   cfi: string;
   showNoteInput: boolean;
+  draftColor: HighlightColor;
+  draftStyle: HighlightStyle;
+}
+
+interface ActiveAnnotationBubble {
+  highlightId: string;
+  anchorX: number;
+  aboveAnchorX: number;
+  belowAnchorX: number;
+  selTop: number;
+  selBottom: number;
+  pointerY: number;
+  editing: boolean;
 }
 
 interface SelectionBarPos {
@@ -714,13 +758,77 @@ async function extractFootnotePayload(
   return null;
 }
 
-const HIGHLIGHT_SWATCHES: Array<{ id: HighlightColor; label: string; color: string }> = [
-  { id: 'yellow', label: '黄色', color: '#FDE047' },
-  { id: 'green', label: '绿色', color: '#86EFAC' },
-  { id: 'blue', label: '蓝色', color: '#93C5FD' },
-  { id: 'pink', label: '粉色', color: '#F9A8D4' },
-  { id: 'purple', label: '紫色', color: '#D8B4FE' },
-];
+function drawStyledAnnotation(
+  rects: DOMRectList | DOMRect[],
+  options: {
+    color?: HighlightColor | string;
+    style?: HighlightStyle;
+    hasNote?: boolean;
+    flash?: boolean;
+    isDark?: boolean;
+    bg?: string;
+    writingMode?: string;
+  } = {}
+): SVGGElement {
+  const g = document.createElementNS(SVG_NS, 'g');
+  const spec = getHighlightColorSpec(options.color);
+  const style: HighlightStyle = options.style ?? 'highlight';
+  const isDark = Boolean(options.isDark);
+  const strokeColor = isDark ? spec.strokeDark : spec.strokeLight;
+
+  if (style === 'underline') {
+    const base = Overlayer.underline(rects, {
+      color: strokeColor,
+      width: 2,
+      writingMode: options.writingMode,
+    });
+    g.append(base);
+  } else if (style === 'squiggly') {
+    const base = Overlayer.squiggly(rects, {
+      color: strokeColor,
+      width: 1.75,
+      writingMode: options.writingMode,
+    });
+    g.append(base);
+  } else {
+    const base = Overlayer.highlight(rects, {
+      color: isDark ? spec.overlayDark : spec.overlayLight,
+    });
+    base.style.opacity = isDark ? '0.36' : '0.42';
+    g.append(base);
+  }
+
+  if (options.hasNote && rects.length > 0) {
+    let lastRect: DOMRect | null = null;
+    for (let i = rects.length - 1; i >= 0; i--) {
+      if (rects[i].width > 1 && rects[i].height > 1) {
+        lastRect = rects[i];
+        break;
+      }
+    }
+    if (lastRect) {
+      const dot = document.createElementNS(SVG_NS, 'circle');
+      dot.setAttribute('cx', String(lastRect.right + 1));
+      dot.setAttribute('cy', String(Math.max(4, lastRect.top + 3)));
+      dot.setAttribute('r', '3.3');
+      dot.setAttribute('fill', strokeColor);
+      dot.setAttribute('stroke', options.bg ?? (isDark ? '#1C1C1E' : '#FFFFFF'));
+      dot.setAttribute('stroke-width', '1.4');
+      g.append(dot);
+    }
+  }
+
+  if (options.flash) {
+    const outline = Overlayer.outline(rects, {
+      color: isDark ? 'rgba(232, 134, 92, 0.85)' : 'rgba(198, 90, 46, 0.78)',
+      width: 2.2,
+      radius: 4,
+    });
+    g.append(outline);
+  }
+
+  return g;
+}
 
 function clampSection(index: number, count: number): number {
   return Math.max(0, Math.min(count - 1, index));
@@ -809,14 +917,21 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   nextSeriesBook,
   bookmarks,
   highlights,
+  bookNotes,
+  allNoteTags,
   settings,
   onUpdateSettings,
   onUpdateProgress,
   onAddBookmark,
   onDeleteBookmark,
   onAddHighlight,
-  onUpdateHighlightNote,
+  onUpdateHighlight,
   onDeleteHighlight,
+  onCreateBookNote,
+  onUpdateBookNote,
+  onDeleteBookNote,
+  onOpenExport,
+  onNotify,
   onOpenNextBook,
   onExit,
   onIframeKeyDown,
@@ -854,14 +969,31 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [searchScope, setSearchScope] = useState<'all' | 'read' | 'current-vol' | 'pick-vol'>('all');
   const [searchPickVolPos, setSearchPickVolPos] = useState<number | null>(null);
   const [bookmarksScope, setBookmarksScope] = useState<'all' | 'volume'>('all');
-  const [notesScope, setNotesScope] = useState<'all' | 'volume'>('all');
   const [bookmarkMenu, setBookmarkMenu] = useState<BookmarkContextMenu | null>(null);
   const [selectionMenu, setSelectionMenu] = useState<SelectionMenuState | null>(null);
   const [selectionBarPos, setSelectionBarPos] = useState<SelectionBarPos | null>(null);
   const selectionBarRef = useRef<HTMLDivElement | null>(null);
-  const [noteDraft, setNoteDraft] = useState('');
-  const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
-  const [editingNoteText, setEditingNoteText] = useState('');
+  const [activeAnnotation, setActiveAnnotation] = useState<ActiveAnnotationBubble | null>(null);
+  const [annotationBubblePos, setAnnotationBubblePos] = useState<SelectionBarPos | null>(null);
+  const annotationBubbleRef = useRef<HTMLDivElement | null>(null);
+  const [notesDocked, setNotesDocked] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('folio.notesDocked') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [notesDockVisible, setNotesDockVisible] = useState<boolean>(false);
+  const [notesDockWidth, setNotesDockWidth] = useState<number>(() => {
+    try {
+      const n = Number(window.localStorage.getItem('folio.notesDockWidth'));
+      if (Number.isFinite(n) && n >= 300 && n <= 460) return Math.round(n);
+    } catch {
+      // ignore
+    }
+    return 340;
+  });
+  const [dockResizing, setDockResizing] = useState(false);
   const [bookmarkPopAnim, setBookmarkPopAnim] = useState(false);
 
   // Jump-back history stack (bottom-left ↶ page badge)
@@ -931,8 +1063,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   >([]);
   const [isSearchingEpub, setIsSearchingEpub] = useState(false);
 
-  // Responsive viewport width
+  // Responsive viewport width & actual reading stage width (shrinks cleanly when notes dock is pinned)
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
+  const [stageWidth, setStageWidth] = useState(() => window.innerWidth);
+  const readingMainRef = useRef<HTMLDivElement | null>(null);
+  const stageWidthRef = useRef(stageWidth);
+  stageWidthRef.current = stageWidth;
+
+  const canDockNotes = !isPdf && viewportWidth >= 1120;
+  const isNotesDockOpen = canDockNotes && notesDocked && notesDockVisible;
 
   const foliateHostRef = useRef<HTMLDivElement | null>(null);
   const foliateViewRef = useRef<FoliateView | null>(null);
@@ -947,19 +1086,35 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const hideChromeTimerRef = useRef<number | null>(null);
   const lastEscTimeRef = useRef<number>(0);
+  const flashTimerRef = useRef<number | null>(null);
+  const [flashingCfi, setFlashingCfi] = useState<string | null>(null);
+  const flashingCfiRef = useRef<string | null>(null);
+  flashingCfiRef.current = flashingCfi;
 
   const chapter = book.chapters[chapterIndex] ?? book.chapters[0];
   const highlightsRef = useRef(highlights);
   highlightsRef.current = highlights;
-  const drawnAnnotationsRef = useRef(new Map<string, HighlightColor>());
+  const drawnAnnotationsRef = useRef(new Map<string, string>());
 
   const syncAnnotations = useCallback((view: FoliateView, reloadedSection?: number) => {
-    const current = new Map<string, HighlightColor>();
+    const isDark = resolveAppleTheme(settingsRef.current.theme, settingsRef.current.darkAppearance).isDark;
+    const current = new Map<string, string>();
     for (const highlight of highlightsRef.current) {
       if (!highlight.cfi) continue;
-      current.set(highlight.cfi, highlight.color);
-      if (highlight.chapterIndex === reloadedSection || drawnAnnotationsRef.current.get(highlight.cfi) !== highlight.color) {
-        void view.addAnnotation({ value: highlight.cfi, color: highlight.color }).catch(console.error);
+      const hasNote = Boolean(highlight.note?.trim());
+      const flash = flashingCfiRef.current === highlight.cfi;
+      const sig = `${highlight.color}|${highlight.style ?? 'highlight'}|${hasNote ? '1' : '0'}|${isDark ? '1' : '0'}|${flash ? '1' : '0'}`;
+      current.set(highlight.cfi, sig);
+      if (highlight.chapterIndex === reloadedSection || drawnAnnotationsRef.current.get(highlight.cfi) !== sig) {
+        void view
+          .addAnnotation({
+            value: highlight.cfi,
+            color: highlight.color,
+            style: highlight.style ?? 'highlight',
+            hasNote,
+            flash,
+          })
+          .catch(console.error);
       }
     }
     for (const value of drawnAnnotationsRef.current.keys()) {
@@ -1041,8 +1196,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   const totalSections = Math.max(1, usesFileSource ? sectionCount : book.chapters.length);
 
-  // Reset cached per-chapter page counts & density when layout/typography/viewport changes
-  const layoutKey = `${book.id}|${settings.fontSize}|${settings.columns}|${settings.marginPercent}|${settings.customLayoutEnabled}|${settings.lineHeight}|${settings.followBookFont}|${settings.customFontScope}|${settings.fontFamily}|${settings.quoteFontEnabled}|${settings.quoteFontFamily}|${viewportWidth}`;
+  // Reset cached per-chapter page counts & density when layout/typography/stage changes
+  const layoutKey = `${book.id}|${settings.fontSize}|${settings.columns}|${settings.marginPercent}|${settings.customLayoutEnabled}|${settings.lineHeight}|${settings.followBookFont}|${settings.customFontScope}|${settings.fontFamily}|${settings.quoteFontEnabled}|${settings.quoteFontFamily}|${Math.round(stageWidth / 8)}`;
   useEffect(() => {
     setKnownSectionPages({});
     setCalibratedBpp(null);
@@ -1154,16 +1309,66 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   const remainingInChapter = Math.max(0, sectionTotalPages - sectionPage);
 
-  // Sync window width
+  // Sync window width & observe reading main container width for docked sidebar reflow
   useEffect(() => {
     const onResize = () => setViewportWidth(window.innerWidth);
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
+  useEffect(() => {
+    const el = readingMainRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') {
+      setStageWidth(viewportWidth);
+      return;
+    }
+    const update = () => {
+      const w = Math.round(el.getBoundingClientRect().width);
+      if (w > 120) setStageWidth((prev) => (Math.abs(prev - w) >= 2 ? w : prev));
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [viewportWidth, isNotesDockOpen]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('folio.notesDocked', notesDocked ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  }, [notesDocked]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('folio.notesDockWidth', String(notesDockWidth));
+    } catch {
+      // ignore
+    }
+  }, [notesDockWidth]);
+
+  useEffect(() => {
+    return () => {
+      if (flashTimerRef.current) window.clearTimeout(flashTimerRef.current);
+    };
+  }, []);
+
+  // Close active annotation bubble if its highlight was deleted
+  useEffect(() => {
+    if (!activeAnnotation) return;
+    if (!highlights.some((h) => h.id === activeAnnotation.highlightId)) {
+      setActiveAnnotation(null);
+    }
+  }, [activeAnnotation, highlights]);
+
   // Keep chrome visible while any popover/modal/menu is open
   const hasAnyOverlay =
-    activePopover !== 'none' || customizeOpen || Boolean(selectionMenu) || Boolean(bookmarkMenu);
+    activePopover !== 'none' ||
+    customizeOpen ||
+    Boolean(selectionMenu) ||
+    Boolean(activeAnnotation) ||
+    Boolean(bookmarkMenu);
   const hasAnyOverlayRef = useRef(hasAnyOverlay);
   hasAnyOverlayRef.current = hasAnyOverlay;
 
@@ -1208,7 +1413,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   useEffect(() => {
     const view = foliateViewRef.current;
     if (view && openState === 'ready') syncAnnotations(view);
-  }, [highlights, openState, syncAnnotations]);
+  }, [highlights, palette.isDark, flashingCfi, openState, syncAnnotations]);
+
+  const triggerHighlightFlash = useCallback((cfi?: string) => {
+    if (!cfi) return;
+    if (flashTimerRef.current) window.clearTimeout(flashTimerRef.current);
+    setFlashingCfi(cfi);
+    flashTimerRef.current = window.setTimeout(() => {
+      setFlashingCfi(null);
+      flashTimerRef.current = null;
+    }, 1150);
+  }, []);
 
   // PDF spread indices
   const pdfSpreadIndices = useMemo(() => {
@@ -1274,6 +1489,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   const turnNextPage = useCallback(() => {
     setSelectionMenu(null);
+    setActiveAnnotation(null);
     if (isPdf) {
       const nextIdx = pdfSpreadIndices[pdfSpreadIndices.length - 1] + 1;
       if (nextIdx < book.chapters.length) jumpToChapter(nextIdx, false);
@@ -1284,6 +1500,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   const turnPrevPage = useCallback(() => {
     setSelectionMenu(null);
+    setActiveAnnotation(null);
     if (isPdf) {
       const prevIdx = pdfSpreadIndices[0] - 1;
       if (prevIdx >= 0) jumpToChapter(prevIdx, false);
@@ -1350,6 +1567,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     activePopover,
     customizeOpen,
     selectionMenu,
+    activeAnnotation,
     bookmarkMenu,
     activeFootnote,
     footnoteLightbox,
@@ -1358,6 +1576,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     sectionPage,
     locationCfi,
     currentBookPage,
+    bookExactPercent,
     totalSections,
     bookChapters: book.chapters,
   });
@@ -1375,6 +1594,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       activePopover,
       customizeOpen,
       selectionMenu,
+      activeAnnotation,
       bookmarkMenu,
       activeFootnote,
       footnoteLightbox,
@@ -1383,6 +1603,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       sectionPage,
       locationCfi,
       currentBookPage,
+      bookExactPercent,
       totalSections,
       bookChapters: book.chapters,
     };
@@ -1398,6 +1619,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     activePopover,
     customizeOpen,
     selectionMenu,
+    activeAnnotation,
     bookmarkMenu,
     activeFootnote,
     footnoteLightbox,
@@ -1406,6 +1628,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     sectionPage,
     locationCfi,
     currentBookPage,
+    bookExactPercent,
     totalSections,
     book.chapters,
   ]);
@@ -1461,6 +1684,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         if (h.selectionMenu) {
           lastEscTimeRef.current = 0;
           setSelectionMenu(null);
+          return;
+        }
+        if (h.activeAnnotation) {
+          lastEscTimeRef.current = 0;
+          setActiveAnnotation(null);
           return;
         }
         if (h.customizeOpen) {
@@ -1803,13 +2031,56 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
     const onDrawAnnotation = (e: Event) => {
       const { annotation, doc, draw } = (e as CustomEvent).detail;
-      if (annotation.color === 'underline') {
-        const writingMode = doc.defaultView?.getComputedStyle(doc.documentElement).writingMode;
-        draw(Overlayer.underline, { color: '#FF3B30', writingMode });
+      const writingMode = doc.defaultView?.getComputedStyle(doc.documentElement).writingMode;
+      const themePal = resolveAppleTheme(settingsRef.current.theme, settingsRef.current.darkAppearance);
+      if (annotation.color === 'underline' && !annotation.style) {
+        draw(drawStyledAnnotation, {
+          color: 'red',
+          style: 'underline',
+          hasNote: Boolean(annotation.hasNote),
+          flash: Boolean(annotation.flash),
+          isDark: themePal.isDark,
+          bg: themePal.bg,
+          writingMode,
+        });
       } else {
-        const swatch = HIGHLIGHT_SWATCHES.find((sw) => sw.id === annotation.color);
-        draw(Overlayer.highlight, { color: swatch?.color ?? HIGHLIGHT_SWATCHES[0].color });
+        draw(drawStyledAnnotation, {
+          color: annotation.color ?? 'yellow',
+          style: (annotation.style as HighlightStyle | undefined) ?? 'highlight',
+          hasNote: Boolean(annotation.hasNote),
+          flash: Boolean(annotation.flash),
+          isDark: themePal.isDark,
+          bg: themePal.bg,
+          writingMode,
+        });
       }
+    };
+
+    const onShowAnnotation = (e: Event) => {
+      const { value, range } = (e as CustomEvent<{ value?: string; index?: number; range?: Range }>).detail ?? {};
+      if (!value || !range) return;
+      const hl = highlightsRef.current.find((h) => h.cfi === value);
+      if (!hl) return;
+      const doc = range.startContainer?.ownerDocument;
+      const iframeEl = doc?.defaultView?.frameElement as HTMLElement | null;
+      const iRect = iframeEl?.getBoundingClientRect();
+      if (!iRect) return;
+      const rRect = range.getBoundingClientRect();
+      const anchor = computeSelectionAnchor(
+        range,
+        iRect,
+        host.getBoundingClientRect(),
+        rRect.left + rRect.width / 2,
+        rRect.top + rRect.height / 2
+      );
+      if (!anchor) return;
+      setSelectionMenu(null);
+      setBookmarkMenu(null);
+      setActiveAnnotation({
+        highlightId: hl.id,
+        ...anchor,
+        editing: false,
+      });
     };
 
     const onCreateOverlay = (e: Event) => {
@@ -1881,44 +2152,68 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         }
       }, { signal });
 
-      // Text selection -> Apple Books highlight popover!
+      // Text selection -> Apple Books highlight popover (desktop mouseup + mobile touchend / selectionchange)
+      let selChangeTimer: number | null = null;
+      const inspectSelection = (mouseX?: number, mouseY?: number) => {
+        if (cancelled) return;
+        if (handlersRef.current.selectionMenu?.showNoteInput) return;
+        const sel = doc.getSelection();
+        const text = sel?.toString().trim() ?? '';
+        if (!text || text.length < 2 || !sel || sel.rangeCount === 0) {
+          setSelectionMenu((prev) => (prev?.showNoteInput ? prev : null));
+          return;
+        }
+        const range = sel.getRangeAt(0);
+        const iframeEl = doc.defaultView?.frameElement as HTMLElement | null;
+        const iRect = iframeEl?.getBoundingClientRect();
+        if (!iRect) return;
+
+        const rBox = range.getBoundingClientRect();
+        const anchor = computeSelectionAnchor(
+          range,
+          iRect,
+          host.getBoundingClientRect(),
+          mouseX ?? (rBox.left + rBox.width / 2),
+          mouseY ?? (rBox.top + rBox.height / 2)
+        );
+        if (!anchor) return;
+
+        const cfi = view.getCFI(index, range);
+        setActiveAnnotation(null);
+        setSelectionMenu({
+          ...anchor,
+          text,
+          chapterIndex: index,
+          pageNumber: handlersRef.current.currentBookPage,
+          cfi,
+          showNoteInput: false,
+          draftColor: 'yellow',
+          draftStyle: 'highlight',
+        });
+      };
+
       doc.addEventListener('mouseup', (ev: MouseEvent) => {
         const mouseX = ev.clientX;
         const mouseY = ev.clientY;
-        window.setTimeout(() => {
-          if (cancelled) return;
-          const sel = doc.getSelection();
-          const text = sel?.toString().trim() ?? '';
-          if (!text || text.length < 2 || !sel || sel.rangeCount === 0) {
-            setSelectionMenu(null);
-            return;
-          }
-          const range = sel.getRangeAt(0);
-          const iframeEl = doc.defaultView?.frameElement as HTMLElement | null;
-          const iRect = iframeEl?.getBoundingClientRect();
-          if (!iRect) return;
-
-          const anchor = computeSelectionAnchor(
-            range,
-            iRect,
-            host.getBoundingClientRect(),
-            mouseX,
-            mouseY
-          );
-          if (!anchor) return;
-
-          const cfi = view.getCFI(index, range);
-          setNoteDraft('');
-          setSelectionMenu({
-            ...anchor,
-            text,
-            chapterIndex: index,
-            pageNumber: handlersRef.current.currentBookPage,
-            cfi,
-            showNoteInput: false,
-          });
-        }, 12);
+        window.setTimeout(() => inspectSelection(mouseX, mouseY), 12);
       }, { signal });
+
+      doc.addEventListener('touchend', () => {
+        window.setTimeout(() => inspectSelection(), 120);
+      }, { signal });
+
+      doc.addEventListener('selectionchange', () => {
+        if (!window.matchMedia('(pointer: coarse)').matches) return;
+        if (selChangeTimer !== null) window.clearTimeout(selChangeTimer);
+        selChangeTimer = window.setTimeout(() => {
+          selChangeTimer = null;
+          inspectSelection();
+        }, 200);
+      }, { signal });
+
+      signal.addEventListener('abort', () => {
+        if (selChangeTimer !== null) window.clearTimeout(selChangeTimer);
+      });
 
       // Selection-safe click zones + footnote / illustration inside iframe
       doc.addEventListener('click', (ev: MouseEvent) => {
@@ -1963,9 +2258,21 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         const sel = doc.getSelection()?.toString() ?? '';
         if (sel.trim().length > 0) return;
 
+        // Pre-check Overlayer hitTest BEFORE page-turn/chrome-toggle because our click listener
+        // registers earlier than view.js #createOverlayer's click listener that emits show-annotation.
+        const contentEntry = view.renderer?.getContents?.()?.find((c) => c.doc === doc);
+        const hit = contentEntry?.overlayer?.hitTest?.(ev);
+        if (hit && hit[0] && highlightsRef.current.some((h) => h.cfi === hit[0])) {
+          return;
+        }
+
         // Close popovers/menus first on tap
         if (handlersRef.current.selectionMenu) {
           setSelectionMenu(null);
+          return;
+        }
+        if (handlersRef.current.activeAnnotation) {
+          setActiveAnnotation(null);
           return;
         }
         if (handlersRef.current.bookmarkMenu) {
@@ -2079,6 +2386,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     view.addEventListener('load', onLoad);
     view.addEventListener('link', onLink);
     view.addEventListener('draw-annotation', onDrawAnnotation);
+    view.addEventListener('show-annotation', onShowAnnotation);
     view.addEventListener('create-overlay', onCreateOverlay);
 
     (async () => {
@@ -2132,7 +2440,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         setSectionCount(Math.max(1, book.chapters.length));
       }
 
-      applyFoliateLayout(view.renderer, settingsRef.current, window.innerWidth);
+      applyFoliateLayout(view.renderer, settingsRef.current, stageWidthRef.current);
       const explicit = initialLocationRef.current;
       if (explicit) {
         await moveToLocation(view, { ...explicit, chapterIndex: clampSection(explicit.chapterIndex, secLen) });
@@ -2165,6 +2473,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       view.removeEventListener('load', onLoad);
       view.removeEventListener('link', onLink);
       view.removeEventListener('draw-annotation', onDrawAnnotation);
+      view.removeEventListener('show-annotation', onShowAnnotation);
       view.removeEventListener('create-overlay', onCreateOverlay);
       view.renderer?.removeEventListener('page-sync', onPageSync);
       view.renderer?.removeEventListener('unload', onUnload);
@@ -2178,11 +2487,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   useEffect(() => {
     const view = foliateViewRef.current;
     if (!view?.renderer || isPdf) return;
-    applyFoliateLayout(view.renderer, settings, viewportWidth);
+    applyFoliateLayout(view.renderer, settings, stageWidth);
   }, [
     isPdf,
     settings,
-    viewportWidth,
+    stageWidth,
     applyFoliateLayout,
   ]);
 
@@ -2723,11 +3032,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     return bookmarks.filter((bm) => findVolumeForSpine(tocTree, bm.chapterIndex)?.pos === activeVolume.pos);
   }, [bookmarks, bookmarksScope, activeVolume, tocTree]);
 
-  const filteredReaderHighlights = useMemo(() => {
-    if (notesScope !== 'volume' || !activeVolume) return highlights;
-    return highlights.filter((hl) => findVolumeForSpine(tocTree, hl.chapterIndex)?.pos === activeVolume.pos);
-  }, [highlights, notesScope, activeVolume, tocTree]);
-
   // Seamless virtualized TOC for collapsible trees (keeps 4,200+ chapters at 60fps)
   const tocVirtual = useMemo(() => {
     const total = visibleTocRows.length;
@@ -2770,6 +3074,72 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     setCustomizeOpen(false);
   };
 
+  const computeFloatingBarPosition = useCallback(
+    (
+      anchor: {
+        anchorX: number;
+        aboveAnchorX: number;
+        belowAnchorX: number;
+        selTop: number;
+        selBottom: number;
+        pointerY: number;
+      },
+      el: HTMLElement | null,
+      fallbackW: number,
+      fallbackH: number
+    ): SelectionBarPos => {
+      const stageRect = readingMainRef.current?.getBoundingClientRect();
+      const boundLeft = stageRect ? stageRect.left : 0;
+      const boundRight = stageRect ? stageRect.right : window.innerWidth;
+      const barWidth = el?.offsetWidth || fallbackW;
+      const barHeight = el?.offsetHeight || fallbackH;
+      const GAP = 10;
+      const EDGE_PAD = 12;
+      const topSafe = chromeVisible ? 60 : 16;
+      const bottomSafe = 16;
+
+      const canPlaceAbove = anchor.selTop - GAP - barHeight >= topSafe;
+      const canPlaceBelow = anchor.selBottom + GAP + barHeight <= window.innerHeight - bottomSafe;
+
+      let placement: 'above' | 'below' = 'above';
+      let top: number;
+      let targetX: number;
+      let showCaret = true;
+
+      if (canPlaceAbove) {
+        placement = 'above';
+        top = anchor.selTop - GAP - barHeight;
+        targetX = anchor.aboveAnchorX;
+      } else if (canPlaceBelow) {
+        placement = 'below';
+        top = anchor.selBottom + GAP;
+        targetX = anchor.belowAnchorX;
+      } else {
+        placement = 'above';
+        top = Math.max(
+          topSafe,
+          Math.min(window.innerHeight - barHeight - bottomSafe, anchor.pointerY - barHeight - 14)
+        );
+        targetX = anchor.anchorX;
+        showCaret = false;
+      }
+
+      const minLeft = boundLeft + EDGE_PAD;
+      const maxLeft = Math.max(minLeft, boundRight - barWidth - EDGE_PAD);
+      const left = Math.max(minLeft, Math.min(maxLeft, Math.round(targetX - barWidth / 2)));
+      const caretLeft = Math.max(18, Math.min(barWidth - 18, Math.round(targetX - left)));
+
+      return {
+        left,
+        top: Math.round(top),
+        placement,
+        caretLeft,
+        showCaret,
+      };
+    },
+    [chromeVisible]
+  );
+
   useLayoutEffect(() => {
     if (!selectionMenu) {
       setSelectionBarPos(null);
@@ -2777,56 +3147,28 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
     const el = selectionBarRef.current;
     if (!el) return;
+    setSelectionBarPos(computeFloatingBarPosition(selectionMenu, el, 336, 44));
+  }, [selectionMenu, chromeVisible, stageWidth, computeFloatingBarPosition]);
 
-    const barWidth = el.offsetWidth || 288;
-    const barHeight = el.offsetHeight || 38;
-    const GAP = 10;
-    const EDGE_PAD = 12;
-    const topSafe = chromeVisible ? 60 : 16;
-    const bottomSafe = 16;
+  const activeHighlightObj = useMemo(
+    () => (activeAnnotation ? highlights.find((h) => h.id === activeAnnotation.highlightId) ?? null : null),
+    [activeAnnotation, highlights]
+  );
 
-    const canPlaceAbove = selectionMenu.selTop - GAP - barHeight >= topSafe;
-    const canPlaceBelow = selectionMenu.selBottom + GAP + barHeight <= window.innerHeight - bottomSafe;
-
-    let placement: 'above' | 'below' = 'above';
-    let top: number;
-    let targetX: number;
-    let showCaret = true;
-
-    if (canPlaceAbove) {
-      placement = 'above';
-      top = selectionMenu.selTop - GAP - barHeight;
-      targetX = selectionMenu.aboveAnchorX;
-    } else if (canPlaceBelow) {
-      placement = 'below';
-      top = selectionMenu.selBottom + GAP;
-      targetX = selectionMenu.belowAnchorX;
-    } else {
-      placement = 'above';
-      top = Math.max(
-        topSafe,
-        Math.min(window.innerHeight - barHeight - bottomSafe, selectionMenu.pointerY - barHeight - 14)
-      );
-      targetX = selectionMenu.anchorX;
-      showCaret = false;
+  useLayoutEffect(() => {
+    if (!activeAnnotation || !activeHighlightObj) {
+      setAnnotationBubblePos(null);
+      return;
     }
+    const el = annotationBubbleRef.current;
+    if (!el) return;
+    setAnnotationBubblePos(computeFloatingBarPosition(activeAnnotation, el, 316, 120));
+  }, [activeAnnotation, activeHighlightObj, chromeVisible, stageWidth, computeFloatingBarPosition]);
 
-    const left = Math.max(
-      EDGE_PAD,
-      Math.min(window.innerWidth - barWidth - EDGE_PAD, Math.round(targetX - barWidth / 2))
-    );
-    const caretLeft = Math.max(18, Math.min(barWidth - 18, Math.round(targetX - left)));
-
-    setSelectionBarPos({
-      left,
-      top: Math.round(top),
-      placement,
-      caretLeft,
-      showCaret,
-    });
-  }, [selectionMenu, chromeVisible, viewportWidth]);
-
-  const handleApplyHighlight = (color: HighlightColor, note?: string) => {
+  const handleApplyHighlight = (
+    color: HighlightColor,
+    options?: { style?: HighlightStyle; note?: string; tags?: string[]; pinned?: boolean }
+  ) => {
     if (!selectionMenu) return;
     const chTitle =
       currentTocTitle ||
@@ -2838,21 +3180,62 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       selectionMenu.pageNumber,
       selectionMenu.text,
       color,
-      note?.trim() || undefined,
+      options?.note?.trim() || undefined,
       chTitle,
-      selectionMenu.cfi
+      selectionMenu.cfi,
+      options?.style ?? selectionMenu.draftStyle ?? 'highlight',
+      bookExactPercent || bookPercent,
+      options?.tags ?? [],
+      Boolean(options?.pinned)
     );
-    // Clear iframe selection
     const contents = foliateViewRef.current?.renderer?.getContents?.() ?? [];
     contents.forEach((c) => c.doc?.getSelection?.()?.removeAllRanges());
     setSelectionMenu(null);
-    setNoteDraft('');
   };
 
   const togglePopover = (next: ActivePopover) => {
     setBookmarkMenu(null);
     setSelectionMenu(null);
+    setActiveAnnotation(null);
+    if (next === 'notes' && canDockNotes && notesDocked) {
+      setActivePopover('none');
+      setNotesDockVisible((v) => !v);
+      return;
+    }
     setActivePopover((cur) => (cur === next ? 'none' : next));
+  };
+
+  const handleToggleNotesDock = () => {
+    if (!canDockNotes) return;
+    if (isNotesDockOpen) {
+      setNotesDocked(false);
+      setNotesDockVisible(false);
+      setActivePopover('notes');
+    } else {
+      setNotesDocked(true);
+      setNotesDockVisible(true);
+      setActivePopover('none');
+    }
+  };
+
+  const handleStartDockResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDockResizing(true);
+    const startX = e.clientX;
+    const startW = notesDockWidth;
+    const onMove = (ev: PointerEvent) => {
+      const nextW = Math.max(300, Math.min(460, Math.round(startW + (startX - ev.clientX))));
+      setNotesDockWidth(nextW);
+    };
+    const onUp = () => {
+      setDockResizing(false);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
   };
 
   const pdfCropPx =
@@ -2993,7 +3376,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   return (
     <div
-      className={`ab-reader-shell ${palette.isDark ? 'theme-dark' : 'theme-light'} ${isExiting ? 'exiting' : ''}`}
+      className={`ab-reader-shell ${palette.isDark ? 'theme-dark' : 'theme-light'} ${isExiting ? 'exiting' : ''} ${
+        isNotesDockOpen ? 'has-notes-dock' : ''
+      } ${dockResizing ? 'is-dock-resizing' : ''}`}
       style={{
         background: palette.bg,
         color: palette.fg,
@@ -3003,19 +3388,24 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         ['--ab-border' as string]: palette.border,
         ['--ab-jump-arrow' as string]: palette.isDark ? '#1C1C1E' : '#FFFFFF',
       }}
-      onMouseMove={(e) => {
-        if (!window.matchMedia('(hover: hover) and (pointer: fine)').matches) return;
-        const inZone =
-          e.clientY < 76 ||
-          e.clientY > window.innerHeight - 72 ||
-          e.clientX < 64 ||
-          e.clientX > window.innerWidth - 64;
-        cursorInChromeZoneRef.current = inZone;
-        if (inZone) {
-          revealChrome(false);
-        }
-      }}
     >
+      <div
+        ref={readingMainRef}
+        className="ab-reading-main"
+        onMouseMove={(e) => {
+          if (!window.matchMedia('(hover: hover) and (pointer: fine)').matches) return;
+          const rect = e.currentTarget.getBoundingClientRect();
+          const inZone =
+            e.clientY < 76 ||
+            e.clientY > window.innerHeight - 72 ||
+            e.clientX < rect.left + 64 ||
+            e.clientX > rect.right - 64;
+          cursorInChromeZoneRef.current = inZone;
+          if (inZone) {
+            revealChrome(false);
+          }
+        }}
+      >
       {/* Always-present gentle running title (click to toggle book title vs current volume & chapter) */}
       <button
         type="button"
@@ -3063,15 +3453,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             >
               <IconBookmarksList size={18} />
             </button>
-            <button
-              type="button"
-              className={`ab-pill-btn ${activePopover === 'notes' ? 'active' : ''}`}
-              onClick={() => togglePopover('notes')}
-              title="高亮标记和笔记"
-              aria-label="高亮标记和笔记"
-            >
-              <IconHighlightsNotes size={18} />
-            </button>
+            {!isPdf && (
+              <button
+                type="button"
+                className={`ab-pill-btn ${activePopover === 'notes' || isNotesDockOpen ? 'active' : ''}`}
+                onClick={() => togglePopover('notes')}
+                title="高亮标记和笔记"
+                aria-label="高亮标记和笔记"
+              >
+                <IconHighlightsNotes size={18} />
+              </button>
+            )}
           </div>
         </div>
 
@@ -3955,118 +4347,40 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         </div>
       )}
 
-      {/* 3. 高亮标记和笔记 (Highlights & Notes Popover with current-volume filter & volume tags) */}
-      {activePopover === 'notes' && (
+      {/* 3. 高亮标记和笔记 (Highlights & Notes Popover — shared ReaderNotesPanel) */}
+      {!isPdf && activePopover === 'notes' && !isNotesDockOpen && (
         <div className="ab-popover ab-popover-left ab-popover-notes" onClick={(e) => e.stopPropagation()}>
           <div className="ab-popover-caret" style={{ left: 90 }} />
-          <div className="ab-popover-header ab-popover-scoped-header">
-            <span>高亮标记和笔记</span>
-            {tocTree.hasVolumes && activeVolume && highlights.length > 0 && (
-              <div className="ab-mini-seg">
-                <button
-                  type="button"
-                  className={notesScope === 'all' ? 'active' : ''}
-                  onClick={() => setNotesScope('all')}
-                >
-                  全部
-                </button>
-                <button
-                  type="button"
-                  className={notesScope === 'volume' ? 'active' : ''}
-                  onClick={() => setNotesScope('volume')}
-                >
-                  本卷
-                </button>
-              </div>
-            )}
-          </div>
-          <div className="ab-popover-scroll">
-            {filteredReaderHighlights.length === 0 ? (
-              <div className="ab-empty-popover">
-                <div className="ab-empty-title">
-                  {highlights.length === 0 ? '无高亮标记或笔记' : '本卷无高亮标记或笔记'}
-                </div>
-                <div className="ab-empty-sub">
-                  {highlights.length === 0
-                    ? '选择文本，点按高亮标记菜单，再选取颜色或点按“添加笔记”。'
-                    : '可切换至「全部」查看其他分卷的高亮与笔记。'}
-                </div>
-              </div>
-            ) : (
-              <div className="ab-notes-list">
-                {filteredReaderHighlights.map((hl) => {
-                  const hlVol = tocTree.hasVolumes ? findVolumeForSpine(tocTree, hl.chapterIndex) : null;
-                  return (
-                    <div
-                      key={hl.id}
-                      className="ab-note-item"
-                      onClick={() => {
-                        jumpToLocation(hl, true);
-                        setActivePopover('none');
-                      }}
-                    >
-                      <div className="ab-note-head">
-                        <span className="ab-note-ch">
-                          {hlVol && notesScope === 'all' ? `${hlVol.shortLabel} · ` : ''}
-                          {hl.chapterTitle}
-                        </span>
-                        <span className="ab-note-page">{hl.pageNumber}</span>
-                      </div>
-                      <div className={`ab-note-quote ab-stripe-${hl.color}`}>{hl.text}</div>
-                      {editingNoteId === hl.id ? (
-                        <div className="ab-note-editor" onClick={(e) => e.stopPropagation()}>
-                          <input
-                            value={editingNoteText}
-                            onChange={(e) => setEditingNoteText(e.target.value)}
-                            placeholder="输入笔记…"
-                            autoFocus
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
-                                onUpdateHighlightNote(hl.id, editingNoteText);
-                                setEditingNoteId(null);
-                              }
-                            }}
-                          />
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onUpdateHighlightNote(hl.id, editingNoteText);
-                              setEditingNoteId(null);
-                            }}
-                          >
-                            保存
-                          </button>
-                        </div>
-                      ) : (
-                        hl.note && <div className="ab-note-body">{hl.note}</div>
-                      )}
-                      <div className="ab-note-actions" onClick={(e) => e.stopPropagation()}>
-                        <span>{formatRelativeDate(hl.createdAt)}</span>
-                        <div style={{ display: 'flex', gap: 10 }}>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setEditingNoteId(hl.id);
-                              setEditingNoteText(hl.note ?? '');
-                            }}
-                          >
-                            {hl.note ? '编辑笔记' : '添加笔记'}
-                          </button>
-                          <button
-                            type="button"
-                            className="danger"
-                            onClick={() => onDeleteHighlight(hl.id)}
-                          >
-                            删除
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+          <ReaderNotesPanel
+            book={book}
+            tocTree={tocTree}
+            activeVolume={activeVolume}
+            currentChapterIndex={chapterIndex}
+            currentChapterTitle={currentChapterDisplayTitle}
+            highlights={highlights}
+            bookNotes={bookNotes}
+            suggestedTags={allNoteTags}
+            docked={false}
+            canDock={canDockNotes}
+            onToggleDock={handleToggleNotesDock}
+            onClose={() => setActivePopover('none')}
+            onJumpToHighlight={(hl) => {
+              jumpToLocation(hl, true);
+              triggerHighlightFlash(hl.cfi);
+              setActivePopover('none');
+            }}
+            onJumpToChapter={(chIdx) => {
+              jumpToChapter(chIdx, true);
+              setActivePopover('none');
+            }}
+            onUpdateHighlight={onUpdateHighlight}
+            onDeleteHighlight={onDeleteHighlight}
+            onCreateBookNote={onCreateBookNote}
+            onUpdateBookNote={onUpdateBookNote}
+            onDeleteBookNote={onDeleteBookNote}
+            onOpenExport={onOpenExport}
+            onNotify={onNotify}
+          />
         </div>
       )}
 
@@ -4369,22 +4683,25 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         </div>
       )}
 
-      {/* Floating Apple Books Text-Selection Highlight Popover */}
-      {selectionMenu && (
+      {/* Floating Apple Books Text-Selection Highlight Popover (6 colors × 3 styles + Markdown note + Copy + Search) */}
+      {!isPdf && selectionMenu && (
         <div
           ref={selectionBarRef}
-          className={`ab-selection-bar ${selectionBarPos?.placement === 'below' ? 'is-below' : 'is-above'}`}
+          className={`ab-selection-bar ${selectionBarPos?.placement === 'below' ? 'is-below' : 'is-above'} ${
+            selectionMenu.showNoteInput ? 'is-note-mode' : ''
+          }`}
           style={
             selectionBarPos
               ? { left: selectionBarPos.left, top: selectionBarPos.top }
               : {
-                  left: Math.max(12, Math.min(window.innerWidth - 300, selectionMenu.aboveAnchorX - 144)),
-                  top: Math.max(16, selectionMenu.selTop - 50),
+                  left: Math.max(12, Math.min(window.innerWidth - 340, selectionMenu.aboveAnchorX - 168)),
+                  top: Math.max(16, selectionMenu.selTop - 52),
                   visibility: 'hidden',
                 }
           }
           onMouseDown={(e) => {
-            if ((e.target as HTMLElement).tagName !== 'INPUT') {
+            const tag = (e.target as HTMLElement).tagName;
+            if (tag !== 'INPUT' && tag !== 'TEXTAREA') {
               e.preventDefault();
             }
           }}
@@ -4398,60 +4715,277 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             />
           )}
           {selectionMenu.showNoteInput ? (
-            <div className="ab-sel-note-box">
-              <input
-                value={noteDraft}
-                onChange={(e) => setNoteDraft(e.target.value)}
-                placeholder="输入笔记内容…"
-                autoFocus
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
-                    handleApplyHighlight('yellow', noteDraft);
-                  }
+            <div className="ab-sel-note-editor">
+              <NoteEditorForm
+                mode="highlight"
+                compact
+                allowEmptyContent
+                initialColor={selectionMenu.draftColor}
+                initialStyle={selectionMenu.draftStyle}
+                quotePreview={
+                  selectionMenu.text.length > 96
+                    ? `${selectionMenu.text.slice(0, 96)}…`
+                    : selectionMenu.text
+                }
+                suggestedTags={allNoteTags}
+                submitLabel="保存高亮"
+                onSubmit={(vals) => {
+                  handleApplyHighlight(vals.color ?? 'yellow', {
+                    style: vals.style ?? 'highlight',
+                    note: vals.content,
+                    tags: vals.tags,
+                    pinned: vals.pinned,
+                  });
                 }}
+                onCancel={() => setSelectionMenu(null)}
               />
-              <button type="button" onClick={() => handleApplyHighlight('yellow', noteDraft)}>
-                完成
-              </button>
             </div>
           ) : (
             <div className="ab-sel-actions">
-              {HIGHLIGHT_SWATCHES.map((sw) => (
-                <button
-                  key={sw.id}
-                  type="button"
-                  className="ab-hl-dot"
-                  style={{ background: sw.color }}
-                  title={`${sw.label}高亮`}
-                  onClick={() => handleApplyHighlight(sw.id)}
-                />
-              ))}
-              <button
-                type="button"
-                className="ab-hl-underline-btn"
-                title="下划线"
-                onClick={() => handleApplyHighlight('underline')}
-              >
-                U
-              </button>
+              <div className="ab-sel-colors">
+                {HIGHLIGHT_COLORS.map((sw) => (
+                  <button
+                    key={sw.id}
+                    type="button"
+                    className="ab-hl-dot"
+                    style={{ background: sw.swatch }}
+                    title={`${sw.label}${selectionMenu.draftStyle === 'underline' ? '下划线' : selectionMenu.draftStyle === 'squiggly' ? '波浪线' : '高亮'}`}
+                    aria-label={`${sw.label}高亮`}
+                    onClick={() => handleApplyHighlight(sw.id, { style: selectionMenu.draftStyle })}
+                  />
+                ))}
+              </div>
+              <span className="ab-sel-sep" />
+              <div className="ab-sel-styles" role="group" aria-label="标注样式">
+                {HIGHLIGHT_STYLES.map((st) => (
+                  <button
+                    key={st.id}
+                    type="button"
+                    className={`ab-hl-style-btn ${selectionMenu.draftStyle === st.id ? 'active' : ''}`}
+                    title={st.label}
+                    onClick={() =>
+                      setSelectionMenu((s) => (s ? { ...s, draftStyle: st.id } : null))
+                    }
+                  >
+                    {st.id === 'highlight' ? (
+                      <span className="ab-style-glyph is-hl">A</span>
+                    ) : st.id === 'underline' ? (
+                      <span className="ab-style-glyph is-ul">U</span>
+                    ) : (
+                      <span className="ab-style-glyph is-sq">~</span>
+                    )}
+                  </button>
+                ))}
+              </div>
               <span className="ab-sel-sep" />
               <button
                 type="button"
                 className="ab-sel-text-btn"
                 onClick={() => setSelectionMenu((s) => (s ? { ...s, showNoteInput: true } : null))}
               >
-                添加笔记
+                记笔记
               </button>
               <button
                 type="button"
                 className="ab-sel-text-btn"
                 onClick={() => {
-                  navigator.clipboard?.writeText(selectionMenu.text).catch(() => {});
+                  void copyTextToClipboard(selectionMenu.text).then((ok) => {
+                    if (ok) onNotify?.('已复制选中摘录');
+                  });
                   setSelectionMenu(null);
                 }}
               >
                 复制
               </button>
+              <button
+                type="button"
+                className="ab-sel-text-btn"
+                title="在全书搜索此词"
+                onClick={() => {
+                  const q = selectionMenu.text.slice(0, 48);
+                  setSelectionMenu(null);
+                  setSearchTerm(q);
+                  setActivePopover('search');
+                }}
+              >
+                <Search size={12} />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* In-place Annotation Bubble on clicking existing highlight in text */}
+      {!isPdf && activeAnnotation && activeHighlightObj && (
+        <div
+          ref={annotationBubbleRef}
+          className={`ab-selection-bar ab-annotation-bubble ${
+            annotationBubblePos?.placement === 'below' ? 'is-below' : 'is-above'
+          }`}
+          style={
+            annotationBubblePos
+              ? { left: annotationBubblePos.left, top: annotationBubblePos.top }
+              : {
+                  left: Math.max(12, Math.min(window.innerWidth - 332, activeAnnotation.aboveAnchorX - 160)),
+                  top: Math.max(16, activeAnnotation.selTop - 120),
+                  visibility: 'hidden',
+                }
+          }
+          onClick={(e) => e.stopPropagation()}
+        >
+          {annotationBubblePos?.showCaret && (
+            <span
+              className="ab-selection-caret"
+              style={{ left: annotationBubblePos.caretLeft }}
+              aria-hidden="true"
+            />
+          )}
+
+          {activeAnnotation.editing ? (
+            <div className="ab-sel-note-editor">
+              <NoteEditorForm
+                mode="highlight"
+                compact
+                allowEmptyContent
+                initialContent={activeHighlightObj.note ?? ''}
+                initialColor={activeHighlightObj.color}
+                initialStyle={activeHighlightObj.style}
+                initialTags={activeHighlightObj.tags}
+                initialPinned={Boolean(activeHighlightObj.pinned)}
+                suggestedTags={allNoteTags}
+                submitLabel="保存"
+                onSubmit={(vals) => {
+                  onUpdateHighlight(activeHighlightObj.id, {
+                    note: vals.content,
+                    color: vals.color,
+                    style: vals.style,
+                    tags: vals.tags,
+                    pinned: vals.pinned,
+                  });
+                  setActiveAnnotation((prev) => (prev ? { ...prev, editing: false } : null));
+                }}
+                onCancel={() =>
+                  setActiveAnnotation((prev) => (prev ? { ...prev, editing: false } : null))
+                }
+              />
+            </div>
+          ) : (
+            <div className="ab-bubble-body">
+              <div className="ab-bubble-toolbar">
+                <div className="ab-sel-colors">
+                  {HIGHLIGHT_COLORS.map((sw) => (
+                    <button
+                      key={sw.id}
+                      type="button"
+                      className={`ab-hl-dot ${activeHighlightObj.color === sw.id ? 'active' : ''}`}
+                      style={{ background: sw.swatch }}
+                      title={sw.label}
+                      onClick={() => onUpdateHighlight(activeHighlightObj.id, { color: sw.id })}
+                    />
+                  ))}
+                </div>
+                <span className="ab-sel-sep" />
+                <div className="ab-sel-styles">
+                  {HIGHLIGHT_STYLES.map((st) => (
+                    <button
+                      key={st.id}
+                      type="button"
+                      className={`ab-hl-style-btn ${activeHighlightObj.style === st.id ? 'active' : ''}`}
+                      title={st.label}
+                      onClick={() => onUpdateHighlight(activeHighlightObj.id, { style: st.id })}
+                    >
+                      {st.id === 'highlight' ? (
+                        <span className="ab-style-glyph is-hl">A</span>
+                      ) : st.id === 'underline' ? (
+                        <span className="ab-style-glyph is-ul">U</span>
+                      ) : (
+                        <span className="ab-style-glyph is-sq">~</span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+                <span className="ab-sel-sep" />
+                <button
+                  type="button"
+                  className={`ab-bubble-ico-btn ${activeHighlightObj.pinned ? 'is-pinned' : ''}`}
+                  title={activeHighlightObj.pinned ? '取消精选' : '星标精选'}
+                  onClick={() =>
+                    onUpdateHighlight(activeHighlightObj.id, { pinned: !activeHighlightObj.pinned })
+                  }
+                >
+                  <Star size={13} fill={activeHighlightObj.pinned ? 'currentColor' : 'none'} />
+                </button>
+                <button
+                  type="button"
+                  className="ab-bubble-ico-btn"
+                  title="复制摘录与笔记"
+                  onClick={() => {
+                    void copyTextToClipboard(
+                      formatSingleHighlightMarkdown(activeHighlightObj, book)
+                    ).then((ok) => {
+                      if (ok) onNotify?.('已复制划线与笔记');
+                    });
+                  }}
+                >
+                  <Copy size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="ab-bubble-ico-btn is-danger"
+                  title="删除划线"
+                  onClick={() => {
+                    onDeleteHighlight(activeHighlightObj.id);
+                    setActiveAnnotation(null);
+                  }}
+                >
+                  <Trash2 size={13} />
+                </button>
+              </div>
+
+              {activeHighlightObj.note ? (
+                <div className="ab-bubble-note-preview">
+                  <NoteMarkdown text={activeHighlightObj.note} className="ab-bubble-md" />
+                  {activeHighlightObj.tags.length > 0 && (
+                    <div className="ab-bubble-tags">
+                      {activeHighlightObj.tags.map((t) => (
+                        <span key={t} className="note-tag-chip">
+                          #{t}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    className="ab-bubble-edit-link"
+                    onClick={() =>
+                      setActiveAnnotation((prev) => (prev ? { ...prev, editing: true } : null))
+                    }
+                  >
+                    <Edit3 size={12} /> 编辑笔记与标签
+                  </button>
+                </div>
+              ) : (
+                <div className="ab-bubble-empty-note">
+                  {activeHighlightObj.tags.length > 0 && (
+                    <div className="ab-bubble-tags">
+                      {activeHighlightObj.tags.map((t) => (
+                        <span key={t} className="note-tag-chip">
+                          #{t}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    className="ab-bubble-edit-link"
+                    onClick={() =>
+                      setActiveAnnotation((prev) => (prev ? { ...prev, editing: true } : null))
+                    }
+                  >
+                    <Edit3 size={12} /> 添加批注或标签
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -4597,6 +5131,52 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+      </div>
+
+      {/* Wide-screen Docked Right Companion Notes Sidebar (zero overlap with reading canvas) */}
+      {isNotesDockOpen && (
+        <aside
+          className="ab-notes-dock"
+          style={{ width: notesDockWidth }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div
+            className="ab-notes-dock-resizer"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="调整伴读笔记栏宽度"
+            onPointerDown={handleStartDockResize}
+          />
+          <ReaderNotesPanel
+            book={book}
+            tocTree={tocTree}
+            activeVolume={activeVolume}
+            currentChapterIndex={chapterIndex}
+            currentChapterTitle={currentChapterDisplayTitle}
+            highlights={highlights}
+            bookNotes={bookNotes}
+            suggestedTags={allNoteTags}
+            docked
+            canDock={canDockNotes}
+            onToggleDock={handleToggleNotesDock}
+            onClose={() => setNotesDockVisible(false)}
+            onJumpToHighlight={(hl) => {
+              jumpToLocation(hl, true);
+              triggerHighlightFlash(hl.cfi);
+            }}
+            onJumpToChapter={(chIdx) => {
+              jumpToChapter(chIdx, true);
+            }}
+            onUpdateHighlight={onUpdateHighlight}
+            onDeleteHighlight={onDeleteHighlight}
+            onCreateBookNote={onCreateBookNote}
+            onUpdateBookNote={onUpdateBookNote}
+            onDeleteBookNote={onDeleteBookNote}
+            onOpenExport={onOpenExport}
+            onNotify={onNotify}
+          />
+        </aside>
       )}
     </div>
   );

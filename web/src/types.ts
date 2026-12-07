@@ -9,7 +9,9 @@ export type CustomFontScope = 'body' | 'all';
 export type ColumnSetting = 'auto' | 1 | 2;
 export type PageTurnAnimation = 'slide' | 'none';
 export type PdfViewMode = 'fit-width' | 'fit-page' | 'dual';
-export type HighlightColor = 'yellow' | 'green' | 'blue' | 'pink' | 'purple' | 'underline';
+export type HighlightColor = 'yellow' | 'green' | 'blue' | 'pink' | 'purple' | 'red';
+export type HighlightStyle = 'highlight' | 'underline' | 'squiggly';
+export type BookNoteKind = 'book' | 'chapter';
 
 export interface Chapter {
   index: number;
@@ -56,10 +58,56 @@ export interface Highlight {
   cfi?: string;
   chapterTitle: string;
   pageNumber: number;
+  percent?: number;
   text: string;
   note?: string;
   color: HighlightColor;
+  style: HighlightStyle;
+  tags: string[];
+  pinned?: boolean;
   createdAt: string;
+  updatedAt?: string;
+}
+
+export interface HighlightPatchPayload {
+  note?: string;
+  color?: HighlightColor;
+  style?: HighlightStyle;
+  tags?: string[];
+  pinned?: boolean;
+}
+
+export interface BookNote {
+  id: string;
+  bookId: string;
+  kind: BookNoteKind;
+  chapterIndex: number;
+  chapterTitle?: string;
+  title?: string;
+  content: string;
+  tags: string[];
+  pinned?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BookNoteCreatePayload {
+  kind: BookNoteKind;
+  chapterIndex?: number;
+  chapterTitle?: string;
+  title?: string;
+  content: string;
+  tags?: string[];
+  pinned?: boolean;
+}
+
+export interface BookNotePatchPayload {
+  title?: string;
+  content?: string;
+  chapterIndex?: number;
+  chapterTitle?: string;
+  tags?: string[];
+  pinned?: boolean;
 }
 
 export interface Book {

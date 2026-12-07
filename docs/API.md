@@ -8,9 +8,9 @@
 | --- | --- | --- |
 | `GET /healthz` | 本地健康检查 | 校验 SQLite 连通性 |
 | `GET /folio/healthz` | 前缀健康检查 | 经认证入口校验服务可用性 |
-| `GET /folio/api/library` | 书库概览 | 支持 `?scope=normal\|hidden`（默认 `normal`）；返回当前模式下的藏书列表（含 `tocCount`、分卷数 `volumeCount`、实际章节数 `chapterCount`、精细阅读进度 `progressExact` 与在读分卷 `currentVolumeTitle`/`currentVolumePercent`，完整目录树由单书详情按需返回）、书签、划线批注、近 7 天阅读统计、年度目标、标签列表、系列汇总、状态统计及今日/本周阅读时长；保持 `Cache-Control: no-store`（不落浏览器磁盘缓存）并提供弱 `ETag` / `If-None-Match` 条件 `304` 校验 |
+| `GET /folio/api/library` | 书库概览 | 支持 `?scope=normal\|hidden`（默认 `normal`）；返回当前模式下的藏书列表（含 `tocCount`、分卷数 `volumeCount`、实际章节数 `chapterCount`、精细阅读进度 `progressExact` 与在读分卷 `currentVolumeTitle`/`currentVolumePercent`，完整目录树由单书详情按需返回）、书签、划线批注 `highlights`、自由笔记 `bookNotes`（整书总结与章节随笔）、近 7 天阅读统计、年度目标、标签列表、系列汇总、状态统计及今日/本周阅读时长；保持 `Cache-Control: no-store`（不落浏览器磁盘缓存）并提供弱 `ETag` / `If-None-Match` 条件 `304` 校验 |
 | `GET /folio/api/books` | 查询书籍 | 支持 `?scope=normal\|hidden`；`q` 支持书名、作者和系列的文字匹配，以及书名的拼音匹配；另支持 `status`、`format`、`tag`、`series`、`trashed`、`sort`、`limit`/`offset` |
-| `GET /folio/api/books/{id}` | 书籍详情 | 支持 `?scope=normal\|hidden` 作用域校验（跨模式返回 404）；返回完整元数据、标签、增强目录树 `toc`（含层级 `depth`、节点分类 `kind`、`wordCount`、`chapterCount` 与分卷扉页插图 `coverEntry`）、分卷/章节统计、最新阅读进度、书签与划线批注 |
+| `GET /folio/api/books/{id}` | 书籍详情 | 支持 `?scope=normal\|hidden` 作用域校验（跨模式返回 404）；返回完整元数据、标签、增强目录树 `toc`（含层级 `depth`、节点分类 `kind`、`wordCount`、`chapterCount` 与分卷扉页插图 `coverEntry`）、分卷/章节统计、最新阅读进度、书签、划线批注 `highlights` 与自由笔记 `bookNotes` |
 | `PATCH /folio/api/books/{id}` | 更新元数据与状态 | 支持 `?scope=normal\|hidden` 校验；修改书名、作者、系列、卷号、出版信息、简介、标签、`shelfStatus`、`hidden`，保持原件字节不变；将 `shelfStatus` 设为 `unread` 时同步清除该书的 `reading_progress`（保留书签、划线批注与累计阅读时长），设为 `archived` 时保留阅读进度 |
 | `POST /folio/api/books/{id}/reindex-toc` | 重刷分卷目录索引 | 支持 `?scope=normal\|hidden` 校验；从不可变原件只读重新解析目录层级、分卷扉页插图与字数/章数统计，仅更新 `toc_json`、`volume_count`、`chapter_count` 与 `word_count`，保留原件、自定义封面、元数据编辑、进度、书签与划线 |
 | `POST /folio/api/books/{id}/cover` | 替换封面 | 支持 `?scope=normal\|hidden` 校验；接收 `multipart/form-data` 图片并规范化缩放为安全 JPEG 存入 `derived/`，置 `cover_source='custom'` 并刷新调色板 |
@@ -39,9 +39,12 @@
 | `PUT /folio/api/books/{id}/progress` | 同步阅读进度 | 传入 `locator`/`cfi`、`chapterIndex`、`chapterTitle`、`percent`（支持小数精度如 `12.4`，同时在响应返回取整 `progressPercent` 与精确值 `progressExact` 以及实时 `currentVolumeTitle`/`currentVolumePercent`）、`deviceLabel`；校验时间戳防止旧端覆盖 |
 | `POST /folio/api/books/{id}/bookmarks` | 添加书签 | 传入 `locator`/`cfi`、`chapterIndex`、`chapterTitle`、`pageNumber`、`sectionPage`、`excerpt`、`percent` |
 | `DELETE /folio/api/books/{id}/bookmarks/{bid}` | 删除书签 | 移除指定书签 |
-| `POST /folio/api/books/{id}/highlights` | 新增或更新划线 | 传入 `chapterIndex`、`cfi`、`chapterTitle`、`pageNumber`、`text`、`note`、`color`（同书同 `cfi` 原地更新） |
-| `PATCH /folio/api/books/{id}/highlights/{hid}` | 修改划线笔记 | 更新指定划线的 `note` 字段 |
+| `POST /folio/api/books/{id}/highlights` | 新增或更新划线 | 传入 `chapterIndex`、`cfi`、`chapterTitle`、`pageNumber`、`percent`、`text`、`note`、`color`（`yellow`/`green`/`blue`/`pink`/`purple`/`red`）、`style`（`highlight`/`underline`/`squiggly`）、`tags`、`pinned`（同书同 `cfi` 原地更新） |
+| `PATCH /folio/api/books/{id}/highlights/{hid}` | 修改划线与笔记 | 按可选字段局部更新指定划线的 `note`、`color`、`style`、`tags`、`pinned` 并返回最新记录 |
 | `DELETE /folio/api/books/{id}/highlights/{hid}` | 删除划线 | 移除指定划线批注 |
+| `POST /folio/api/books/{id}/notes` | 新增自由笔记 | 传入 `kind`（`book` 整书总结 / `chapter` 章节随笔）、`chapterIndex`、`chapterTitle`、`title`、`content`（支持 Markdown）、`tags`、`pinned` |
+| `PATCH /folio/api/books/{id}/notes/{nid}` | 修改自由笔记 | 按可选字段局部更新指定自由笔记的 `title`、`content`、`chapterIndex`、`chapterTitle`、`tags`、`pinned` |
+| `DELETE /folio/api/books/{id}/notes/{nid}` | 删除自由笔记 | 移除指定自由笔记 |
 | `GET /folio/api/books/{id}/search?q=...` | 书内全文检索 | 返回命中列表（`chapterIndex`、`chapterTitle`、`snippet`）；支持可选 `fromChapter` 与 `toChapter`（闭区间章节范围，用于按分卷或仅已读防剧透检索）；`>=3` 字符且 `indexStatus='ready'` 时走 FTS5 trigram，短词或索引构建中自动回退 `book_chapters` `LIKE` 检索 |
 | `POST /folio/api/stats/sessions` | 上报阅读时长 | 支持 `?scope=normal\|hidden`；按会话 UUID 幂等更新 `activeSeconds` 与完读标记，并返回对应模式的最新近 7 天统计 |
 | `GET /folio/api/stats?range=7d\|30d\|all` | 获取阅读统计 | 支持 `?scope=normal\|hidden`；返回对应模式的按日分布、年度目标、已读书籍数与累计时长 |

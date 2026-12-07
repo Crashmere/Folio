@@ -4,30 +4,58 @@ import {
   ArrowUp,
   ArrowUpDown,
   BookOpen,
+  BookText,
   Bookmark as BookmarkIcon,
   Check,
   ChevronLeft,
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
+  Copy,
   Crosshair,
   Download,
   Edit3,
   Eye,
   EyeOff,
+  FilePlus2,
   FileText,
   ImagePlus,
   Layers,
   RefreshCw,
   Search,
+  Star,
   Trash2,
   X,
 } from 'lucide-react';
-import { Book, Bookmark, ReadingLocation, ShelfStatus, TocItem, VisibilityScope } from '../types';
+import {
+  Book,
+  Bookmark,
+  BookNote,
+  BookNoteCreatePayload,
+  BookNotePatchPayload,
+  Highlight,
+  HighlightColor,
+  HighlightPatchPayload,
+  ReadingLocation,
+  ShelfStatus,
+  TocItem,
+  VisibilityScope,
+} from '../types';
 import { BookCover } from '../components/BookCover';
+import { NoteEditorForm } from '../components/NoteEditorForm';
 import { getBookDownloadUrl, getEpubEntryUrl } from '../api';
 import { formatBytes, formatDuration, formatWordCount, shelfStatusLabel } from '../utils/format';
 import { getCachedBookToc, loadBookToc, prefetchEpubInit } from '../utils/foliateAdapter';
+import {
+  formatNoteRelativeDate,
+  formatSingleHighlightMarkdown,
+  getHighlightColorSpec,
+  groupBookAnnotationsByChapter,
+  HIGHLIGHT_COLORS,
+  noteTimestamp,
+} from '../utils/noteHelpers';
+import { NoteMarkdown } from '../utils/noteMarkdown';
+import { copyTextToClipboard } from '../utils/noteExport';
 import {
   buildTocTree,
   computeVolumeProgress,
@@ -58,6 +86,9 @@ interface BookDetailViewProps {
   scope: VisibilityScope;
   allBooks: Book[];
   bookmarks: Bookmark[];
+  highlights: Highlight[];
+  bookNotes: BookNote[];
+  allNoteTags: string[];
   activeTab: BookDetailTab;
   onSelectTab: (tab: BookDetailTab) => void;
   backLabel?: string;
@@ -69,6 +100,13 @@ interface BookDetailViewProps {
   onUploadCover: (bookId: string, file: File) => void;
   onReindexToc: (bookId: string) => Promise<Book | null>;
   onTrashBook: (bookId: string) => void;
+  onUpdateHighlight: (id: string, patch: HighlightPatchPayload) => void;
+  onDeleteHighlight: (id: string) => void;
+  onCreateBookNote: (payload: BookNoteCreatePayload) => void;
+  onUpdateBookNote: (id: string, patch: BookNotePatchPayload) => void;
+  onDeleteBookNote: (id: string) => void;
+  onOpenExport: () => void;
+  onNotify?: (msg: string) => void;
 }
 
 interface MetadataDraft {
@@ -89,6 +127,9 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
   scope,
   allBooks,
   bookmarks,
+  highlights,
+  bookNotes,
+  allNoteTags,
   activeTab,
   onSelectTab,
   backLabel = '返回书库',
@@ -100,6 +141,13 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
   onUploadCover,
   onReindexToc,
   onTrashBook,
+  onUpdateHighlight,
+  onDeleteHighlight,
+  onCreateBookNote,
+  onUpdateBookNote,
+  onDeleteBookNote,
+  onOpenExport,
+  onNotify,
 }) => {
   const [draft, setDraft] = useState<MetadataDraft | null>(null);
   const [confirmUnread, setConfirmUnread] = useState(false);
@@ -172,6 +220,16 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
   const [locatingActive, setLocatingActive] = useState(false);
   const [locatePulseSeq, setLocatePulseSeq] = useState(0);
   const [bookmarkScope, setBookmarkScope] = useState<'all' | 'volume'>('all');
+  const [notesQuery, setNotesQuery] = useState('');
+  const [notesKindFilter, setNotesKindFilter] = useState<'all' | 'annotated' | 'free' | 'pinned'>('all');
+  const [notesColorFilter, setNotesColorFilter] = useState<HighlightColor | null>(null);
+  const [notesTagFilter, setNotesTagFilter] = useState<string | null>(null);
+  const [notesSort, setNotesSort] = useState<'location' | 'recent'>('location');
+  const [editingSummary, setEditingSummary] = useState(false);
+  const [creatingChapterNote, setCreatingChapterNote] = useState(false);
+  const [newNoteChapterIdx, setNewNoteChapterIdx] = useState<number>(book.currentChapterIndex || 0);
+  const [editingHlId, setEditingHlId] = useState<string | null>(null);
+  const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
 
   useEffect(() => {
     const cached = getCachedBookToc(book);
@@ -346,6 +404,84 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
       return vol?.pos === activeVolume.pos;
     });
   }, [bookmarks, bookmarkScope, activeVolume, tocTree]);
+
+  // Notes & highlights filtering / grouping for detail view
+  const totalNotesCount = highlights.length + bookNotes.length;
+  const bookSummaryNote = useMemo(
+    () => bookNotes.find((n) => n.kind === 'book') ?? null,
+    [bookNotes]
+  );
+  const chapterFreeNotes = useMemo(
+    () => bookNotes.filter((n) => n.kind !== 'book'),
+    [bookNotes]
+  );
+
+  const filteredDetailHighlights = useMemo(() => {
+    if (notesKindFilter === 'free') return [];
+    const q = notesQuery.trim().toLowerCase();
+    return highlights.filter((hl) => {
+      if (notesKindFilter === 'annotated' && !hl.note?.trim()) return false;
+      if (notesKindFilter === 'pinned' && !hl.pinned) return false;
+      if (notesColorFilter && hl.color !== notesColorFilter) return false;
+      if (notesTagFilter && !hl.tags.includes(notesTagFilter)) return false;
+      if (q) {
+        const hay = `${hl.text}\n${hl.note ?? ''}\n${hl.chapterTitle}\n${hl.tags.join(' ')}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [highlights, notesKindFilter, notesColorFilter, notesTagFilter, notesQuery]);
+
+  const filteredDetailChapterNotes = useMemo(() => {
+    if (notesKindFilter === 'annotated' || notesColorFilter) return [];
+    const q = notesQuery.trim().toLowerCase();
+    return chapterFreeNotes.filter((note) => {
+      if (notesKindFilter === 'pinned' && !note.pinned) return false;
+      if (notesTagFilter && !note.tags.includes(notesTagFilter)) return false;
+      if (q) {
+        const hay = `${note.title ?? ''}\n${note.content}\n${note.chapterTitle ?? ''}\n${note.tags.join(' ')}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [chapterFreeNotes, notesKindFilter, notesColorFilter, notesTagFilter, notesQuery]);
+
+  const detailNoteGroups = useMemo(
+    () => groupBookAnnotationsByChapter(filteredDetailHighlights, filteredDetailChapterNotes, tocTree),
+    [filteredDetailHighlights, filteredDetailChapterNotes, tocTree]
+  );
+
+  const detailRecentFeed = useMemo(() => {
+    const list: Array<
+      | { entryType: 'highlight'; item: Highlight; ts: string }
+      | { entryType: 'note'; item: BookNote; ts: string }
+    > = [
+      ...filteredDetailHighlights.map((item) => ({
+        entryType: 'highlight' as const,
+        item,
+        ts: noteTimestamp(item),
+      })),
+      ...filteredDetailChapterNotes.map((item) => ({
+        entryType: 'note' as const,
+        item,
+        ts: noteTimestamp(item),
+      })),
+    ];
+    list.sort((a, b) => b.ts.localeCompare(a.ts));
+    return list;
+  }, [filteredDetailHighlights, filteredDetailChapterNotes]);
+
+  useEffect(() => {
+    setNotesQuery('');
+    setNotesKindFilter('all');
+    setNotesColorFilter(null);
+    setNotesTagFilter(null);
+    setEditingSummary(false);
+    setCreatingChapterNote(false);
+    setEditingHlId(null);
+    setEditingNoteId(null);
+    setNewNoteChapterIdx(book.currentChapterIndex || 0);
+  }, [book.id, book.currentChapterIndex]);
 
   useEffect(
     () => () => {
@@ -1040,13 +1176,18 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
         </div>
       )}
 
-      {/* Bottom Tabs: TOC / Bookmarks / File Info */}
+      {/* Bottom Tabs: TOC / Notes / Bookmarks / File Info */}
       <section ref={detailSectionRef} className="detail-bottom-section">
         <div ref={tabsBarRef} className="detail-tabs-bar">
           <div className="segmented">
             <button className={activeTab === 'toc' ? 'active' : ''} onClick={() => handleSelectTab('toc')}>
               目录大纲{structureLabel ? ` (${structureLabel})` : ''}
             </button>
+            {book.format !== 'pdf' && (
+              <button className={activeTab === 'notes' ? 'active' : ''} onClick={() => handleSelectTab('notes')}>
+                笔记与划线 ({totalNotesCount})
+              </button>
+            )}
             <button className={activeTab === 'bookmarks' ? 'active' : ''} onClick={() => handleSelectTab('bookmarks')}>
               书签 ({bookmarks.length})
             </button>
@@ -1344,6 +1485,546 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
                       </div>
                     </div>
                   )}
+                </>
+              )}
+            </div>
+          )}
+
+          {activeTab === 'notes' && (
+            <div className="detail-notes-wrap">
+              {book.format === 'pdf' ? (
+                <div style={{ color: 'var(--ui-text-secondary)', fontSize: 13 }}>
+                  PDF 暂未开启划线与笔记功能，目前支持 EPUB、MOBI、AZW3、TXT 与 Markdown 书籍。
+                </div>
+              ) : (
+                <>
+                  {/* Book Summary / Review Card */}
+                  <div className="detail-summary-card">
+                    <div className="detail-summary-head">
+                      <div className="detail-summary-title-group">
+                        <BookText size={15} color="var(--ui-accent)" />
+                        <span>整书总结 / 读后感</span>
+                      </div>
+                      {!editingSummary && (
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            style={{ padding: '4px 10px', fontSize: 12 }}
+                            onClick={() => setEditingSummary(true)}
+                          >
+                            <Edit3 size={12} /> {bookSummaryNote ? '编辑' : '撰写总结'}
+                          </button>
+                          {bookSummaryNote && (
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              style={{ padding: '4px 8px', fontSize: 12, color: 'var(--ui-danger)' }}
+                              onClick={() => onDeleteBookNote(bookSummaryNote.id)}
+                              title="删除整书总结"
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {editingSummary ? (
+                      <div style={{ marginTop: 10 }}>
+                        <NoteEditorForm
+                          mode="book-note"
+                          initialTitle={bookSummaryNote?.title ?? ''}
+                          initialContent={bookSummaryNote?.content ?? ''}
+                          initialTags={bookSummaryNote?.tags ?? []}
+                          initialPinned={Boolean(bookSummaryNote?.pinned)}
+                          titlePlaceholder="总结标题（可选，如 全书脉络 / 读后感）"
+                          placeholder="写下整本书的阅读感受、结构提炼或书评（支持 Markdown）…"
+                          suggestedTags={allNoteTags}
+                          onSubmit={(vals) => {
+                            if (bookSummaryNote) {
+                              onUpdateBookNote(bookSummaryNote.id, {
+                                title: vals.title ?? '',
+                                content: vals.content,
+                                tags: vals.tags,
+                                pinned: vals.pinned,
+                              });
+                            } else {
+                              onCreateBookNote({
+                                kind: 'book',
+                                title: vals.title,
+                                content: vals.content,
+                                tags: vals.tags,
+                                pinned: vals.pinned,
+                              });
+                            }
+                            setEditingSummary(false);
+                          }}
+                          onCancel={() => setEditingSummary(false)}
+                        />
+                      </div>
+                    ) : bookSummaryNote ? (
+                      <div className="detail-summary-body">
+                        {bookSummaryNote.title && (
+                          <div className="detail-summary-note-title">{bookSummaryNote.title}</div>
+                        )}
+                        <NoteMarkdown text={bookSummaryNote.content} />
+                        {bookSummaryNote.tags.length > 0 && (
+                          <div className="detail-note-tags" style={{ marginTop: 8 }}>
+                            {bookSummaryNote.tags.map((t) => (
+                              <span key={t} className="note-tag-chip">#{t}</span>
+                            ))}
+                          </div>
+                        )}
+                        <div className="detail-summary-meta">
+                          更新于 {formatNoteRelativeDate(bookSummaryNote.updatedAt)}
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="detail-summary-placeholder">
+                        还没有整书总结。可以在阅读中途梳理框架，或在完读后写下一段书评。
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Notes Toolbar */}
+                  <div className="detail-notes-toolbar">
+                    <div className="detail-notes-toolbar-left">
+                      <div className="detail-toc-search" style={{ minWidth: 180 }}>
+                        <Search size={13} className="detail-toc-search-ico" />
+                        <input
+                          value={notesQuery}
+                          onChange={(e) => setNotesQuery(e.target.value)}
+                          placeholder="搜摘录、批注或标签…"
+                          aria-label="筛选本书笔记"
+                        />
+                        {notesQuery && (
+                          <button
+                            type="button"
+                            className="detail-toc-search-clear"
+                            onClick={() => setNotesQuery('')}
+                            aria-label="清空笔记搜索"
+                          >
+                            <X size={12} />
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="pill-group">
+                        {(
+                          [
+                            ['all', '全部'],
+                            ['annotated', '仅批注'],
+                            ['free', '随笔'],
+                            ['pinned', '星标精选'],
+                          ] as const
+                        ).map(([k, label]) => (
+                          <button
+                            key={k}
+                            type="button"
+                            className={`filter-pill ${notesKindFilter === k ? 'active' : ''}`}
+                            onClick={() => setNotesKindFilter(k)}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="detail-notes-colors">
+                        <button
+                          type="button"
+                          className={`notes-export-color-all ${notesColorFilter === null ? 'active' : ''}`}
+                          onClick={() => setNotesColorFilter(null)}
+                        >
+                          全色
+                        </button>
+                        {HIGHLIGHT_COLORS.map((c) => (
+                          <button
+                            key={c.id}
+                            type="button"
+                            className={`note-color-dot ${notesColorFilter === c.id ? 'active' : ''}`}
+                            style={{ background: c.swatch }}
+                            title={`按${c.label}筛选`}
+                            onClick={() => setNotesColorFilter((cur) => (cur === c.id ? null : c.id))}
+                          >
+                            {notesColorFilter === c.id && <Check size={10} strokeWidth={3} color="#1D1D1F" />}
+                          </button>
+                        ))}
+                      </div>
+
+                      {notesTagFilter && (
+                        <button
+                          type="button"
+                          className="note-tag-chip active"
+                          onClick={() => setNotesTagFilter(null)}
+                        >
+                          #{notesTagFilter} ×
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="detail-notes-toolbar-right">
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{ padding: '6px 10px', fontSize: 12.5 }}
+                        onClick={() => setNotesSort((s) => (s === 'location' ? 'recent' : 'location'))}
+                      >
+                        <ArrowUpDown size={13} />
+                        {notesSort === 'location' ? '按章节顺序' : '按最近更新'}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{ padding: '6px 10px', fontSize: 12.5 }}
+                        onClick={() => setCreatingChapterNote((v) => !v)}
+                      >
+                        <FilePlus2 size={13} /> 写章节随笔
+                      </button>
+                      {totalNotesCount > 0 && (
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          style={{ padding: '6px 12px', fontSize: 12.5 }}
+                          onClick={onOpenExport}
+                        >
+                          <Download size={13} /> 导出笔记
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* New Chapter Note Composer */}
+                  {creatingChapterNote && (
+                    <div className="detail-note-composer">
+                      <div className="detail-note-composer-head">
+                        <span>新建章节随笔</span>
+                        {tocItems.length > 0 && (
+                          <select
+                            className="detail-toc-select"
+                            value={newNoteChapterIdx}
+                            onChange={(e) => setNewNoteChapterIdx(Number(e.target.value))}
+                            aria-label="选择关联章节"
+                          >
+                            {tocItems.slice(0, 300).map((t, i) => (
+                              <option key={`${t.index}-${i}`} value={t.index}>
+                                {t.title}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                      </div>
+                      <NoteEditorForm
+                        mode="book-note"
+                        titlePlaceholder="随笔标题（可选）"
+                        placeholder="写下针对该章节的想法或整理…"
+                        suggestedTags={allNoteTags}
+                        onSubmit={(vals) => {
+                          const chTitle =
+                            tocItems.find((t) => t.index === newNoteChapterIdx)?.title ||
+                            book.chapters[newNoteChapterIdx]?.title ||
+                            `第 ${newNoteChapterIdx + 1} 节`;
+                          onCreateBookNote({
+                            kind: 'chapter',
+                            chapterIndex: newNoteChapterIdx,
+                            chapterTitle: chTitle,
+                            title: vals.title,
+                            content: vals.content,
+                            tags: vals.tags,
+                            pinned: vals.pinned,
+                          });
+                          setCreatingChapterNote(false);
+                        }}
+                        onCancel={() => setCreatingChapterNote(false)}
+                      />
+                    </div>
+                  )}
+
+                  {/* Notes & Highlights Stream */}
+                  {(() => {
+                    const renderHlCard = (hl: Highlight, showChapterBadge: boolean) => {
+                      const spec = getHighlightColorSpec(hl.color);
+                      const isEditing = editingHlId === hl.id;
+                      const vol = showChapterBadge && tocTree.hasVolumes ? findVolumeForSpine(tocTree, hl.chapterIndex) : null;
+                      return (
+                        <div key={hl.id} className={`detail-note-card ${hl.pinned ? 'is-pinned' : ''}`}>
+                          <div className="detail-note-card-head">
+                            <div className="detail-note-card-loc">
+                              {showChapterBadge && (
+                                <>
+                                  {vol && <span className="detail-toc-vol-tag">{vol.shortLabel}</span>}
+                                  <span className="detail-note-ch-name">{hl.chapterTitle || `第 ${hl.chapterIndex + 1} 节`}</span>
+                                </>
+                              )}
+                              {hl.style !== 'highlight' && (
+                                <span className="detail-note-style-pill">
+                                  {hl.style === 'underline' ? '下划线' : '波浪线'}
+                                </span>
+                              )}
+                              <span className="detail-note-meta-muted">
+                                {hl.percent && hl.percent > 0 ? `${hl.percent.toFixed(1)}%` : `P.${hl.pageNumber}`}
+                                {' · '}
+                                {formatNoteRelativeDate(noteTimestamp(hl))}
+                              </span>
+                            </div>
+
+                            <div className="detail-note-card-actions">
+                              <button
+                                type="button"
+                                className="detail-note-act-btn"
+                                onClick={() => onOpenReader({ chapterIndex: hl.chapterIndex, cfi: hl.cfi })}
+                                title="跳转至阅读器原文位置"
+                              >
+                                <BookOpen size={12} /> 原文
+                              </button>
+                              <button
+                                type="button"
+                                className={`detail-note-act-btn ${hl.pinned ? 'is-pinned' : ''}`}
+                                onClick={() => onUpdateHighlight(hl.id, { pinned: !hl.pinned })}
+                                title={hl.pinned ? '取消精选' : '标记精选'}
+                              >
+                                <Star size={12} fill={hl.pinned ? 'currentColor' : 'none'} />
+                              </button>
+                              <button
+                                type="button"
+                                className="detail-note-act-btn"
+                                onClick={() => {
+                                  void copyTextToClipboard(formatSingleHighlightMarkdown(hl, book)).then((ok) => {
+                                    if (ok) onNotify?.('已复制划线与笔记');
+                                  });
+                                }}
+                                title="复制 Markdown"
+                              >
+                                <Copy size={12} />
+                              </button>
+                              <button
+                                type="button"
+                                className="detail-note-act-btn"
+                                onClick={() => {
+                                  setEditingNoteId(null);
+                                  setEditingHlId(hl.id);
+                                }}
+                                title="编辑"
+                              >
+                                <Edit3 size={12} />
+                              </button>
+                              <button
+                                type="button"
+                                className="detail-note-act-btn is-danger"
+                                onClick={() => onDeleteHighlight(hl.id)}
+                                title="删除"
+                              >
+                                <Trash2 size={12} />
+                              </button>
+                            </div>
+                          </div>
+
+                          <blockquote
+                            className="detail-note-quote"
+                            style={{ borderLeftColor: spec.stripe }}
+                          >
+                            {hl.text}
+                          </blockquote>
+
+                          {isEditing ? (
+                            <div style={{ marginTop: 10 }}>
+                              <NoteEditorForm
+                                mode="highlight"
+                                allowEmptyContent
+                                initialContent={hl.note ?? ''}
+                                initialColor={hl.color}
+                                initialStyle={hl.style}
+                                initialTags={hl.tags}
+                                initialPinned={Boolean(hl.pinned)}
+                                suggestedTags={allNoteTags}
+                                onSubmit={(vals) => {
+                                  onUpdateHighlight(hl.id, {
+                                    note: vals.content,
+                                    color: vals.color,
+                                    style: vals.style,
+                                    tags: vals.tags,
+                                    pinned: vals.pinned,
+                                  });
+                                  setEditingHlId(null);
+                                }}
+                                onCancel={() => setEditingHlId(null)}
+                              />
+                            </div>
+                          ) : (
+                            <>
+                              {hl.note && <NoteMarkdown text={hl.note} className="detail-note-md" />}
+                              {hl.tags.length > 0 && (
+                                <div className="detail-note-tags">
+                                  {hl.tags.map((tag) => (
+                                    <button
+                                      key={tag}
+                                      type="button"
+                                      className={`note-tag-chip ${notesTagFilter === tag ? 'active' : ''}`}
+                                      onClick={() => setNotesTagFilter((cur) => (cur === tag ? null : tag))}
+                                    >
+                                      #{tag}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      );
+                    };
+
+                    const renderChapterNote = (note: BookNote, showChapterBadge: boolean) => {
+                      const isEditing = editingNoteId === note.id;
+                      const vol = showChapterBadge && tocTree.hasVolumes ? findVolumeForSpine(tocTree, note.chapterIndex) : null;
+                      return (
+                        <div key={note.id} className={`detail-note-card is-free-note ${note.pinned ? 'is-pinned' : ''}`}>
+                          <div className="detail-note-card-head">
+                            <div className="detail-note-card-loc">
+                              <span className="ab-free-note-badge">章节随笔</span>
+                              {showChapterBadge && (
+                                <>
+                                  {vol && <span className="detail-toc-vol-tag">{vol.shortLabel}</span>}
+                                  <span className="detail-note-ch-name">{note.chapterTitle || `第 ${note.chapterIndex + 1} 节`}</span>
+                                </>
+                              )}
+                              <span className="detail-note-meta-muted">
+                                {formatNoteRelativeDate(noteTimestamp(note))}
+                              </span>
+                            </div>
+                            <div className="detail-note-card-actions">
+                              <button
+                                type="button"
+                                className="detail-note-act-btn"
+                                onClick={() => onOpenReader({ chapterIndex: note.chapterIndex })}
+                                title="进入该章"
+                              >
+                                <BookOpen size={12} /> 本章
+                              </button>
+                              <button
+                                type="button"
+                                className={`detail-note-act-btn ${note.pinned ? 'is-pinned' : ''}`}
+                                onClick={() => onUpdateBookNote(note.id, { pinned: !note.pinned })}
+                                title={note.pinned ? '取消精选' : '标记精选'}
+                              >
+                                <Star size={12} fill={note.pinned ? 'currentColor' : 'none'} />
+                              </button>
+                              <button
+                                type="button"
+                                className="detail-note-act-btn"
+                                onClick={() => {
+                                  setEditingHlId(null);
+                                  setEditingNoteId(note.id);
+                                }}
+                                title="编辑"
+                              >
+                                <Edit3 size={12} />
+                              </button>
+                              <button
+                                type="button"
+                                className="detail-note-act-btn is-danger"
+                                onClick={() => onDeleteBookNote(note.id)}
+                                title="删除"
+                              >
+                                <Trash2 size={12} />
+                              </button>
+                            </div>
+                          </div>
+
+                          {isEditing ? (
+                            <div style={{ marginTop: 10 }}>
+                              <NoteEditorForm
+                                mode="book-note"
+                                initialTitle={note.title ?? ''}
+                                initialContent={note.content}
+                                initialTags={note.tags}
+                                initialPinned={Boolean(note.pinned)}
+                                suggestedTags={allNoteTags}
+                                onSubmit={(vals) => {
+                                  onUpdateBookNote(note.id, {
+                                    title: vals.title ?? '',
+                                    content: vals.content,
+                                    tags: vals.tags,
+                                    pinned: vals.pinned,
+                                  });
+                                  setEditingNoteId(null);
+                                }}
+                                onCancel={() => setEditingNoteId(null)}
+                              />
+                            </div>
+                          ) : (
+                            <>
+                              {note.title && <div className="detail-free-note-title">{note.title}</div>}
+                              <NoteMarkdown text={note.content} className="detail-note-md" />
+                              {note.tags.length > 0 && (
+                                <div className="detail-note-tags">
+                                  {note.tags.map((tag) => (
+                                    <button
+                                      key={tag}
+                                      type="button"
+                                      className={`note-tag-chip ${notesTagFilter === tag ? 'active' : ''}`}
+                                      onClick={() => setNotesTagFilter((cur) => (cur === tag ? null : tag))}
+                                    >
+                                      #{tag}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      );
+                    };
+
+                    const isEmpty =
+                      notesSort === 'location'
+                        ? detailNoteGroups.length === 0
+                        : detailRecentFeed.length === 0;
+
+                    if (isEmpty) {
+                      return (
+                        <div className="detail-notes-empty">
+                          {highlights.length === 0 && chapterFreeNotes.length === 0
+                            ? '本书还没有划线或章节随笔。进入阅读器选中文字即可高亮批注，或点击上方「写章节随笔」。'
+                            : '当前筛选条件下没有匹配的笔记。'}
+                        </div>
+                      );
+                    }
+
+                    if (notesSort === 'location') {
+                      return (
+                        <div className="detail-notes-groups">
+                          {detailNoteGroups.map((grp) => (
+                            <div key={grp.chapterIndex} className="detail-notes-ch-section">
+                              <div className="detail-notes-ch-heading">
+                                <span>
+                                  {grp.volume && <span className="detail-toc-vol-tag" style={{ marginRight: 6 }}>{grp.volume.shortLabel}</span>}
+                                  {grp.chapterTitle}
+                                </span>
+                                <span className="detail-notes-ch-count">{grp.entries.length} 条</span>
+                              </div>
+                              <div className="detail-notes-card-list">
+                                {grp.entries.map((entry) =>
+                                  entry.entryType === 'highlight'
+                                    ? renderHlCard(entry.item, false)
+                                    : renderChapterNote(entry.item, false)
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <div className="detail-notes-card-list">
+                        {detailRecentFeed.map((entry) =>
+                          entry.entryType === 'highlight'
+                            ? renderHlCard(entry.item, true)
+                            : renderChapterNote(entry.item, true)
+                        )}
+                      </div>
+                    );
+                  })()}
                 </>
               )}
             </div>

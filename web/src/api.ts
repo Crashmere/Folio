@@ -2,10 +2,15 @@ import type {
   Book,
   BookFormat,
   Bookmark,
+  BookNote,
+  BookNoteCreatePayload,
+  BookNotePatchPayload,
   Chapter,
   DailyStat,
   Highlight,
   HighlightColor,
+  HighlightPatchPayload,
+  HighlightStyle,
   ShelfStatus,
   VisibilityScope,
 } from './types';
@@ -28,6 +33,7 @@ export interface LibraryPayload {
   books: Book[];
   bookmarks: Bookmark[];
   highlights: Highlight[];
+  bookNotes: BookNote[];
   dailyStats: DailyStat[];
   annualGoal: number;
 }
@@ -312,9 +318,13 @@ export async function saveHighlightApi(
   payload: {
     chapterIndex: number;
     pageNumber: number;
+    percent?: number;
     text: string;
     color: HighlightColor;
+    style?: HighlightStyle;
     note?: string;
+    tags?: string[];
+    pinned?: boolean;
     chapterTitle: string;
     cfi?: string;
   }
@@ -326,16 +336,16 @@ export async function saveHighlightApi(
   return data.highlight;
 }
 
-export async function updateHighlightNoteApi(
+export async function updateHighlightApi(
   bookId: string,
   highlightId: string,
-  note: string
+  patch: HighlightPatchPayload
 ): Promise<Highlight> {
   const data = await requestJSON<{ highlight: Highlight }>(
     `/books/${encodeURIComponent(bookId)}/highlights/${encodeURIComponent(highlightId)}`,
     {
       method: 'PATCH',
-      body: JSON.stringify({ note }),
+      body: JSON.stringify(patch),
     }
   );
   return data.highlight;
@@ -344,6 +354,39 @@ export async function updateHighlightNoteApi(
 export async function deleteHighlightApi(bookId: string, highlightId: string): Promise<void> {
   await requestJSON<{ ok: boolean }>(
     `/books/${encodeURIComponent(bookId)}/highlights/${encodeURIComponent(highlightId)}`,
+    { method: 'DELETE' }
+  );
+}
+
+export async function createBookNoteApi(
+  bookId: string,
+  payload: BookNoteCreatePayload
+): Promise<BookNote> {
+  const data = await requestJSON<{ note: BookNote }>(`/books/${encodeURIComponent(bookId)}/notes`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  return data.note;
+}
+
+export async function updateBookNoteApi(
+  bookId: string,
+  noteId: string,
+  patch: BookNotePatchPayload
+): Promise<BookNote> {
+  const data = await requestJSON<{ note: BookNote }>(
+    `/books/${encodeURIComponent(bookId)}/notes/${encodeURIComponent(noteId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }
+  );
+  return data.note;
+}
+
+export async function deleteBookNoteApi(bookId: string, noteId: string): Promise<void> {
+  await requestJSON<{ ok: boolean }>(
+    `/books/${encodeURIComponent(bookId)}/notes/${encodeURIComponent(noteId)}`,
     { method: 'DELETE' }
   );
 }

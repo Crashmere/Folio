@@ -91,16 +91,35 @@ type Bookmark struct {
 }
 
 type Highlight struct {
-	ID           string `json:"id"`
-	BookID       string `json:"bookId"`
-	ChapterIndex int    `json:"chapterIndex"`
-	Cfi          string `json:"cfi,omitempty"`
-	ChapterTitle string `json:"chapterTitle"`
-	PageNumber   int    `json:"pageNumber"`
-	Text         string `json:"text"`
-	Note         string `json:"note,omitempty"`
-	Color        string `json:"color"`
-	CreatedAt    string `json:"createdAt"`
+	ID           string   `json:"id"`
+	BookID       string   `json:"bookId"`
+	ChapterIndex int      `json:"chapterIndex"`
+	Cfi          string   `json:"cfi,omitempty"`
+	ChapterTitle string   `json:"chapterTitle"`
+	PageNumber   int      `json:"pageNumber"`
+	Percent      float64  `json:"percent,omitempty"`
+	Text         string   `json:"text"`
+	Note         string   `json:"note,omitempty"`
+	Color        string   `json:"color"`
+	Style        string   `json:"style"`
+	Tags         []string `json:"tags"`
+	Pinned       bool     `json:"pinned,omitempty"`
+	CreatedAt    string   `json:"createdAt"`
+	UpdatedAt    string   `json:"updatedAt,omitempty"`
+}
+
+type BookNote struct {
+	ID           string   `json:"id"`
+	BookID       string   `json:"bookId"`
+	Kind         string   `json:"kind"`
+	ChapterIndex int      `json:"chapterIndex"`
+	ChapterTitle string   `json:"chapterTitle,omitempty"`
+	Title        string   `json:"title,omitempty"`
+	Content      string   `json:"content"`
+	Tags         []string `json:"tags"`
+	Pinned       bool     `json:"pinned,omitempty"`
+	CreatedAt    string   `json:"createdAt"`
+	UpdatedAt    string   `json:"updatedAt"`
 }
 
 type DailyStat struct {
@@ -145,6 +164,7 @@ type LibraryResponse struct {
 	Books         []Book          `json:"books"`
 	Bookmarks     []Bookmark      `json:"bookmarks"`
 	Highlights    []Highlight     `json:"highlights"`
+	BookNotes     []BookNote      `json:"bookNotes"`
 	DailyStats    []DailyStat     `json:"dailyStats"`
 	AnnualGoal    int             `json:"annualGoal"`
 	Tags          []string        `json:"tags"`
@@ -199,13 +219,44 @@ type BookmarkInput struct {
 }
 
 type HighlightInput struct {
-	ChapterIndex int    `json:"chapterIndex"`
-	Cfi          string `json:"cfi"`
-	ChapterTitle string `json:"chapterTitle"`
-	PageNumber   int    `json:"pageNumber"`
-	Text         string `json:"text"`
-	Note         string `json:"note"`
-	Color        string `json:"color"`
+	ChapterIndex int      `json:"chapterIndex"`
+	Cfi          string   `json:"cfi"`
+	ChapterTitle string   `json:"chapterTitle"`
+	PageNumber   int      `json:"pageNumber"`
+	Percent      float64  `json:"percent"`
+	Text         string   `json:"text"`
+	Note         string   `json:"note"`
+	Color        string   `json:"color"`
+	Style        string   `json:"style"`
+	Tags         []string `json:"tags"`
+	Pinned       *bool    `json:"pinned"`
+}
+
+type HighlightPatch struct {
+	Note   *string   `json:"note"`
+	Color  *string   `json:"color"`
+	Style  *string   `json:"style"`
+	Tags   *[]string `json:"tags"`
+	Pinned *bool     `json:"pinned"`
+}
+
+type BookNoteInput struct {
+	Kind         string   `json:"kind"`
+	ChapterIndex int      `json:"chapterIndex"`
+	ChapterTitle string   `json:"chapterTitle"`
+	Title        string   `json:"title"`
+	Content      string   `json:"content"`
+	Tags         []string `json:"tags"`
+	Pinned       bool     `json:"pinned"`
+}
+
+type BookNotePatch struct {
+	Title        *string   `json:"title"`
+	Content      *string   `json:"content"`
+	ChapterIndex *int      `json:"chapterIndex"`
+	ChapterTitle *string   `json:"chapterTitle"`
+	Tags         *[]string `json:"tags"`
+	Pinned       *bool     `json:"pinned"`
 }
 
 type SessionInput struct {

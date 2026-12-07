@@ -20,7 +20,7 @@ declare module '*/vendor/foliate-js/view.js' {
       swipeStart?: () => boolean;
       swipeMove?: (deltaX: number) => void;
       swipeEnd?: (velocityX: number) => void;
-      getContents?: () => Array<{ index: number; doc: Document }>;
+      getContents?: () => Array<{ index: number; doc: Document; overlayer?: Overlayer }>;
       destroy?: () => void;
     };
     lastLocation?: {
@@ -38,7 +38,13 @@ declare module '*/vendor/foliate-js/view.js' {
     goLeft(): Promise<void>;
     goRight(): Promise<void>;
     getCFI(index: number, range?: Range): string;
-    addAnnotation(annotation: { value: string; color: string }): Promise<unknown>;
+    addAnnotation(annotation: {
+      value: string;
+      color?: string;
+      style?: string;
+      hasNote?: boolean;
+      flash?: boolean;
+    }): Promise<unknown>;
     deleteAnnotation(annotation: { value: string }): Promise<unknown>;
     resolveNavigation(target: any): { index: number; anchor?: any };
     search(opts: { query: string; index?: number; wholeWords?: boolean; matchCase?: boolean }): AsyncGenerator<any, void, unknown>;
@@ -64,7 +70,14 @@ declare module '*/vendor/foliate-js/paginator.js' {}
 
 declare module '*/vendor/foliate-js/overlayer.js' {
   export class Overlayer {
+    hitTest(point: { x: number; y: number }): [string?, Range?];
     static highlight(rects: Iterable<DOMRect>, options?: { color?: string }): SVGElement;
-    static underline(rects: Iterable<DOMRect>, options?: { color?: string; writingMode?: string }): SVGElement;
+    static underline(rects: Iterable<DOMRect>, options?: { color?: string; width?: number; writingMode?: string }): SVGElement;
+    static squiggly(rects: Iterable<DOMRect>, options?: { color?: string; width?: number; writingMode?: string }): SVGElement;
+    static outline(rects: Iterable<DOMRect>, options?: { color?: string; width?: number; radius?: number }): SVGElement;
   }
+}
+
+declare module '*/vendor/foliate-js/epubcfi.js' {
+  export function compare(a: string, b: string): number;
 }

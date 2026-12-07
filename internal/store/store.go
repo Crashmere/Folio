@@ -44,7 +44,83 @@ var validShelfStatuses = map[string]bool{
 }
 
 var validHighlightColors = map[string]bool{
-	"yellow": true, "green": true, "blue": true, "pink": true, "purple": true, "underline": true,
+	"yellow": true, "green": true, "blue": true, "pink": true, "purple": true, "red": true,
+}
+
+var validHighlightStyles = map[string]bool{
+	"highlight": true, "underline": true, "squiggly": true,
+}
+
+var validBookNoteKinds = map[string]bool{
+	"book": true, "chapter": true,
+}
+
+func normalizeHighlightAppearance(rawColor, rawStyle string) (string, string) {
+	color := strings.TrimSpace(rawColor)
+	style := strings.TrimSpace(rawStyle)
+	if color == "underline" {
+		if style == "" {
+			style = "underline"
+		}
+		color = "red"
+	}
+	if !validHighlightColors[color] {
+		color = "yellow"
+	}
+	if !validHighlightStyles[style] {
+		style = "highlight"
+	}
+	return color, style
+}
+
+func normalizeNoteTags(raw []string) []string {
+	if len(raw) == 0 {
+		return []string{}
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, t := range raw {
+		clean := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(t), "#"))
+		if clean == "" {
+			continue
+		}
+		if len([]rune(clean)) > 32 {
+			clean = string([]rune(clean)[:32])
+		}
+		key := strings.ToLower(clean)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, clean)
+		if len(out) >= 20 {
+			break
+		}
+	}
+	return out
+}
+
+func marshalNoteTags(tags []string) string {
+	norm := normalizeNoteTags(tags)
+	if len(norm) == 0 {
+		return "[]"
+	}
+	b, err := json.Marshal(norm)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
+func unmarshalNoteTags(raw string) []string {
+	if raw == "" || raw == "[]" {
+		return []string{}
+	}
+	var tags []string
+	if err := json.Unmarshal([]byte(raw), &tags); err != nil {
+		return []string{}
+	}
+	return normalizeNoteTags(tags)
 }
 
 type Store struct {
@@ -274,13 +350,32 @@ func (s *Store) initSchema() error {
 			cfi TEXT NOT NULL DEFAULT '',
 			chapter_title TEXT NOT NULL DEFAULT '',
 			page_number INTEGER NOT NULL DEFAULT 1,
+			percent REAL NOT NULL DEFAULT 0,
 			text TEXT NOT NULL,
 			note TEXT NOT NULL DEFAULT '',
 			color TEXT NOT NULL DEFAULT 'yellow',
+			style TEXT NOT NULL DEFAULT 'highlight',
+			tags_json TEXT NOT NULL DEFAULT '[]',
+			pinned INTEGER NOT NULL DEFAULT 0,
 			created_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_highlights_book ON highlights(book_id, created_at DESC);`,
+
+		`CREATE TABLE IF NOT EXISTS book_notes (
+			id TEXT PRIMARY KEY,
+			book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+			kind TEXT NOT NULL DEFAULT 'chapter',
+			chapter_index INTEGER NOT NULL DEFAULT 0,
+			chapter_title TEXT NOT NULL DEFAULT '',
+			title TEXT NOT NULL DEFAULT '',
+			content TEXT NOT NULL DEFAULT '',
+			tags_json TEXT NOT NULL DEFAULT '[]',
+			pinned INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_book_notes_book ON book_notes(book_id, kind, chapter_index, updated_at DESC);`,
 
 		`CREATE TABLE IF NOT EXISTS reading_sessions (
 			id TEXT PRIMARY KEY,
@@ -349,6 +444,22 @@ func (s *Store) initSchema() error {
 	}
 	if err := s.ensureColumn("uploads", "scope", "TEXT NOT NULL DEFAULT 'normal'"); err != nil {
 		return fmt.Errorf("migrate uploads.scope: %w", err)
+	}
+	if err := s.ensureColumn("highlights", "style", "TEXT NOT NULL DEFAULT 'highlight'"); err != nil {
+		return fmt.Errorf("migrate highlights.style: %w", err)
+	}
+	if err := s.ensureColumn("highlights", "percent", "REAL NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("migrate highlights.percent: %w", err)
+	}
+	if err := s.ensureColumn("highlights", "tags_json", "TEXT NOT NULL DEFAULT '[]'"); err != nil {
+		return fmt.Errorf("migrate highlights.tags_json: %w", err)
+	}
+	if err := s.ensureColumn("highlights", "pinned", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("migrate highlights.pinned: %w", err)
+	}
+	// Normalize legacy color='underline' highlights to style='underline', color='red'.
+	if _, err := s.db.Exec(`UPDATE highlights SET style = 'underline', color = 'red' WHERE color = 'underline' AND style = 'highlight';`); err != nil {
+		return fmt.Errorf("normalize legacy underline highlights: %w", err)
 	}
 	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_books_hidden ON books(hidden);`); err != nil {
 		return fmt.Errorf("create idx_books_hidden: %w", err)
@@ -445,6 +556,10 @@ func (s *Store) Library(ctx context.Context, scope string) (*LibraryResponse, er
 	if err != nil {
 		return nil, err
 	}
+	bookNotes, err := s.listBookNotesInternal(ctx, "", scope)
+	if err != nil {
+		return nil, err
+	}
 	dailyStats, err := s.DailyStats(ctx, 7, scope)
 	if err != nil {
 		return nil, err
@@ -504,6 +619,7 @@ func (s *Store) Library(ctx context.Context, scope string) (*LibraryResponse, er
 		Books:         books,
 		Bookmarks:     bookmarks,
 		Highlights:    highlights,
+		BookNotes:     bookNotes,
 		DailyStats:    dailyStats,
 		AnnualGoal:    goal,
 		Tags:          tags,
@@ -1479,14 +1595,14 @@ func (s *Store) listHighlightsInternal(ctx context.Context, bookID, scope string
 	var err error
 	if bookID != "" {
 		rows, err = s.rdb.QueryContext(ctx, `
-			SELECT id, book_id, chapter_index, cfi, chapter_title, page_number, text, note, color, created_at
+			SELECT id, book_id, chapter_index, cfi, chapter_title, page_number, percent, text, note, color, style, tags_json, pinned, created_at, updated_at
 			FROM highlights WHERE book_id = ? ORDER BY created_at DESC`, bookID)
 	} else {
 		rows, err = s.rdb.QueryContext(ctx, `
-			SELECT hl.id, hl.book_id, hl.chapter_index, hl.cfi, hl.chapter_title, hl.page_number, hl.text, hl.note, hl.color, hl.created_at
+			SELECT hl.id, hl.book_id, hl.chapter_index, hl.cfi, hl.chapter_title, hl.page_number, hl.percent, hl.text, hl.note, hl.color, hl.style, hl.tags_json, hl.pinned, hl.created_at, hl.updated_at
 			FROM highlights hl
 			JOIN books b ON b.id = hl.book_id
-			WHERE b.hidden = ?
+			WHERE b.hidden = ? AND b.trashed_at IS NULL
 			ORDER BY hl.created_at DESC`, scopeHiddenFlag(scope))
 	}
 	if err != nil {
@@ -1496,9 +1612,17 @@ func (s *Store) listHighlightsInternal(ctx context.Context, bookID, scope string
 	out := make([]Highlight, 0)
 	for rows.Next() {
 		var h Highlight
-		if err := rows.Scan(&h.ID, &h.BookID, &h.ChapterIndex, &h.Cfi, &h.ChapterTitle, &h.PageNumber, &h.Text, &h.Note, &h.Color, &h.CreatedAt); err != nil {
+		var tagsJSON string
+		var pinnedInt int
+		if err := rows.Scan(
+			&h.ID, &h.BookID, &h.ChapterIndex, &h.Cfi, &h.ChapterTitle, &h.PageNumber, &h.Percent,
+			&h.Text, &h.Note, &h.Color, &h.Style, &tagsJSON, &pinnedInt, &h.CreatedAt, &h.UpdatedAt,
+		); err != nil {
 			return nil, err
 		}
+		h.Color, h.Style = normalizeHighlightAppearance(h.Color, h.Style)
+		h.Tags = unmarshalNoteTags(tagsJSON)
+		h.Pinned = pinnedInt != 0
 		out = append(out, h)
 	}
 	return out, rows.Err()
@@ -1515,26 +1639,50 @@ func (s *Store) SaveHighlight(ctx context.Context, bookID string, in HighlightIn
 	if text == "" {
 		return nil, fmt.Errorf("%w: highlight text required", ErrInvalid)
 	}
-	color := strings.TrimSpace(in.Color)
-	if !validHighlightColors[color] {
-		color = "yellow"
-	}
+	color, style := normalizeHighlightAppearance(in.Color, in.Style)
 	now := nowUTC()
 	cfi := strings.TrimSpace(in.Cfi)
+	pct := in.Percent
+	if pct < 0 {
+		pct = 0
+	} else if pct > 100 {
+		pct = 100
+	}
 
 	// Upsert if exact same bookId + cfi already exists
 	if cfi != "" {
-		var existingID, createdAt, existingNote string
-		err := s.db.QueryRowContext(ctx, `SELECT id, created_at, note FROM highlights WHERE book_id = ? AND cfi = ?`, bookID, cfi).
-			Scan(&existingID, &createdAt, &existingNote)
+		var (
+			existingID, createdAt, existingNote, existingTagsJSON string
+			existingPinned                                        int
+			existingPercent                                       float64
+		)
+		err := s.db.QueryRowContext(ctx, `
+			SELECT id, created_at, note, tags_json, pinned, percent
+			FROM highlights WHERE book_id = ? AND cfi = ?`, bookID, cfi).
+			Scan(&existingID, &createdAt, &existingNote, &existingTagsJSON, &existingPinned, &existingPercent)
 		if err == nil {
-			note := in.Note
+			note := strings.TrimSpace(in.Note)
 			if note == "" {
 				note = existingNote
 			}
+			tags := unmarshalNoteTags(existingTagsJSON)
+			if in.Tags != nil {
+				tags = normalizeNoteTags(in.Tags)
+			}
+			pinned := existingPinned != 0
+			if in.Pinned != nil {
+				pinned = *in.Pinned
+			}
+			if pct == 0 && existingPercent > 0 {
+				pct = existingPercent
+			}
+			pinnedInt := 0
+			if pinned {
+				pinnedInt = 1
+			}
 			if _, err := s.db.ExecContext(ctx, `
-				UPDATE highlights SET color = ?, note = ?, updated_at = ? WHERE id = ?`,
-				color, note, now, existingID); err != nil {
+				UPDATE highlights SET color = ?, style = ?, note = ?, percent = ?, tags_json = ?, pinned = ?, updated_at = ? WHERE id = ?`,
+				color, style, note, pct, marshalNoteTags(tags), pinnedInt, now, existingID); err != nil {
 				return nil, err
 			}
 			return &Highlight{
@@ -1544,12 +1692,24 @@ func (s *Store) SaveHighlight(ctx context.Context, bookID string, in HighlightIn
 				Cfi:          cfi,
 				ChapterTitle: strings.TrimSpace(in.ChapterTitle),
 				PageNumber:   max(1, in.PageNumber),
+				Percent:      pct,
 				Text:         text,
 				Note:         note,
 				Color:        color,
+				Style:        style,
+				Tags:         tags,
+				Pinned:       pinned,
 				CreatedAt:    createdAt,
+				UpdatedAt:    now,
 			}, nil
 		}
+	}
+
+	tags := normalizeNoteTags(in.Tags)
+	pinned := in.Pinned != nil && *in.Pinned
+	pinnedInt := 0
+	if pinned {
+		pinnedInt = 1
 	}
 
 	h := Highlight{
@@ -1559,40 +1719,77 @@ func (s *Store) SaveHighlight(ctx context.Context, bookID string, in HighlightIn
 		Cfi:          cfi,
 		ChapterTitle: strings.TrimSpace(in.ChapterTitle),
 		PageNumber:   max(1, in.PageNumber),
+		Percent:      pct,
 		Text:         text,
 		Note:         strings.TrimSpace(in.Note),
 		Color:        color,
+		Style:        style,
+		Tags:         tags,
+		Pinned:       pinned,
 		CreatedAt:    now,
+		UpdatedAt:    now,
 	}
 	if _, err := s.db.ExecContext(ctx, `
-		INSERT INTO highlights (id, book_id, chapter_index, cfi, chapter_title, page_number, text, note, color, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, h.ID, h.BookID, h.ChapterIndex, h.Cfi, h.ChapterTitle, h.PageNumber, h.Text, h.Note, h.Color, h.CreatedAt, now); err != nil {
+		INSERT INTO highlights (id, book_id, chapter_index, cfi, chapter_title, page_number, percent, text, note, color, style, tags_json, pinned, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, h.ID, h.BookID, h.ChapterIndex, h.Cfi, h.ChapterTitle, h.PageNumber, h.Percent, h.Text, h.Note, h.Color, h.Style, marshalNoteTags(h.Tags), pinnedInt, h.CreatedAt, h.UpdatedAt); err != nil {
 		return nil, err
 	}
 	return &h, nil
 }
 
-func (s *Store) UpdateHighlight(ctx context.Context, bookID, highlightID string, note *string, color *string) (*Highlight, error) {
+func (s *Store) UpdateHighlight(ctx context.Context, bookID, highlightID string, patch HighlightPatch) (*Highlight, error) {
 	var h Highlight
+	var tagsJSON string
+	var pinnedInt int
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, book_id, chapter_index, cfi, chapter_title, page_number, text, note, color, created_at
+		SELECT id, book_id, chapter_index, cfi, chapter_title, page_number, percent, text, note, color, style, tags_json, pinned, created_at, updated_at
 		FROM highlights WHERE id = ? AND book_id = ?`, highlightID, bookID).
-		Scan(&h.ID, &h.BookID, &h.ChapterIndex, &h.Cfi, &h.ChapterTitle, &h.PageNumber, &h.Text, &h.Note, &h.Color, &h.CreatedAt)
+		Scan(&h.ID, &h.BookID, &h.ChapterIndex, &h.Cfi, &h.ChapterTitle, &h.PageNumber, &h.Percent, &h.Text, &h.Note, &h.Color, &h.Style, &tagsJSON, &pinnedInt, &h.CreatedAt, &h.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	if note != nil {
-		h.Note = strings.TrimSpace(*note)
+	h.Color, h.Style = normalizeHighlightAppearance(h.Color, h.Style)
+	h.Tags = unmarshalNoteTags(tagsJSON)
+	h.Pinned = pinnedInt != 0
+
+	if patch.Note != nil {
+		h.Note = strings.TrimSpace(*patch.Note)
 	}
-	if color != nil && validHighlightColors[*color] {
-		h.Color = *color
+	if patch.Color != nil {
+		c := strings.TrimSpace(*patch.Color)
+		if c == "underline" {
+			h.Color = "red"
+			if patch.Style == nil {
+				h.Style = "underline"
+			}
+		} else if validHighlightColors[c] {
+			h.Color = c
+		}
 	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE highlights SET note = ?, color = ?, updated_at = ? WHERE id = ?`,
-		h.Note, h.Color, nowUTC(), h.ID); err != nil {
+	if patch.Style != nil {
+		st := strings.TrimSpace(*patch.Style)
+		if validHighlightStyles[st] {
+			h.Style = st
+		}
+	}
+	if patch.Tags != nil {
+		h.Tags = normalizeNoteTags(*patch.Tags)
+	}
+	if patch.Pinned != nil {
+		h.Pinned = *patch.Pinned
+	}
+	h.UpdatedAt = nowUTC()
+	nextPinned := 0
+	if h.Pinned {
+		nextPinned = 1
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE highlights SET note = ?, color = ?, style = ?, tags_json = ?, pinned = ?, updated_at = ? WHERE id = ?`,
+		h.Note, h.Color, h.Style, marshalNoteTags(h.Tags), nextPinned, h.UpdatedAt, h.ID); err != nil {
 		return nil, err
 	}
 	return &h, nil
@@ -1600,6 +1797,165 @@ func (s *Store) UpdateHighlight(ctx context.Context, bookID, highlightID string,
 
 func (s *Store) DeleteHighlight(ctx context.Context, bookID, highlightID string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM highlights WHERE id = ? AND book_id = ?`, highlightID, bookID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// Book Notes (standalone book summaries & chapter thoughts)
+func (s *Store) ListBookNotes(ctx context.Context, bookID string) ([]BookNote, error) {
+	return s.listBookNotesInternal(ctx, bookID, "")
+}
+
+func (s *Store) listBookNotesInternal(ctx context.Context, bookID, scope string) ([]BookNote, error) {
+	var rows *sql.Rows
+	var err error
+	if bookID != "" {
+		rows, err = s.rdb.QueryContext(ctx, `
+			SELECT id, book_id, kind, chapter_index, chapter_title, title, content, tags_json, pinned, created_at, updated_at
+			FROM book_notes WHERE book_id = ? ORDER BY updated_at DESC`, bookID)
+	} else {
+		rows, err = s.rdb.QueryContext(ctx, `
+			SELECT bn.id, bn.book_id, bn.kind, bn.chapter_index, bn.chapter_title, bn.title, bn.content, bn.tags_json, bn.pinned, bn.created_at, bn.updated_at
+			FROM book_notes bn
+			JOIN books b ON b.id = bn.book_id
+			WHERE b.hidden = ? AND b.trashed_at IS NULL
+			ORDER BY bn.updated_at DESC`, scopeHiddenFlag(scope))
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]BookNote, 0)
+	for rows.Next() {
+		var n BookNote
+		var tagsJSON string
+		var pinnedInt int
+		if err := rows.Scan(
+			&n.ID, &n.BookID, &n.Kind, &n.ChapterIndex, &n.ChapterTitle, &n.Title, &n.Content,
+			&tagsJSON, &pinnedInt, &n.CreatedAt, &n.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		if !validBookNoteKinds[n.Kind] {
+			n.Kind = "chapter"
+		}
+		n.Tags = unmarshalNoteTags(tagsJSON)
+		n.Pinned = pinnedInt != 0
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) CreateBookNote(ctx context.Context, bookID string, in BookNoteInput) (*BookNote, error) {
+	var exists int
+	if err := s.db.QueryRowContext(ctx, `SELECT 1 FROM books WHERE id = ?`, bookID).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	} else if err != nil {
+		return nil, err
+	}
+	content := strings.TrimSpace(in.Content)
+	if content == "" {
+		return nil, fmt.Errorf("%w: note content required", ErrInvalid)
+	}
+	kind := strings.TrimSpace(in.Kind)
+	if !validBookNoteKinds[kind] {
+		kind = "chapter"
+	}
+	chIdx := max(0, in.ChapterIndex)
+	chTitle := strings.TrimSpace(in.ChapterTitle)
+	if kind == "book" {
+		chIdx = 0
+		chTitle = ""
+	}
+	now := nowUTC()
+	tags := normalizeNoteTags(in.Tags)
+	pinnedInt := 0
+	if in.Pinned {
+		pinnedInt = 1
+	}
+	n := BookNote{
+		ID:           newID("bn", 12),
+		BookID:       bookID,
+		Kind:         kind,
+		ChapterIndex: chIdx,
+		ChapterTitle: chTitle,
+		Title:        strings.TrimSpace(in.Title),
+		Content:      content,
+		Tags:         tags,
+		Pinned:       in.Pinned,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO book_notes (id, book_id, kind, chapter_index, chapter_title, title, content, tags_json, pinned, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, n.ID, n.BookID, n.Kind, n.ChapterIndex, n.ChapterTitle, n.Title, n.Content, marshalNoteTags(n.Tags), pinnedInt, n.CreatedAt, n.UpdatedAt); err != nil {
+		return nil, err
+	}
+	return &n, nil
+}
+
+func (s *Store) UpdateBookNote(ctx context.Context, bookID, noteID string, patch BookNotePatch) (*BookNote, error) {
+	var n BookNote
+	var tagsJSON string
+	var pinnedInt int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, book_id, kind, chapter_index, chapter_title, title, content, tags_json, pinned, created_at, updated_at
+		FROM book_notes WHERE id = ? AND book_id = ?`, noteID, bookID).
+		Scan(&n.ID, &n.BookID, &n.Kind, &n.ChapterIndex, &n.ChapterTitle, &n.Title, &n.Content, &tagsJSON, &pinnedInt, &n.CreatedAt, &n.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	n.Tags = unmarshalNoteTags(tagsJSON)
+	n.Pinned = pinnedInt != 0
+
+	if patch.Title != nil {
+		n.Title = strings.TrimSpace(*patch.Title)
+	}
+	if patch.Content != nil {
+		c := strings.TrimSpace(*patch.Content)
+		if c == "" {
+			return nil, fmt.Errorf("%w: note content required", ErrInvalid)
+		}
+		n.Content = c
+	}
+	if n.Kind != "book" {
+		if patch.ChapterIndex != nil {
+			n.ChapterIndex = max(0, *patch.ChapterIndex)
+		}
+		if patch.ChapterTitle != nil {
+			n.ChapterTitle = strings.TrimSpace(*patch.ChapterTitle)
+		}
+	}
+	if patch.Tags != nil {
+		n.Tags = normalizeNoteTags(*patch.Tags)
+	}
+	if patch.Pinned != nil {
+		n.Pinned = *patch.Pinned
+	}
+	n.UpdatedAt = nowUTC()
+	nextPinned := 0
+	if n.Pinned {
+		nextPinned = 1
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE book_notes SET title = ?, content = ?, chapter_index = ?, chapter_title = ?, tags_json = ?, pinned = ?, updated_at = ? WHERE id = ?`,
+		n.Title, n.Content, n.ChapterIndex, n.ChapterTitle, marshalNoteTags(n.Tags), nextPinned, n.UpdatedAt, n.ID); err != nil {
+		return nil, err
+	}
+	return &n, nil
+}
+
+func (s *Store) DeleteBookNote(ctx context.Context, bookID, noteID string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM book_notes WHERE id = ? AND book_id = ?`, noteID, bookID)
 	if err != nil {
 		return err
 	}

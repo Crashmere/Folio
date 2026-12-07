@@ -1,4 +1,4 @@
-import { Book, Chapter, Highlight, ReaderSettings, TocItem, VisibilityScope } from '../types';
+import { Book, Chapter, ReaderSettings, TocItem, VisibilityScope } from '../types';
 import { APPLE_BOOK_THEMES, APPLE_FONT_MAP, resolveAppleTheme } from '../themePresets';
 import { EpubInitPayload, fetchBook, fetchEpubInit, getEpubEntryUrl } from '../api';
 import { makeBook } from '../vendor/foliate-js/view.js';
@@ -697,46 +697,6 @@ export function buildFoliateBook(book: Book) {
   };
 }
 
-/** Apply persisted chapter highlights directly into a loaded foliate iframe Document */
-export function applyHighlightsToDocument(doc: Document, chapterHighlights: Highlight[]) {
-  // Unwrap previous marks first
-  const existing = doc.querySelectorAll('mark.ab-hl');
-  existing.forEach((mark) => {
-    const parent = mark.parentNode;
-    if (!parent) return;
-    while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
-    parent.removeChild(mark);
-    parent.normalize();
-  });
-
-  if (!chapterHighlights.length) return;
-
-  for (const hl of chapterHighlights) {
-    const needle = hl.text.trim();
-    if (!needle) continue;
-    const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
-    let node: Text | null;
-    while ((node = walker.nextNode() as Text | null)) {
-      if (!node.nodeValue) continue;
-      const idx = node.nodeValue.indexOf(needle);
-      if (idx === -1) continue;
-      if (node.parentElement?.closest('mark.ab-hl, button')) continue;
-      const range = doc.createRange();
-      range.setStart(node, idx);
-      range.setEnd(node, idx + needle.length);
-      const mark = doc.createElement('mark');
-      mark.className = `ab-hl ab-hl-${hl.color}`;
-      mark.dataset.highlightId = hl.id;
-      try {
-        range.surroundContents(mark);
-      } catch {
-        // Ignore cross-node edge cases
-      }
-      break;
-    }
-  }
-}
-
 const QUOTE_PAIRS: Record<string, string> = {
   '“': '”',
   '「': '」',
@@ -975,23 +935,6 @@ export function buildFoliateCSS(settings: ReaderSettings): string {
     p:has(> a:only-child > img:only-child),
     p[class*="center"] {
       text-indent: 0;
-    }
-    mark.ab-hl {
-      color: inherit;
-      border-radius: 3px;
-      padding: 0.05em 0.06em;
-      cursor: pointer;
-    }
-    mark.ab-hl-yellow { background: ${palette.isDark ? 'rgba(255, 214, 10, 0.32)' : 'rgba(255, 224, 102, 0.52)'}; }
-    mark.ab-hl-green  { background: ${palette.isDark ? 'rgba(52, 199, 89, 0.30)' : 'rgba(134, 239, 172, 0.48)'}; }
-    mark.ab-hl-blue   { background: ${palette.isDark ? 'rgba(10, 132, 255, 0.34)' : 'rgba(147, 197, 253, 0.50)'}; }
-    mark.ab-hl-pink   { background: ${palette.isDark ? 'rgba(255, 55, 95, 0.32)' : 'rgba(249, 168, 212, 0.50)'}; }
-    mark.ab-hl-purple { background: ${palette.isDark ? 'rgba(191, 90, 242, 0.32)' : 'rgba(216, 180, 254, 0.50)'}; }
-    mark.ab-hl-underline {
-      background: transparent;
-      border-bottom: 2px solid #FF3B30;
-      border-radius: 0;
-      padding-bottom: 1px;
     }
     .folio-footnote-btn {
       display: inline-flex;

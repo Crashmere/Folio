@@ -103,6 +103,9 @@ func NewHandler(st *store.Store, cfg Config) (http.Handler, error) {
 	mux.HandleFunc("POST "+base+"/books/{id}/highlights", s.saveHighlight)
 	mux.HandleFunc("PATCH "+base+"/books/{id}/highlights/{hid}", s.updateHighlight)
 	mux.HandleFunc("DELETE "+base+"/books/{id}/highlights/{hid}", s.deleteHighlight)
+	mux.HandleFunc("POST "+base+"/books/{id}/notes", s.createBookNote)
+	mux.HandleFunc("PATCH "+base+"/books/{id}/notes/{nid}", s.updateBookNote)
+	mux.HandleFunc("DELETE "+base+"/books/{id}/notes/{nid}", s.deleteBookNote)
 	mux.HandleFunc("GET "+base+"/books/{id}/search", s.searchBook)
 
 	mux.HandleFunc("POST "+base+"/stats/sessions", s.recordSession)
@@ -332,10 +335,16 @@ func (s *Server) getBook(w http.ResponseWriter, r *http.Request) {
 		apiError(w, err)
 		return
 	}
+	bookNotes, err := s.store.ListBookNotes(r.Context(), id)
+	if err != nil {
+		apiError(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"book":       bk,
 		"bookmarks":  bookmarks,
 		"highlights": highlights,
+		"bookNotes":  bookNotes,
 	})
 }
 
@@ -698,15 +707,12 @@ func (s *Server) saveHighlight(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) updateHighlight(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Note  *string `json:"note"`
-		Color *string `json:"color"`
-	}
+	var in store.HighlightPatch
 	if err := decodeJSON(w, r, &in, false); err != nil {
 		apiError(w, err)
 		return
 	}
-	hl, err := s.store.UpdateHighlight(r.Context(), r.PathValue("id"), r.PathValue("hid"), in.Note, in.Color)
+	hl, err := s.store.UpdateHighlight(r.Context(), r.PathValue("id"), r.PathValue("hid"), in)
 	if err != nil {
 		apiError(w, err)
 		return
@@ -716,6 +722,42 @@ func (s *Server) updateHighlight(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) deleteHighlight(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.DeleteHighlight(r.Context(), r.PathValue("id"), r.PathValue("hid")); err != nil {
+		apiError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) createBookNote(w http.ResponseWriter, r *http.Request) {
+	var in store.BookNoteInput
+	if err := decodeJSON(w, r, &in, false); err != nil {
+		apiError(w, err)
+		return
+	}
+	note, err := s.store.CreateBookNote(r.Context(), r.PathValue("id"), in)
+	if err != nil {
+		apiError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"note": note})
+}
+
+func (s *Server) updateBookNote(w http.ResponseWriter, r *http.Request) {
+	var in store.BookNotePatch
+	if err := decodeJSON(w, r, &in, false); err != nil {
+		apiError(w, err)
+		return
+	}
+	note, err := s.store.UpdateBookNote(r.Context(), r.PathValue("id"), r.PathValue("nid"), in)
+	if err != nil {
+		apiError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"note": note})
+}
+
+func (s *Server) deleteBookNote(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.DeleteBookNote(r.Context(), r.PathValue("id"), r.PathValue("nid")); err != nil {
 		apiError(w, err)
 		return
 	}

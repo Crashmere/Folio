@@ -15,11 +15,13 @@ export interface LibraryFilters {
   viewMode: LibraryViewMode;
 }
 
-export type BookDetailTab = 'toc' | 'bookmarks' | 'file';
+export type BookDetailTab = 'toc' | 'notes' | 'bookmarks' | 'file';
+export type NotesViewMode = 'books' | 'stream';
 
 export type Page =
   | { kind: 'home' }
   | { kind: 'library'; filters: LibraryFilters }
+  | { kind: 'notes'; view?: NotesViewMode; bookId?: string; tag?: string; q?: string }
   | { kind: 'stats'; date?: string }
   | { kind: 'trash' }
   | { kind: 'book'; id: string; tab?: BookDetailTab };
@@ -71,13 +73,21 @@ export function readPage({ pathname, search }: Pick<Location, 'pathname' | 'sear
         },
       };
     }
+    case 'notes':
+      return {
+        kind: 'notes',
+        view: readChoice<NotesViewMode>(query.get('view'), ['books', 'stream'], 'books'),
+        bookId: query.get('book') || undefined,
+        tag: query.get('tag') || undefined,
+        q: query.get('q') || undefined,
+      };
     case 'stats':
       return { kind: 'stats', date: query.get('date') || undefined };
     case 'trash':
       return { kind: 'trash' };
     default: {
       const id = /^books\/(b_[0-9a-f]{32})$/.exec(path)?.[1];
-      const tab = readChoice<BookDetailTab>(query.get('tab'), ['bookmarks', 'file'], 'toc');
+      const tab = readChoice<BookDetailTab>(query.get('tab'), ['notes', 'bookmarks', 'file'], 'toc');
       return id ? { kind: 'book', id, tab } : { kind: 'home' };
     }
   }
@@ -102,6 +112,12 @@ export function pageHref(page: Page): string {
       if (filters.viewMode !== 'grid') query.set('view', filters.viewMode);
       break;
     }
+    case 'notes':
+      if (page.view && page.view !== 'books') query.set('view', page.view);
+      if (page.bookId) query.set('book', page.bookId);
+      if (page.tag) query.set('tag', page.tag);
+      if (page.q) query.set('q', page.q);
+      break;
     case 'stats':
       if (page.date) query.set('date', page.date);
       break;

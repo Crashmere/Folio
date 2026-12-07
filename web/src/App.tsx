@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
   BookMarked,
@@ -6,6 +6,7 @@ import {
   Eye,
   EyeOff,
   FileUp,
+  Highlighter,
   Home,
   Library,
   Moon,
@@ -19,9 +20,14 @@ import {
 import {
   Book,
   Bookmark,
+  BookNote,
+  BookNoteCreatePayload,
+  BookNotePatchPayload,
   DailyStat,
   Highlight,
   HighlightColor,
+  HighlightPatchPayload,
+  HighlightStyle,
   ReadingLocation,
   ReaderSettings,
   UploadTask,
@@ -31,7 +37,9 @@ import { DEFAULT_READER_SETTINGS } from './themePresets';
 import {
   addBookmarkApi,
   BookUpdatePayload,
+  createBookNoteApi,
   deleteBookmarkApi,
+  deleteBookNoteApi,
   deleteHighlightApi,
   fetchBookChapters,
   fetchLibrary,
@@ -45,20 +53,25 @@ import {
   saveHighlightApi,
   saveProgressApi,
   trashBookApi,
-  updateHighlightNoteApi,
+  updateBookNoteApi,
+  updateHighlightApi,
   uploadBookChunked,
   uploadBookCoverApi,
 } from './api';
 import { HomeView } from './views/HomeView';
 import { LibraryView } from './views/LibraryView';
+import { NotesView } from './views/NotesView';
 import { StatsView } from './views/StatsView';
 import { BookDetailView } from './views/BookDetailView';
 import { ReaderView } from './views/ReaderView';
 import { UploadQueue } from './components/UploadQueue';
+import { NotesExportModal } from './components/NotesExportModal';
 import { DEFAULT_LIBRARY_FILTERS, pageHref, readPage, type LibraryFilters, type Page } from './navigation';
 import { getSeriesPeers, normalizeSeriesName } from './utils/series';
 import { countLibraryWorks } from './utils/libraryWorks';
 import { cancelBackgroundPrefetches, invalidateBookTocCache } from './utils/foliateAdapter';
+import { collectAllNoteTags, normalizeBookNote, normalizeHighlight } from './utils/noteHelpers';
+import type { BookExportBundle } from './utils/noteExport';
 import { useEscapeHandler } from './utils/useEscapeHandler';
 import { useLongPress } from './utils/useLongPress';
 
@@ -155,6 +168,7 @@ function readNavigation() {
 function bookBackLabel(page: Page): string {
   switch (page.kind) {
     case 'home': return '返回书房';
+    case 'notes': return '返回读书笔记';
     case 'stats': return '返回阅读统计';
     case 'trash': return '返回回收站';
     default: return '返回书库';
@@ -220,19 +234,28 @@ export const App: React.FC = () => {
   const [{ books, uploadTasks }, setCatalog] = useState<CatalogState>({ books: [], uploadTasks: [] });
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
   const [highlights, setHighlights] = useState<Highlight[]>([]);
+  const [bookNotes, setBookNotes] = useState<BookNote[]>([]);
   const [dailyStats, setDailyStats] = useState<DailyStat[]>([]);
   const [readerSettings, setReaderSettings] = useState<ReaderSettings>(loadStoredReaderSettings);
   const [annualGoal, setAnnualGoal] = useState(24);
+  const [exportDialog, setExportDialog] = useState<{ title: string; bundles: BookExportBundle[] } | null>(null);
 
   // In-memory per-scope snapshots (never persisted to storage/URL; cleared on refresh).
   const scopeCacheRef = useRef<Partial<Record<VisibilityScope, ScopeSnapshot>>>({});
   const scopeLoadedRef = useRef<Record<VisibilityScope, boolean>>({ normal: false, hidden: false });
-  const liveStateRef = useRef({ books, bookmarks, highlights, dailyStats, annualGoal });
-  liveStateRef.current = { books, bookmarks, highlights, dailyStats, annualGoal };
+  const liveStateRef = useRef({ books, bookmarks, highlights, bookNotes, dailyStats, annualGoal });
+  liveStateRef.current = { books, bookmarks, highlights, bookNotes, dailyStats, annualGoal };
 
   const [dragActive, setDragActive] = useState(false);
-  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [toastState, setToastState] = useState<{
+    key: number;
+    msg: string;
+    actionLabel?: string;
+    onAction?: () => void;
+  } | null>(null);
+  const toastSeqRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
+  const pendingDeletesRef = useRef<Map<string, { timer: number; commit: () => void }>>(new Map());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const nextImportId = useRef(0);
@@ -262,10 +285,27 @@ export const App: React.FC = () => {
     lastFlushedSeconds: number;
   } | null>(null);
 
-  const showToast = useCallback((msg: string) => {
-    setToastMsg(msg);
-    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToastMsg(null), 2400);
+  const showToast = useCallback(
+    (msg: string, opts?: { actionLabel?: string; onAction?: () => void; durationMs?: number }) => {
+      const key = ++toastSeqRef.current;
+      setToastState({ key, msg, actionLabel: opts?.actionLabel, onAction: opts?.onAction });
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = window.setTimeout(
+        () => setToastState((cur) => (cur?.key === key ? null : cur)),
+        opts?.durationMs ?? (opts?.actionLabel ? 5000 : 2400)
+      );
+    },
+    []
+  );
+
+  const flushPendingDeletes = useCallback(() => {
+    if (pendingDeletesRef.current.size === 0) return;
+    const entries = Array.from(pendingDeletesRef.current.values());
+    pendingDeletesRef.current.clear();
+    for (const entry of entries) {
+      window.clearTimeout(entry.timer);
+      entry.commit();
+    }
   }, []);
 
   const loadLibrary = useCallback(async (targetScope?: VisibilityScope, opts?: { silent?: boolean }) => {
@@ -299,7 +339,8 @@ export const App: React.FC = () => {
         return mergeServerBook(existing, serverBook);
       });
       const nextBookmarks = payload.bookmarks ?? [];
-      const nextHighlights = payload.highlights ?? [];
+      const nextHighlights = (payload.highlights ?? []).map(normalizeHighlight);
+      const nextBookNotes = (payload.bookNotes ?? []).map(normalizeBookNote);
       const nextDailyStats = payload.dailyStats ?? [];
       const nextAnnualGoal = payload.annualGoal > 0 ? payload.annualGoal : liveStateRef.current.annualGoal;
 
@@ -307,6 +348,7 @@ export const App: React.FC = () => {
         books: mergedBooks,
         bookmarks: nextBookmarks,
         highlights: nextHighlights,
+        bookNotes: nextBookNotes,
         dailyStats: nextDailyStats,
         annualGoal: nextAnnualGoal,
         etag,
@@ -322,6 +364,7 @@ export const App: React.FC = () => {
       }));
       setBookmarks(nextBookmarks);
       setHighlights(nextHighlights);
+      setBookNotes(nextBookNotes);
       setDailyStats(nextDailyStats);
       if (payload.annualGoal > 0) setAnnualGoal(payload.annualGoal);
     } catch (err) {
@@ -506,6 +549,7 @@ export const App: React.FC = () => {
     if (target === prevScope && !targetPage) return;
 
     const hadReader = Boolean(readerRef.current);
+    flushPendingDeletes();
     if (hadReader) {
       flushPendingProgress();
       flushActiveSession(true);
@@ -519,6 +563,7 @@ export const App: React.FC = () => {
         books: live.books,
         bookmarks: live.bookmarks,
         highlights: live.highlights,
+        bookNotes: live.bookNotes,
         dailyStats: live.dailyStats,
         annualGoal: live.annualGoal,
         // Force fresh ETag check on return if reader flushed progress/session.
@@ -533,7 +578,8 @@ export const App: React.FC = () => {
     setVisibilityScope(target);
 
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    setToastMsg(null);
+    setToastState(null);
+    setExportDialog(null);
     setLoadError(null);
 
     const cached = scopeLoadedRef.current[target] ? scopeCacheRef.current[target] : undefined;
@@ -541,6 +587,7 @@ export const App: React.FC = () => {
       setCatalog((prev) => ({ ...prev, books: cached.books }));
       setBookmarks(cached.bookmarks);
       setHighlights(cached.highlights);
+      setBookNotes(cached.bookNotes ?? []);
       setDailyStats(cached.dailyStats);
       if (cached.annualGoal > 0) setAnnualGoal(cached.annualGoal);
       setLoading(false);
@@ -548,6 +595,7 @@ export const App: React.FC = () => {
       setCatalog((prev) => ({ ...prev, books: [] }));
       setBookmarks([]);
       setHighlights([]);
+      setBookNotes([]);
       setDailyStats([]);
       setLoading(true);
     }
@@ -566,6 +614,8 @@ export const App: React.FC = () => {
           },
           true
         );
+      } else if (cur.kind === 'notes') {
+        navigate({ kind: 'notes', view: cur.view }, true);
       } else if (cur.kind === 'stats' && cur.date) {
         navigate({ kind: 'stats' }, true);
       }
@@ -631,19 +681,35 @@ export const App: React.FC = () => {
     };
   }, [activeReaderBookId, flushActiveSession, flushPendingProgress]);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    const onPageHide = () => {
+      flushPendingDeletes();
+    };
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      window.removeEventListener('pagehide', onPageHide);
+      flushPendingDeletes();
       window.clearTimeout(dragIdleTimer.current);
       window.clearTimeout(toastTimerRef.current ?? undefined);
       window.clearTimeout(progressTimerRef.current ?? undefined);
-    },
-    []
-  );
+    };
+  }, [flushPendingDeletes]);
 
   const activeBooks = books.filter((b) => !b.trashedAt);
   const trashedBooks = books.filter((b) => Boolean(b.trashedAt));
   const allTags = Array.from(new Set(activeBooks.flatMap((b) => b.tags)));
   const libraryCounts = countLibraryWorks(books);
+  const allNoteTags = useMemo(
+    () => collectAllNoteTags(highlights, bookNotes).map((t) => t.tag),
+    [highlights, bookNotes]
+  );
+  const activeBookIdSet = useMemo(() => new Set(activeBooks.map((b) => b.id)), [activeBooks]);
+  const totalVisibleNotesCount = useMemo(
+    () =>
+      highlights.filter((h) => activeBookIdSet.has(h.bookId)).length +
+      bookNotes.filter((n) => activeBookIdSet.has(n.bookId)).length,
+    [highlights, bookNotes, activeBookIdSet]
+  );
 
   const openTrash = () => navigate({ kind: 'trash' });
   const openSeries = (name: string | null, replace = false) => {
@@ -743,6 +809,7 @@ export const App: React.FC = () => {
       }));
       setBookmarks((prev) => prev.filter((bm) => bm.bookId !== id));
       setHighlights((prev) => prev.filter((hl) => hl.bookId !== id));
+      setBookNotes((prev) => prev.filter((n) => n.bookId !== id));
     } else {
       setCatalog((prev) => ({
         ...prev,
@@ -924,6 +991,7 @@ export const App: React.FC = () => {
         }));
         setBookmarks((prev) => prev.filter((bm) => bm.bookId !== id));
         setHighlights((prev) => prev.filter((hl) => hl.bookId !== id));
+        setBookNotes((prev) => prev.filter((n) => n.bookId !== id));
         showToast('已永久删除书籍记录');
         void loadLibrary(scope, { silent: true });
       })
@@ -1067,6 +1135,229 @@ export const App: React.FC = () => {
       void loadLibrary(targetScope, { silent: true });
     }
   };
+
+  const handleAddHighlight = useCallback(
+    (
+      bookId: string,
+      chIdx: number,
+      pageNumber: number,
+      text: string,
+      color: HighlightColor,
+      note?: string,
+      chapterTitle?: string,
+      cfi?: string,
+      style?: HighlightStyle,
+      percent?: number,
+      tags?: string[],
+      pinned?: boolean
+    ) => {
+      const epoch = scopeEpochRef.current;
+      const targetBook = liveStateRef.current.books.find((b) => b.id === bookId);
+      const resolvedTitle =
+        chapterTitle ||
+        targetBook?.chapters[chIdx]?.title ||
+        targetBook?.toc?.find((t) => t.index === chIdx)?.title ||
+        targetBook?.title ||
+        '';
+      void saveHighlightApi(bookId, {
+        chapterIndex: chIdx,
+        pageNumber,
+        percent,
+        text,
+        color,
+        style: style ?? 'highlight',
+        note,
+        tags: tags ?? [],
+        pinned: Boolean(pinned),
+        chapterTitle: resolvedTitle,
+        cfi,
+      })
+        .then((saved) => {
+          if (epoch !== scopeEpochRef.current) return;
+          const norm = normalizeHighlight(saved);
+          setHighlights((prev) => [norm, ...prev.filter((h) => h.id !== norm.id)]);
+        })
+        .catch((err) => {
+          if (epoch !== scopeEpochRef.current) return;
+          showToast(err instanceof Error ? err.message : '保存划线失败');
+        });
+    },
+    [showToast]
+  );
+
+  const handleUpdateHighlight = useCallback(
+    (bookId: string, id: string, patch: HighlightPatchPayload) => {
+      const epoch = scopeEpochRef.current;
+      const nowIso = new Date().toISOString();
+      setHighlights((prev) =>
+        prev.map((h) =>
+          h.id === id
+            ? normalizeHighlight({
+                ...h,
+                ...patch,
+                updatedAt: nowIso,
+              })
+            : h
+        )
+      );
+      void updateHighlightApi(bookId, id, patch)
+        .then((saved) => {
+          if (epoch !== scopeEpochRef.current) return;
+          const norm = normalizeHighlight(saved);
+          setHighlights((prev) => prev.map((h) => (h.id === norm.id ? norm : h)));
+        })
+        .catch(() => {
+          if (epoch === scopeEpochRef.current) void loadLibrary(undefined, { silent: true });
+        });
+    },
+    [loadLibrary]
+  );
+
+  const handleDeleteHighlight = useCallback(
+    (bookId: string, id: string) => {
+      const existing = liveStateRef.current.highlights.find((h) => h.id === id);
+      if (!existing) return;
+      const epoch = scopeEpochRef.current;
+      const key = `hl:${id}`;
+      const prevPending = pendingDeletesRef.current.get(key);
+      if (prevPending) {
+        window.clearTimeout(prevPending.timer);
+        pendingDeletesRef.current.delete(key);
+      }
+
+      setHighlights((prev) => prev.filter((h) => h.id !== id));
+
+      const commit = () => {
+        pendingDeletesRef.current.delete(key);
+        void deleteHighlightApi(bookId, id).catch(() => {
+          if (epoch === scopeEpochRef.current) void loadLibrary(undefined, { silent: true });
+        });
+      };
+
+      const timer = window.setTimeout(commit, 5000);
+      pendingDeletesRef.current.set(key, { timer, commit });
+
+      showToast('已删除划线', {
+        actionLabel: '撤销',
+        durationMs: 5000,
+        onAction: () => {
+          const entry = pendingDeletesRef.current.get(key);
+          if (!entry) return;
+          window.clearTimeout(entry.timer);
+          pendingDeletesRef.current.delete(key);
+          if (epoch === scopeEpochRef.current) {
+            setHighlights((prev) => (prev.some((h) => h.id === existing.id) ? prev : [existing, ...prev]));
+            showToast('已撤销删除');
+          }
+        },
+      });
+    },
+    [loadLibrary, showToast]
+  );
+
+  const handleCreateBookNote = useCallback(
+    (bookId: string, payload: BookNoteCreatePayload) => {
+      const epoch = scopeEpochRef.current;
+      void createBookNoteApi(bookId, payload)
+        .then((saved) => {
+          if (epoch !== scopeEpochRef.current) return;
+          const norm = normalizeBookNote(saved);
+          setBookNotes((prev) => [norm, ...prev.filter((n) => n.id !== norm.id)]);
+          showToast(payload.kind === 'book' ? '已保存整书总结' : '已保存笔记');
+        })
+        .catch((err) => {
+          if (epoch !== scopeEpochRef.current) return;
+          showToast(err instanceof Error ? err.message : '保存笔记失败');
+        });
+    },
+    [showToast]
+  );
+
+  const handleUpdateBookNote = useCallback(
+    (bookId: string, id: string, patch: BookNotePatchPayload) => {
+      const epoch = scopeEpochRef.current;
+      const nowIso = new Date().toISOString();
+      setBookNotes((prev) =>
+        prev.map((n) =>
+          n.id === id
+            ? normalizeBookNote({
+                ...n,
+                ...patch,
+                updatedAt: nowIso,
+              })
+            : n
+        )
+      );
+      void updateBookNoteApi(bookId, id, patch)
+        .then((saved) => {
+          if (epoch !== scopeEpochRef.current) return;
+          const norm = normalizeBookNote(saved);
+          setBookNotes((prev) => prev.map((n) => (n.id === norm.id ? norm : n)));
+        })
+        .catch(() => {
+          if (epoch === scopeEpochRef.current) void loadLibrary(undefined, { silent: true });
+        });
+    },
+    [loadLibrary]
+  );
+
+  const handleDeleteBookNote = useCallback(
+    (bookId: string, id: string) => {
+      const existing = liveStateRef.current.bookNotes.find((n) => n.id === id);
+      if (!existing) return;
+      const epoch = scopeEpochRef.current;
+      const key = `note:${id}`;
+      const prevPending = pendingDeletesRef.current.get(key);
+      if (prevPending) {
+        window.clearTimeout(prevPending.timer);
+        pendingDeletesRef.current.delete(key);
+      }
+
+      setBookNotes((prev) => prev.filter((n) => n.id !== id));
+
+      const commit = () => {
+        pendingDeletesRef.current.delete(key);
+        void deleteBookNoteApi(bookId, id).catch(() => {
+          if (epoch === scopeEpochRef.current) void loadLibrary(undefined, { silent: true });
+        });
+      };
+
+      const timer = window.setTimeout(commit, 5000);
+      pendingDeletesRef.current.set(key, { timer, commit });
+
+      showToast('已删除笔记', {
+        actionLabel: '撤销',
+        durationMs: 5000,
+        onAction: () => {
+          const entry = pendingDeletesRef.current.get(key);
+          if (!entry) return;
+          window.clearTimeout(entry.timer);
+          pendingDeletesRef.current.delete(key);
+          if (epoch === scopeEpochRef.current) {
+            setBookNotes((prev) => (prev.some((n) => n.id === existing.id) ? prev : [existing, ...prev]));
+            showToast('已撤销删除');
+          }
+        },
+      });
+    },
+    [loadLibrary, showToast]
+  );
+
+  const openBookExportModal = useCallback(
+    (targetBook: Book) => {
+      setExportDialog({
+        title: `导出《${targetBook.title}》笔记`,
+        bundles: [
+          {
+            book: targetBook,
+            highlights: highlights.filter((h) => h.bookId === targetBook.id),
+            bookNotes: bookNotes.filter((n) => n.bookId === targetBook.id),
+          },
+        ],
+      });
+    },
+    [highlights, bookNotes]
+  );
 
   const readerBook = reader ? books.find((b) => b.id === reader.bookId) : null;
   const detailBook = page.kind === 'book' ? activeBooks.find((b) => b.id === page.id) : null;
@@ -1216,6 +1507,19 @@ export const App: React.FC = () => {
           </button>
 
           <button
+            className={`nav-item ${page.kind === 'notes' ? 'active' : ''}`}
+            onClick={() => navigate({ kind: 'notes' })}
+          >
+            <span className="nav-item-left">
+              <Highlighter size={16} />
+              {!sidebarCollapsed && <span>读书笔记</span>}
+            </span>
+            {!sidebarCollapsed && totalVisibleNotesCount > 0 && (
+              <span className="nav-count">{totalVisibleNotesCount}</span>
+            )}
+          </button>
+
+          <button
             className={`nav-item ${page.kind === 'stats' ? 'active' : ''}`}
             onClick={() => navigate({ kind: 'stats' })}
           >
@@ -1335,6 +1639,9 @@ export const App: React.FC = () => {
                 scope={visibilityScope}
                 allBooks={books}
                 bookmarks={bookmarks.filter((bm) => bm.bookId === detailBook.id)}
+                highlights={highlights.filter((hl) => hl.bookId === detailBook.id)}
+                bookNotes={bookNotes.filter((n) => n.bookId === detailBook.id)}
+                allNoteTags={allNoteTags}
                 activeTab={page.tab ?? 'toc'}
                 onSelectTab={(tab) => navigate({ ...page, tab }, true)}
                 backLabel={detailBackLabel}
@@ -1346,6 +1653,13 @@ export const App: React.FC = () => {
                 onUploadCover={uploadCover}
                 onReindexToc={reindexBookToc}
                 onTrashBook={trashBook}
+                onUpdateHighlight={(id, patch) => handleUpdateHighlight(detailBook.id, id, patch)}
+                onDeleteHighlight={(id) => handleDeleteHighlight(detailBook.id, id)}
+                onCreateBookNote={(payload) => handleCreateBookNote(detailBook.id, payload)}
+                onUpdateBookNote={(id, patch) => handleUpdateBookNote(detailBook.id, id, patch)}
+                onDeleteBookNote={(id) => handleDeleteBookNote(detailBook.id, id)}
+                onOpenExport={() => openBookExportModal(detailBook)}
+                onNotify={showToast}
               />
             ) : (
               <div className="page-container">
@@ -1353,6 +1667,26 @@ export const App: React.FC = () => {
                 <button className="btn btn-secondary" onClick={backFromBook}>{detailBackLabel}</button>
               </div>
             )
+          ) : page.kind === 'notes' ? (
+            <NotesView
+              books={activeBooks}
+              highlights={highlights}
+              bookNotes={bookNotes}
+              initialView={page.view}
+              initialBookId={page.bookId}
+              initialTag={page.tag}
+              initialQuery={page.q}
+              onSyncRoute={(params) => navigate({ kind: 'notes', ...params }, true)}
+              onOpenBook={openBookDetail}
+              onOpenReader={openBookReader}
+              onUpdateHighlight={handleUpdateHighlight}
+              onDeleteHighlight={handleDeleteHighlight}
+              onCreateBookNote={handleCreateBookNote}
+              onUpdateBookNote={handleUpdateBookNote}
+              onDeleteBookNote={handleDeleteBookNote}
+              onOpenExport={(title, bundles) => setExportDialog({ title, bundles })}
+              onNotify={showToast}
+            />
           ) : page.kind === 'home' ? (
             <HomeView
               books={books}
@@ -1418,16 +1752,16 @@ export const App: React.FC = () => {
           <BookMarked size={18} /> 藏书
         </button>
         <button
+          style={{ color: page.kind === 'notes' ? 'var(--ui-accent)' : 'var(--ui-text-secondary)', fontSize: 11, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3 }}
+          onClick={() => navigate({ kind: 'notes' })}
+        >
+          <Highlighter size={18} /> 笔记
+        </button>
+        <button
           style={{ color: page.kind === 'stats' ? 'var(--ui-accent)' : 'var(--ui-text-secondary)', fontSize: 11, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3 }}
           onClick={() => navigate({ kind: 'stats' })}
         >
           <BarChart3 size={18} /> 统计
-        </button>
-        <button
-          style={{ color: 'var(--ui-text-secondary)', fontSize: 11, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3 }}
-          onClick={() => fileInputRef.current?.click()}
-        >
-          <FileUp size={18} /> 导入
         </button>
       </nav>
 
@@ -1477,6 +1811,8 @@ export const App: React.FC = () => {
           }}
           bookmarks={bookmarks.filter((bm) => bm.bookId === readerBook.id)}
           highlights={highlights.filter((hl) => hl.bookId === readerBook.id)}
+          bookNotes={bookNotes.filter((n) => n.bookId === readerBook.id)}
+          allNoteTags={allNoteTags}
           settings={readerSettings}
           onIframeKeyDown={handleSecretKeyDown}
           onUpdateSettings={(patch) => setReaderSettings((s) => ({ ...s, ...patch }))}
@@ -1568,46 +1904,28 @@ export const App: React.FC = () => {
               if (epoch === scopeEpochRef.current) void loadLibrary(undefined, { silent: true });
             });
           }}
-          onAddHighlight={(chIdx, pageNumber, text, color: HighlightColor, note, chapterTitle, cfi) => {
-            const epoch = scopeEpochRef.current;
-            const resolvedTitle =
-              chapterTitle ||
-              readerBook.chapters[chIdx]?.title ||
-              readerBook.toc?.find((t) => t.index === chIdx)?.title ||
-              readerBook.title;
-            void saveHighlightApi(readerBook.id, {
-              chapterIndex: chIdx,
-              pageNumber,
-              text,
-              color,
-              note,
-              chapterTitle: resolvedTitle,
-              cfi,
-            })
-              .then((saved) => {
-                if (epoch !== scopeEpochRef.current) return;
-                setHighlights((prev) => [saved, ...prev.filter((h) => h.id !== saved.id)]);
-              })
-              .catch((err) => {
-                if (epoch !== scopeEpochRef.current) return;
-                showToast(err instanceof Error ? err.message : '保存划线失败');
-              });
+          onAddHighlight={(chIdx, pageNumber, text, color: HighlightColor, note, chapterTitle, cfi, style, percent, tags, pinned) => {
+            handleAddHighlight(readerBook.id, chIdx, pageNumber, text, color, note, chapterTitle, cfi, style, percent, tags, pinned);
           }}
-          onUpdateHighlightNote={(id, note) => {
-            const epoch = scopeEpochRef.current;
-            setHighlights((prev) => prev.map((h) => (h.id === id ? { ...h, note } : h)));
-            void updateHighlightNoteApi(readerBook.id, id, note).catch(() => {
-              if (epoch === scopeEpochRef.current) void loadLibrary(undefined, { silent: true });
-            });
+          onUpdateHighlight={(id, patch) => {
+            handleUpdateHighlight(readerBook.id, id, patch);
           }}
           onDeleteHighlight={(id) => {
-            const epoch = scopeEpochRef.current;
-            setHighlights((prev) => prev.filter((h) => h.id !== id));
-            void deleteHighlightApi(readerBook.id, id).catch(() => {
-              if (epoch === scopeEpochRef.current) void loadLibrary(undefined, { silent: true });
-            });
+            handleDeleteHighlight(readerBook.id, id);
           }}
+          onCreateBookNote={(payload) => {
+            handleCreateBookNote(readerBook.id, payload);
+          }}
+          onUpdateBookNote={(id, patch) => {
+            handleUpdateBookNote(readerBook.id, id, patch);
+          }}
+          onDeleteBookNote={(id) => {
+            handleDeleteBookNote(readerBook.id, id);
+          }}
+          onOpenExport={() => openBookExportModal(readerBook)}
+          onNotify={showToast}
           onExit={() => {
+            flushPendingDeletes();
             flushPendingProgress();
             flushActiveSession(true);
             setReader(null);
@@ -1616,10 +1934,29 @@ export const App: React.FC = () => {
         );
       })()}
 
-      {/* Subtle Toast Notification */}
-      {toastMsg && (
-        <div key={toastMsg} className="subtle-toast">
-          {toastMsg}
+      {/* Notes Export Modal */}
+      {exportDialog && (
+        <NotesExportModal
+          title={exportDialog.title}
+          bundles={exportDialog.bundles}
+          onClose={() => setExportDialog(null)}
+          onNotify={showToast}
+        />
+      )}
+
+      {/* Subtle Toast Notification (supports 5s undo action) */}
+      {toastState && (
+        <div key={toastState.key} className="subtle-toast">
+          <span>{toastState.msg}</span>
+          {toastState.actionLabel && toastState.onAction && (
+            <button
+              type="button"
+              className="subtle-toast-action"
+              onClick={() => toastState.onAction?.()}
+            >
+              {toastState.actionLabel}
+            </button>
+          )}
         </div>
       )}
     </div>
