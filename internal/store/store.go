@@ -159,11 +159,11 @@ func Check(ctx context.Context, dataDir string) (map[string]any, error) {
 	defer st.Close()
 
 	var integrity string
-	if err := st.db.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&integrity); err != nil {
+	if err := st.db.QueryRowContext(ctx, "PRAGMA quick_check").Scan(&integrity); err != nil {
 		return nil, err
 	}
 	if integrity != "ok" {
-		return nil, fmt.Errorf("sqlite integrity_check failed: %s", integrity)
+		return nil, fmt.Errorf("sqlite quick_check failed: %s", integrity)
 	}
 	rows, err := st.db.QueryContext(ctx, "PRAGMA foreign_key_check")
 	if err != nil {

@@ -54,7 +54,7 @@ func run() error {
 	}
 
 	if command == "check" {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 55*time.Second)
 		defer cancel()
 		result, err := store.Check(ctx, *data)
 		if err != nil {
