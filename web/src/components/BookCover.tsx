@@ -22,6 +22,8 @@ export const BookCover: React.FC<BookCoverProps> = ({
   }, [book.coverUrl]);
 
   const showRealCover = Boolean(book.coverUrl) && !imgError;
+  const displayPercent =
+    book.shelfStatus === 'finished' ? 100 : Math.max(0, Math.min(100, book.progressPercent));
 
   return (
     <div
@@ -118,9 +120,9 @@ export const BookCover: React.FC<BookCoverProps> = ({
 
       {showBadge && !compact && <span className="format-badge">{book.format}</span>}
 
-      {showProgress && !compact && book.progressPercent > 0 && (
+      {showProgress && !compact && displayPercent > 0 && (
         <div className="book-cover-progress">
-          <div style={{ width: `${book.progressPercent}%` }} />
+          <div style={{ width: `${displayPercent}%` }} />
         </div>
       )}
     </div>

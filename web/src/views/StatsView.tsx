@@ -232,7 +232,9 @@ export const StatsView: React.FC<StatsViewProps> = ({
                     <div style={{ fontSize: 13, fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                       {b.title}
                     </div>
-                    <div style={{ fontSize: 11, color: 'var(--ui-text-secondary)' }}>{b.progressPercent}%</div>
+                    <div style={{ fontSize: 11, color: 'var(--ui-text-secondary)' }}>
+                      {b.shelfStatus === 'finished' ? '100%' : `${b.progressPercent}%`}
+                    </div>
                   </div>
                 </div>
                 <span style={{ fontSize: 12, color: 'var(--ui-text-secondary)', flexShrink: 0 }}>

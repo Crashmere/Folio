@@ -1030,6 +1030,12 @@ func (s *Store) PatchBook(ctx context.Context, id, scope string, patch BookPatch
 		return nil, err
 	}
 
+	if patch.HasShelfStatus && patch.ShelfStatus == "unread" {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM reading_progress WHERE book_id = ?`, id); err != nil {
+			return nil, err
+		}
+	}
+
 	if patch.HasTags {
 		if err := replaceBookTagsTx(ctx, tx, id, ingest.NormalizeTags(patch.Tags)); err != nil {
 			return nil, err

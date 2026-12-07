@@ -11,7 +11,7 @@
 | `GET /folio/api/library` | 书库概览 | 支持 `?scope=normal\|hidden`（默认 `normal`）；返回当前模式下的藏书列表（含 `tocCount`、分卷数 `volumeCount`、实际章节数 `chapterCount`、精细阅读进度 `progressExact` 与在读分卷 `currentVolumeTitle`/`currentVolumePercent`，完整目录树由单书详情按需返回）、书签、划线批注、近 7 天阅读统计、年度目标、标签列表、系列汇总、状态统计及今日/本周阅读时长；保持 `Cache-Control: no-store`（不落浏览器磁盘缓存）并提供弱 `ETag` / `If-None-Match` 条件 `304` 校验 |
 | `GET /folio/api/books` | 查询书籍 | 支持 `?scope=normal\|hidden`；`q` 支持书名、作者和系列的文字匹配，以及书名的拼音匹配；另支持 `status`、`format`、`tag`、`series`、`trashed`、`sort`、`limit`/`offset` |
 | `GET /folio/api/books/{id}` | 书籍详情 | 支持 `?scope=normal\|hidden` 作用域校验（跨模式返回 404）；返回完整元数据、标签、增强目录树 `toc`（含层级 `depth`、节点分类 `kind`、`wordCount`、`chapterCount` 与分卷扉页插图 `coverEntry`）、分卷/章节统计、最新阅读进度、书签与划线批注 |
-| `PATCH /folio/api/books/{id}` | 更新元数据与状态 | 支持 `?scope=normal\|hidden` 校验；修改书名、作者、系列、卷号、出版信息、简介、标签、`shelfStatus`、`hidden`，保持原件字节不变 |
+| `PATCH /folio/api/books/{id}` | 更新元数据与状态 | 支持 `?scope=normal\|hidden` 校验；修改书名、作者、系列、卷号、出版信息、简介、标签、`shelfStatus`、`hidden`，保持原件字节不变；将 `shelfStatus` 设为 `unread` 时同步清除该书的 `reading_progress`（保留书签、划线批注与累计阅读时长），设为 `archived` 时保留阅读进度 |
 | `POST /folio/api/books/{id}/reindex-toc` | 重刷分卷目录索引 | 支持 `?scope=normal\|hidden` 校验；从不可变原件只读重新解析目录层级、分卷扉页插图与字数/章数统计，仅更新 `toc_json`、`volume_count`、`chapter_count` 与 `word_count`，保留原件、自定义封面、元数据编辑、进度、书签与划线 |
 | `POST /folio/api/books/{id}/cover` | 替换封面 | 支持 `?scope=normal\|hidden` 校验；接收 `multipart/form-data` 图片并规范化缩放为安全 JPEG 存入 `derived/`，置 `cover_source='custom'` 并刷新调色板 |
 | `DELETE /folio/api/books/{id}` | 移入回收站 | 支持 `?scope=normal\|hidden` 校验；写入 `trashed_at`，保留原件、进度、书签与划线 |

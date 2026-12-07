@@ -65,7 +65,7 @@ interface BookDetailViewProps {
   onOpenBook: (bookId: string) => void;
   onOpenSeries: (seriesName: string) => void;
   onOpenReader: (location?: ReadingLocation) => void;
-  onUpdateBook: (bookId: string, patch: Partial<Book>) => void;
+  onUpdateBook: (bookId: string, patch: Partial<Book>, toast?: string) => void;
   onUploadCover: (bookId: string, file: File) => void;
   onReindexToc: (bookId: string) => Promise<Book | null>;
   onTrashBook: (bookId: string) => void;
@@ -102,8 +102,10 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
   onTrashBook,
 }) => {
   const [draft, setDraft] = useState<MetadataDraft | null>(null);
+  const [confirmUnread, setConfirmUnread] = useState(false);
   const [reindexing, setReindexing] = useState(false);
   const coverInputRef = useRef<HTMLInputElement | null>(null);
+  const unreadDialogRef = useRef<HTMLDialogElement | null>(null);
   const seriesListRef = useRef<HTMLDivElement | null>(null);
   const activeSeriesItemRef = useRef<HTMLButtonElement | null>(null);
   const volumeStripRef = useRef<HTMLDivElement | null>(null);
@@ -112,6 +114,21 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
   const tabsBarRef = useRef<HTMLDivElement | null>(null);
   const activeTocItemRef = useRef<HTMLButtonElement | null>(null);
   const locateTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setConfirmUnread(false);
+  }, [book.id]);
+
+  useEffect(() => {
+    const dialog = unreadDialogRef.current;
+    if (!dialog) return;
+    if (confirmUnread && !dialog.open) dialog.showModal();
+    if (!confirmUnread && dialog.open) dialog.close();
+  }, [confirmUnread]);
+
+  useEscapeHandler(() => {
+    setConfirmUnread(false);
+  }, confirmUnread, 60);
 
   useEscapeHandler(() => {
     setDraft(null);
@@ -570,6 +587,31 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
     setDraft(null);
   };
 
+  const hasSavedProgress =
+    book.progressPercent > 0 ||
+    Boolean(book.lastCfi) ||
+    Boolean(book.lastReadAt) ||
+    book.currentChapterIndex > 0;
+
+  const handleSelectShelfStatus = (nextStatus: ShelfStatus) => {
+    if (nextStatus === 'unread') {
+      if (book.shelfStatus === 'unread' && !hasSavedProgress) return;
+      if (hasSavedProgress) {
+        setConfirmUnread(true);
+        return;
+      }
+      onUpdateBook(book.id, { shelfStatus: 'unread' }, '已设为未读');
+      return;
+    }
+    if (nextStatus === book.shelfStatus) return;
+    onUpdateBook(book.id, { shelfStatus: nextStatus });
+  };
+
+  const handleConfirmResetUnread = () => {
+    setConfirmUnread(false);
+    onUpdateBook(book.id, { shelfStatus: 'unread' }, '已重置为未读');
+  };
+
   const renderLeafRow = (node: TocNode, indentDepth: number, showVolumeTag = false) => {
     const isActive = node.pos === activeTocPos && book.progressPercent > 0;
     const clampedDepth = Math.min(3, Math.max(0, indentDepth));
@@ -873,7 +915,7 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
                     <button
                       key={s}
                       className={`filter-pill ${book.shelfStatus === s ? 'active' : ''}`}
-                      onClick={() => onUpdateBook(book.id, { shelfStatus: s })}
+                      onClick={() => handleSelectShelfStatus(s)}
                     >
                       {shelfStatusLabel(s)}
                     </button>
@@ -891,7 +933,11 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
                 <div className="detail-actions">
                   <button className="btn btn-primary" onClick={() => onOpenReader()}>
                     <BookOpen size={15} />
-                    {book.progressPercent > 0 ? `继续阅读 (${preciseProgressLabel})` : '开始阅读'}
+                    {book.progressPercent > 0
+                      ? `继续阅读 (${preciseProgressLabel})`
+                      : book.shelfStatus === 'finished'
+                        ? '重新阅读'
+                        : '开始阅读'}
                   </button>
                   <button className="btn btn-secondary" onClick={handleEdit}>
                     <Edit3 size={15} /> 编辑元数据
@@ -1115,7 +1161,7 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
                 <span>分卷总览</span>
                 <span className="detail-vol-strip-meta">
                   共 {tocTree.volumes.length} 卷 · {tocTree.totalChapters.toLocaleString()} 章
-                  {book.progressPercent > 0
+                  {book.progressPercent > 0 || book.shelfStatus === 'finished'
                     ? ` · 已读完 ${finishedVolumeCount}/${tocTree.volumes.length} 卷`
                     : ''}
                 </span>
@@ -1419,6 +1465,39 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
           )}
         </div>
       </section>
+
+      <dialog
+        ref={unreadDialogRef}
+        className="trash-confirm"
+        aria-labelledby="reset-unread-title"
+        aria-describedby="reset-unread-desc"
+        onCancel={(e) => {
+          e.preventDefault();
+          setConfirmUnread(false);
+        }}
+        onClick={(e) => {
+          if (e.target === unreadDialogRef.current) setConfirmUnread(false);
+        }}
+      >
+        {confirmUnread && (
+          <>
+            <h3 id="reset-unread-title" className="section-title">重置为未读？</h3>
+            <p id="reset-unread-desc">
+              {book.progressPercent > 0
+                ? `将清空《${book.title}》当前的阅读进度（${preciseProgressLabel}）和上次阅读位置；书签、划线批注与累计阅读时长会保留。`
+                : `将清空《${book.title}》的上次阅读位置；书签、划线批注与累计阅读时长会保留。`}
+            </p>
+            <div className="trash-book-actions">
+              <button type="button" className="btn btn-secondary" onClick={() => setConfirmUnread(false)}>
+                取消
+              </button>
+              <button type="button" className="btn btn-danger" onClick={handleConfirmResetUnread}>
+                确认重置
+              </button>
+            </div>
+          </>
+        )}
+      </dialog>
     </div>
   );
 };

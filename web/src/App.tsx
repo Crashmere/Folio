@@ -109,6 +109,8 @@ function toBookUpdatePayload(patch: Partial<Book>): BookUpdatePayload {
 }
 
 function mergeServerBook(existing: Book | undefined, serverBook: Book): Book {
+  const isResetProgress =
+    serverBook.progressPercent <= 0 && !serverBook.lastReadAt && !serverBook.lastCfi;
   return {
     ...serverBook,
     chapters: serverBook.chapters?.length ? serverBook.chapters : existing?.chapters ?? [],
@@ -116,15 +118,29 @@ function mergeServerBook(existing: Book | undefined, serverBook: Book): Book {
     tocCount: serverBook.tocCount ?? serverBook.toc?.length ?? existing?.tocCount,
     volumeCount: serverBook.volumeCount ?? existing?.volumeCount,
     chapterCount: serverBook.chapterCount ?? existing?.chapterCount,
-    progressExact: serverBook.progressExact ?? existing?.progressExact,
-    currentVolumeTitle: serverBook.currentVolumeTitle ?? existing?.currentVolumeTitle,
-    currentVolumePercent: serverBook.currentVolumePercent ?? existing?.currentVolumePercent,
+    progressExact: isResetProgress ? undefined : (serverBook.progressExact ?? existing?.progressExact),
+    currentVolumeTitle: isResetProgress
+      ? undefined
+      : (serverBook.currentVolumeTitle ?? existing?.currentVolumeTitle),
+    currentVolumePercent: isResetProgress
+      ? undefined
+      : (serverBook.currentVolumePercent ?? existing?.currentVolumePercent),
   };
 }
 
 function applyBookPatch(book: Book, patch: Partial<Book>): Book {
   const updated = { ...book, ...patch };
   if (updated.title !== book.title) updated.titlePinyin = undefined;
+  if (patch.shelfStatus === 'unread') {
+    updated.progressPercent = 0;
+    updated.progressExact = undefined;
+    updated.currentChapterIndex = 0;
+    updated.currentChapterTitle = undefined;
+    updated.currentVolumeTitle = undefined;
+    updated.currentVolumePercent = undefined;
+    updated.lastCfi = undefined;
+    updated.lastReadAt = undefined;
+  }
   return updated;
 }
 
@@ -228,6 +244,7 @@ export const App: React.FC = () => {
 
   // Debounced progress persistence
   const progressTimerRef = useRef<number | null>(null);
+  const progressSeqRef = useRef<Record<string, number>>({});
   const pendingProgressRef = useRef<{
     bookId: string;
     chapterIndex: number;
@@ -420,6 +437,8 @@ export const App: React.FC = () => {
     if (!pending) return;
     pendingProgressRef.current = null;
     const epoch = scopeEpochRef.current;
+    const seq = (progressSeqRef.current[pending.bookId] ?? 0) + 1;
+    progressSeqRef.current[pending.bookId] = seq;
     void saveProgressApi(pending.bookId, {
       chapterIndex: pending.chapterIndex,
       chapterTitle: pending.chapterTitle,
@@ -428,6 +447,7 @@ export const App: React.FC = () => {
     })
       .then((serverBook) => {
         if (epoch !== scopeEpochRef.current) return;
+        if (progressSeqRef.current[pending.bookId] !== seq) return;
         setCatalog((prev) => ({
           ...prev,
           books: prev.books.map((b) => (b.id === serverBook.id ? mergeServerBook(b, serverBook) : b)),
@@ -689,6 +709,16 @@ export const App: React.FC = () => {
     const scope = currentScopeRef.current;
     const epoch = scopeEpochRef.current;
     const payload = toBookUpdatePayload(patch);
+    if (patch.shelfStatus === 'unread') {
+      if (pendingProgressRef.current?.bookId === id) {
+        if (progressTimerRef.current) {
+          window.clearTimeout(progressTimerRef.current);
+          progressTimerRef.current = null;
+        }
+        pendingProgressRef.current = null;
+      }
+      progressSeqRef.current[id] = (progressSeqRef.current[id] ?? 0) + 1;
+    }
     const leavesScope =
       'hidden' in patch &&
       patch.hidden !== undefined &&
@@ -1312,7 +1342,7 @@ export const App: React.FC = () => {
                 onOpenBook={openBookDetail}
                 onOpenSeries={openSeries}
                 onOpenReader={(location) => openBookReader(detailBook.id, location)}
-                onUpdateBook={(id, patch) => updateBook(id, patch, '已保存更新')}
+                onUpdateBook={(id, patch, toast) => updateBook(id, patch, toast ?? '已保存更新')}
                 onUploadCover={uploadCover}
                 onReindexToc={reindexBookToc}
                 onTrashBook={trashBook}
@@ -1472,7 +1502,12 @@ export const App: React.FC = () => {
                       ...(extra?.volumeTitle !== undefined ? { currentVolumeTitle: extra.volumeTitle } : {}),
                       ...(extra?.volumePercent !== undefined ? { currentVolumePercent: extra.volumePercent } : {}),
                       ...(cfi !== undefined ? { lastCfi: cfi } : {}),
-                      shelfStatus: pct >= 100 ? 'finished' : 'reading',
+                      shelfStatus:
+                        pct >= 100
+                          ? 'finished'
+                          : b.shelfStatus === 'unread' || (b.shelfStatus === 'finished' && pct < 98)
+                            ? 'reading'
+                            : b.shelfStatus,
                       lastReadAt: nowIso,
                     }
                   : b
