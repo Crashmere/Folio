@@ -96,6 +96,8 @@
     {"method": "POST", "path": "/folio/api/books/{id}/restore", "description": "从回收站恢复书籍"},
     {"method": "POST", "path": "/folio/api/books/purge", "description": "彻底删除回收站书籍记录，无其它引用时同时清理原件与封面"},
     {"method": "GET", "path": "/folio/api/books/{id}/file", "description": "流式读取原件用于浏览器阅读器，支持 Range"},
+    {"method": "GET", "path": "/folio/api/books/{id}/epub/init", "description": "单次返回 EPUB 归档清单、包元数据、样式表与目标起始章节，支持按需流式打开"},
+    {"method": "GET", "path": "/folio/api/books/{id}/epub/entry/{path}", "description": "按需读取 EPUB 归档内单个章节或媒体资源，附带不可变版本缓存"},
     {"method": "GET", "path": "/folio/api/books/{id}/download", "description": "以原始文件名下载电子书原件"},
     {"method": "GET", "path": "/folio/api/books/{id}/cover", "description": "读取展示封面 JPEG"},
     {"method": "GET", "path": "/folio/api/books/{id}/chapters", "description": "读取 TXT/MD 解析后的全部章节文本"},

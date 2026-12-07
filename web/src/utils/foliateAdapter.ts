@@ -1,5 +1,6 @@
-import { Book, Chapter, Highlight, ReaderSettings, TocItem } from '../types';
+import { Book, Chapter, Highlight, ReaderSettings, TocItem, VisibilityScope } from '../types';
 import { APPLE_BOOK_THEMES, APPLE_FONT_MAP, resolveAppleTheme } from '../themePresets';
+import { EpubInitPayload, fetchBook, fetchEpubInit, getEpubEntryUrl } from '../api';
 import { makeBook } from '../vendor/foliate-js/view.js';
 import { normalizeSeriesName, parseSeriesIndexInput } from './series';
 
@@ -204,7 +205,7 @@ export function getCachedBookToc(book: Book): TocItem[] | null {
   return resolvedTocCache.get(tocCacheKey(book)) ?? null;
 }
 
-export async function loadBookToc(book: Book): Promise<TocItem[]> {
+export async function loadBookToc(book: Book, scope: VisibilityScope = 'normal'): Promise<TocItem[]> {
   const cached = getCachedBookToc(book);
   if (cached) return cached;
 
@@ -216,6 +217,33 @@ export async function loadBookToc(book: Book): Promise<TocItem[]> {
   if (inFlight) return inFlight;
 
   const task = (async () => {
+    // Prefer server-indexed SQLite TOC over downloading the full book file.
+    if (!book.localFile) {
+      try {
+        const detailed = await fetchBook(book.id, scope);
+        if (detailed.toc && detailed.toc.length > 0) {
+          resolvedTocCache.set(key, detailed.toc);
+          return detailed.toc;
+        }
+      } catch {
+        // Fall through to remote EPUB init / makeBook fallback
+      }
+      if (book.format === 'epub' && book.epubUrl) {
+        const remote = await createRemoteEpubBook(book);
+        try {
+          const toc = flattenFoliateToc(remote);
+          if (toc.length > 0) resolvedTocCache.set(key, toc);
+          return toc;
+        } finally {
+          try {
+            remote?.destroy?.();
+          } catch {
+            // Ignore cleanup errors
+          }
+        }
+      }
+    }
+
     const parsed = await makeBook(source);
     try {
       const toc = flattenFoliateToc(parsed);
@@ -236,6 +264,200 @@ export async function loadBookToc(book: Book): Promise<TocItem[]> {
   } finally {
     pendingTocCache.delete(key);
   }
+}
+
+const EPUB_INIT_CACHE_MAX = 4;
+const epubInitCache = new Map<string, Promise<EpubInitPayload>>();
+let readerModulesPromise: Promise<unknown> | null = null;
+
+function epubVersion(book: Pick<Book, 'sha256'>): string | undefined {
+  if (!book.sha256) return undefined;
+  return book.sha256.length > 12 ? book.sha256.slice(0, 12) : book.sha256;
+}
+
+export function resolvePrefetchChapter(
+  book: Pick<Book, 'currentChapterIndex' | 'lastCfi'>
+): number | undefined {
+  if (book.currentChapterIndex > 0) return book.currentChapterIndex;
+  if (book.lastCfi) return 0;
+  return undefined;
+}
+
+export function preloadReaderModules(): Promise<unknown> {
+  if (!readerModulesPromise) {
+    readerModulesPromise = Promise.all([
+      import('../vendor/foliate-js/epub.js'),
+      import('../vendor/foliate-js/paginator.js'),
+    ]).catch((err) => {
+      readerModulesPromise = null;
+      throw err;
+    });
+  }
+  return readerModulesPromise;
+}
+
+function getEpubInitCached(
+  book: Pick<Book, 'id' | 'sha256'>,
+  chapter?: number
+): Promise<EpubInitPayload> {
+  const ver = epubVersion(book);
+  const chKey = typeof chapter === 'number' && Number.isFinite(chapter) && chapter >= 0
+    ? String(Math.floor(chapter))
+    : 'start';
+  const key = `${book.id}:${ver ?? ''}:${chKey}`;
+
+  const existing = epubInitCache.get(key);
+  if (existing) {
+    // Refresh LRU order
+    epubInitCache.delete(key);
+    epubInitCache.set(key, existing);
+    return existing;
+  }
+
+  const req = fetchEpubInit(book.id, ver, chapter).catch((err) => {
+    epubInitCache.delete(key);
+    throw err;
+  });
+  epubInitCache.set(key, req);
+  while (epubInitCache.size > EPUB_INIT_CACHE_MAX) {
+    const oldest = epubInitCache.keys().next().value;
+    if (oldest !== undefined) epubInitCache.delete(oldest);
+    else break;
+  }
+  return req;
+}
+
+export function prefetchEpubInit(
+  book: Pick<Book, 'id' | 'sha256' | 'format' | 'epubUrl' | 'localFile' | 'currentChapterIndex' | 'lastCfi'>,
+  chapter?: number
+): void {
+  if (book.format !== 'epub' || book.localFile || !book.epubUrl) return;
+  const targetChapter = chapter !== undefined ? chapter : resolvePrefetchChapter(book);
+  void getEpubInitCached(book, targetChapter).catch(() => {});
+  void preloadReaderModules().catch(() => {});
+}
+
+async function digestSha1(str: string): Promise<Uint8Array> {
+  const bytes = new TextEncoder().encode(str);
+  const hash = await crypto.subtle.digest('SHA-1', bytes);
+  return new Uint8Array(hash);
+}
+
+export async function createRemoteEpubBook(
+  book: Pick<Book, 'id' | 'sha256' | 'currentChapterIndex' | 'lastCfi'>,
+  chapter?: number
+): Promise<any> {
+  const ver = epubVersion(book);
+  const [init, { EPUB }] = await Promise.all([
+    getEpubInitCached(book, chapter),
+    import('../vendor/foliate-js/epub.js'),
+  ]);
+
+  const entries = init.entries ?? {};
+  const lowerEntryMap = new Map<string, string>();
+  for (const name of Object.keys(entries)) {
+    const lower = name.toLowerCase();
+    if (!lowerEntryMap.has(lower)) lowerEntryMap.set(lower, name);
+  }
+
+  const resolveKey = (raw: string): string | null => {
+    if (!raw) return null;
+    const clean = raw.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (Object.prototype.hasOwnProperty.call(entries, clean)) return clean;
+    try {
+      const decoded = decodeURI(clean);
+      if (decoded !== clean && Object.prototype.hasOwnProperty.call(entries, decoded)) return decoded;
+      const lowerDecoded = lowerEntryMap.get(decoded.toLowerCase());
+      if (lowerDecoded) return lowerDecoded;
+    } catch {
+      // Ignore malformed URI sequences
+    }
+    return lowerEntryMap.get(clean.toLowerCase()) ?? null;
+  };
+
+  const encryptedSet = new Set<string>(init.encrypted ?? []);
+  const textCache = new Map<string, string>(Object.entries(init.inlineText ?? {}));
+  const inflightText = new Map<string, Promise<string | null>>();
+  const MAX_TEXT_CACHE = 64;
+
+  const rememberText = (key: string, value: string) => {
+    if (textCache.has(key)) textCache.delete(key);
+    textCache.set(key, value);
+    while (textCache.size > MAX_TEXT_CACHE) {
+      const oldest = textCache.keys().next().value;
+      if (oldest !== undefined) textCache.delete(oldest);
+      else break;
+    }
+  };
+
+  const loadText = async (href: string): Promise<string | null> => {
+    const key = resolveKey(href);
+    if (!key) return null;
+    const cached = textCache.get(key);
+    if (cached !== undefined) return cached;
+    const inflight = inflightText.get(key);
+    if (inflight) return inflight;
+
+    const req = (async () => {
+      const res = await fetch(getEpubEntryUrl(book.id, key, ver), { credentials: 'same-origin' });
+      if (res.status === 404) return null;
+      if (!res.ok) throw new Error(`Failed to fetch EPUB entry (${res.status}): ${key}`);
+      const text = await res.text();
+      rememberText(key, text);
+      return text;
+    })();
+    inflightText.set(key, req);
+    try {
+      return await req;
+    } finally {
+      inflightText.delete(key);
+    }
+  };
+
+  const loadBlob = async (href: string): Promise<Blob | null> => {
+    const key = resolveKey(href);
+    if (!key) return null;
+    const cached = textCache.get(key);
+    if (cached !== undefined) return new Blob([cached]);
+    const res = await fetch(getEpubEntryUrl(book.id, key, ver), { credentials: 'same-origin' });
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(`Failed to fetch EPUB asset (${res.status}): ${key}`);
+    return await res.blob();
+  };
+
+  const getSize = (href: string): number => {
+    const key = resolveKey(href);
+    return key ? (entries[key] ?? 0) : 0;
+  };
+
+  const getDirectURL = (href: string): string | null => {
+    const key = resolveKey(href);
+    if (!key) return null;
+    if (encryptedSet.has(key) || encryptedSet.has(href)) return null;
+    return `${window.location.origin}${getEpubEntryUrl(book.id, key, ver)}`;
+  };
+
+  const epub = await new EPUB({
+    loadText,
+    loadBlob,
+    getSize,
+    sha1: digestSha1,
+    getDirectURL,
+  }).init();
+
+  epub.prefetchSection = (index: number) => {
+    const sec = epub.sections?.[index];
+    if (sec?.id) {
+      void loadText(sec.id).catch(() => {});
+    }
+  };
+  const origDestroy = epub.destroy?.bind(epub);
+  epub.destroy = () => {
+    textCache.clear();
+    inflightText.clear();
+    origDestroy?.();
+  };
+  return epub;
 }
 
 function escapeHtml(text: string): string {

@@ -19,9 +19,13 @@ import {
   buildFoliateBook,
   buildFoliateCSS,
   cacheBookToc,
+  createRemoteEpubBook,
   decorateQuotedDialogue,
   flattenFoliateToc,
+  preloadReaderModules,
+  resolvePrefetchChapter,
 } from '../utils/foliateAdapter';
+import { searchBookApi } from '../api';
 import { createPaginatedWheelController } from '../utils/wheelController';
 import { FoliateView } from '../vendor/foliate-js/view.js';
 import { Overlayer } from '../vendor/foliate-js/overlayer.js';
@@ -48,7 +52,7 @@ interface ReaderViewProps {
   highlights: Highlight[];
   settings: ReaderSettings;
   onUpdateSettings: (patch: Partial<ReaderSettings>) => void;
-  onUpdateProgress: (chapterIndex: number, progressPercent: number, cfi?: string) => void;
+  onUpdateProgress: (chapterIndex: number, progressPercent: number, cfi?: string, chapterTitle?: string) => void;
   onAddBookmark: (
     chapterIndex: number,
     excerpt: string,
@@ -479,7 +483,15 @@ async function resolveFootnoteMediaUrls(
       const resolvedPath = (targetSection?.resolveHref?.(trimmed) ?? trimmed).split('#')[0];
       const decodedPath = decodeURI(resolvedPath);
       const book = view.book;
-      if (typeof book?.loadBlob === 'function') {
+      if (typeof book?.getDirectURL === 'function') {
+        const direct =
+          book.getDirectURL(decodedPath) ||
+          (decodedPath !== resolvedPath ? book.getDirectURL(resolvedPath) : null);
+        if (direct && isSafeFootnoteMediaUrl(direct)) {
+          resolvedUrl = direct;
+        }
+      }
+      if (!resolvedUrl && typeof book?.loadBlob === 'function') {
         const rawBlob =
           (await book.loadBlob(decodedPath).catch(() => null)) ??
           (decodedPath !== resolvedPath ? await book.loadBlob(resolvedPath).catch(() => null) : null);
@@ -1620,6 +1632,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       docCleanups.delete(doc);
     };
 
+    let prefetchTimer: number | null = null;
+
     const onRelocate = (e: Event) => {
       const detail = (e as CustomEvent).detail;
       if (!detail) return;
@@ -1627,10 +1641,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       const fraction = Number.isFinite(detail.fraction) ? detail.fraction : 0;
       const pct = Math.max(1, Math.min(100, Math.round(fraction * 100)));
       const cfi = readingPositionCfi(view);
+      const tocTitle = detail.tocItem?.label ? String(detail.tocItem.label).trim() : '';
       setChapterIndex(secIdx);
       setBookPercent(pct);
       setLocationCfi(cfi);
-      setCurrentTocTitle(detail.tocItem?.label ? String(detail.tocItem.label).trim() : '');
+      setCurrentTocTitle(tocTitle);
       setCurrentTocHref(detail.tocItem?.href ? String(detail.tocItem.href).trim() : '');
       const cachedExcerpt = sectionExcerpts.get(secIdx);
       if (cachedExcerpt) setLiveExcerpt(cachedExcerpt);
@@ -1645,7 +1660,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         setSectionPage(page);
       }
 
-      handlersRef.current.onUpdateProgress(secIdx, pct, cfi);
+      handlersRef.current.onUpdateProgress(secIdx, pct, cfi, tocTitle || undefined);
+
+      // Quietly prefetch adjacent chapters after current chapter media settles.
+      if (prefetchTimer !== null) window.clearTimeout(prefetchTimer);
+      prefetchTimer = window.setTimeout(() => {
+        prefetchTimer = null;
+        if (cancelled) return;
+        view.book?.prefetchSection?.(secIdx + 1);
+        if (secIdx > 0) view.book?.prefetchSection?.(secIdx - 1);
+      }, 350);
     };
 
     const onDrawAnnotation = (e: Event) => {
@@ -1929,8 +1953,28 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     view.addEventListener('create-overlay', onCreateOverlay);
 
     (async () => {
-      const source = usesFileSource ? book.localFile ?? book.epubUrl : foliateBook;
+      let source: any = usesFileSource ? book.localFile ?? book.epubUrl : foliateBook;
       if (!source) throw new Error('Missing reading source');
+
+      // Stream server-backed EPUBs on demand (metadata + target chapter in one init bundle, assets via immutable entry URLs).
+      const isRemoteEpub = usesFileSource && book.format === 'epub' && !book.localFile && Boolean(book.epubUrl);
+      if (isRemoteEpub) {
+        const explicitCh = initialLocationRef.current?.chapterIndex;
+        const targetChapter =
+          typeof explicitCh === 'number' && explicitCh >= 0
+            ? explicitCh
+            : resolvePrefetchChapter(book);
+        const [remoteBook] = await Promise.all([
+          createRemoteEpubBook(book, targetChapter),
+          preloadReaderModules().catch(() => {}),
+        ]);
+        if (cancelled) {
+          remoteBook?.destroy?.();
+          return;
+        }
+        source = remoteBook;
+      }
+
       try {
         await view.open(source);
       } finally {
@@ -1990,6 +2034,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
     return () => {
       cancelled = true;
+      if (prefetchTimer !== null) window.clearTimeout(prefetchTimer);
       for (const cleanup of docCleanups.values()) cleanup();
       docCleanups.clear();
       wheelCtrl.disconnect();
@@ -2207,20 +2252,55 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     return () => window.removeEventListener('click', close);
   }, [bookmarkMenu]);
 
-  // Real EPUB search via foliate-js view.search()
+  // Full-book search: use backend SQLite FTS5 for server-hosted books (instant, zero chapter downloads),
+  // and foliate-js view.search() only for unsaved local files.
   useEffect(() => {
     const q = searchTerm.trim();
     if (!q || !usesFileSource || openState !== 'ready' || activePopover !== 'search') {
       setEpubSearchResults([]);
       setIsSearchingEpub(false);
+      if (!q) foliateViewRef.current?.clearSearch?.();
       return;
     }
-    const view = foliateViewRef.current;
-    if (!view?.search) return;
 
     let cancelled = false;
+    const abortCtrl = new AbortController();
     setIsSearchingEpub(true);
     setEpubSearchResults([]);
+
+    if (!book.localFile) {
+      const timer = window.setTimeout(async () => {
+        try {
+          const matches = await searchBookApi(book.id, q, abortCtrl.signal);
+          if (cancelled) return;
+          setEpubSearchResults(
+            matches.map((m) => ({
+              chapterIndex: m.chapterIndex,
+              title:
+                m.chapterTitle?.trim() ||
+                effectiveToc.find((t) => t.index === m.chapterIndex)?.title?.trim() ||
+                `第 ${m.chapterIndex + 1} 节`,
+              pageNumber: pageMetrics.chapterStarts[m.chapterIndex] ?? m.chapterIndex + 1,
+              snippet: m.snippet.trim(),
+            }))
+          );
+          setIsSearchingEpub(false);
+        } catch {
+          if (!cancelled) setIsSearchingEpub(false);
+        }
+      }, 180);
+      return () => {
+        cancelled = true;
+        abortCtrl.abort();
+        window.clearTimeout(timer);
+      };
+    }
+
+    const view = foliateViewRef.current;
+    if (!view?.search) {
+      setIsSearchingEpub(false);
+      return;
+    }
 
     const timer = window.setTimeout(async () => {
       try {
@@ -2282,7 +2362,58 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [searchTerm, usesFileSource, openState, activePopover, effectiveToc, pageMetrics.chapterStarts]);
+  }, [book.id, book.localFile, searchTerm, usesFileSource, openState, activePopover, effectiveToc, pageMetrics.chapterStarts]);
+
+  const jumpToSearchHit = useCallback(
+    async (
+      res: { chapterIndex: number; title: string; pageNumber: number; snippet: string; cfi?: string },
+      query: string
+    ) => {
+      if (res.cfi || !usesFileSource) {
+        jumpToLocation(res, true);
+        return;
+      }
+      const view = foliateViewRef.current;
+      if (!view?.search || !query) {
+        jumpToLocation({ chapterIndex: res.chapterIndex }, true);
+        return;
+      }
+      try {
+        const cleanSnippet = res.snippet.replace(/[…\s]+/g, '').toLowerCase();
+        let bestCfi: string | undefined;
+        let bestScore = -1;
+        for await (const item of view.search({ query, index: res.chapterIndex })) {
+          if (!item || typeof item === 'string' || item === 'done' || !item.cfi) continue;
+          if (!bestCfi) bestCfi = item.cfi;
+          const rawEx =
+            typeof item.excerpt === 'string'
+              ? item.excerpt
+              : `${item.excerpt?.pre ?? ''}${item.excerpt?.match ?? query}${item.excerpt?.post ?? ''}`;
+          const normEx = rawEx.replace(/\s+/g, '').toLowerCase();
+          let score = 0;
+          if (cleanSnippet.length >= 4 && normEx.includes(cleanSnippet.slice(0, Math.min(12, cleanSnippet.length)))) {
+            score = 10;
+          } else if (normEx.length >= 6 && cleanSnippet.includes(normEx.slice(0, Math.min(10, normEx.length)))) {
+            score = 8;
+          } else {
+            const probe = cleanSnippet.slice(0, 8);
+            if (probe && normEx.includes(probe)) score = 5;
+          }
+          if (score > bestScore) {
+            bestScore = score;
+            bestCfi = item.cfi;
+          }
+        }
+        jumpToLocation(
+          bestCfi ? { chapterIndex: res.chapterIndex, cfi: bestCfi } : { chapterIndex: res.chapterIndex },
+          true
+        );
+      } catch {
+        jumpToLocation({ chapterIndex: res.chapterIndex }, true);
+      }
+    },
+    [jumpToLocation, usesFileSource]
+  );
 
   // Search matches across book chapters (fallback for non-EPUB / TXT / MD / PDF)
   const searchResults = useMemo(() => {
@@ -3402,7 +3533,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     type="button"
                     className="ab-search-row"
                     onClick={() => {
-                      jumpToLocation(res, true);
+                      void jumpToSearchHit(res, searchTerm.trim());
                       setActivePopover('none');
                     }}
                   >

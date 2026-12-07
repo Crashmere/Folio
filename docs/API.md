@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | `GET /healthz` | 本地健康检查 | 校验 SQLite 连通性 |
 | `GET /folio/healthz` | 前缀健康检查 | 经认证入口校验服务可用性 |
-| `GET /folio/api/library` | 书库概览 | 支持 `?scope=normal\|hidden`（默认 `normal`）；返回当前模式下的藏书列表、书签、划线批注、近 7 天阅读统计、年度目标、标签列表、系列汇总、状态统计及今日/本周阅读时长 |
+| `GET /folio/api/library` | 书库概览 | 支持 `?scope=normal\|hidden`（默认 `normal`）；返回当前模式下的藏书列表（仅含目录章节数 `tocCount`，完整目录树由单书详情按需返回）、书签、划线批注、近 7 天阅读统计、年度目标、标签列表、系列汇总、状态统计及今日/本周阅读时长 |
 | `GET /folio/api/books` | 查询书籍 | 支持 `?scope=normal\|hidden`；`q` 支持书名、作者和系列的文字匹配，以及书名的拼音匹配；另支持 `status`、`format`、`tag`、`series`、`trashed`、`sort`、`limit`/`offset` |
 | `GET /folio/api/books/{id}` | 书籍详情 | 支持 `?scope=normal\|hidden` 作用域校验（跨模式返回 404）；返回完整元数据、标签、目录树 `toc`、最新阅读进度、书签与划线批注 |
 | `PATCH /folio/api/books/{id}` | 更新元数据与状态 | 支持 `?scope=normal\|hidden` 校验；修改书名、作者、系列、卷号、出版信息、简介、标签、`shelfStatus`、`hidden`，保持原件字节不变 |
@@ -23,7 +23,9 @@
 
 | 方法与路径 | 职责 | 关键行为 |
 | --- | --- | --- |
-| `GET \| HEAD /folio/api/books/{id}/file` | 流式读取原件 | 供 `foliate-js` / 浏览器 PDF 加载；完整支持 `Range`、`ETag` 与 `Content-Length`；附带匹配 `?v=<sha前缀>` 时返回不可变缓存，无版本参数时返回 `private, no-cache` |
+| `GET \| HEAD /folio/api/books/{id}/file` | 流式读取原件 | 供非 EPUB 原件（PDF / MOBI / AZW3）及本地下载使用；完整支持 `Range`、`ETag` 与 `Content-Length`；附带匹配 `?v=<sha前缀>` 时返回不可变缓存，无版本参数时返回 `private, no-cache` |
+| `GET /folio/api/books/{id}/epub/init` | EPUB 按需启动包 | 接受可选 `?v=<sha前缀>&chapter=<章节索引>`；单次返回归档条目大小清单 `entries`、内联元文件（`container.xml`、OPF、NAV/NCX、加密清单、显示配置、小体积 CSS 与目标起始章节文本）及加密路径列表 `encrypted`；匹配 `?v=` 时返回不可变缓存 |
+| `GET \| HEAD /folio/api/books/{id}/epub/entry/{path}` | EPUB 单条目按需读取 | 只读提取原件 ZIP 内单个章节 XHTML、样式、图片或字体；支持 `ETag` / `If-None-Match` 与匹配 `?v=<sha前缀>` 的不可变缓存，并按内容类型自动启用 HTTP gzip 压缩 |
 | `GET /folio/api/books/{id}/download` | 下载原件 | 附带原始文件名与 `Content-Disposition: attachment`，返回未改写字节 |
 | `GET /folio/api/books/{id}/cover` | 读取封面 | 返回归一化后的 JPEG 封面缩略图 |
 | `GET /folio/api/books/{id}/chapters` | 读取全部章节 | 返回 TXT/MD 解析后的全部章节标题与分段正文 |

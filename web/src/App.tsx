@@ -105,6 +105,8 @@ function mergeServerBook(existing: Book | undefined, serverBook: Book): Book {
   return {
     ...serverBook,
     chapters: serverBook.chapters?.length ? serverBook.chapters : existing?.chapters ?? [],
+    toc: serverBook.toc?.length ? serverBook.toc : existing?.toc,
+    tocCount: serverBook.tocCount ?? serverBook.toc?.length ?? existing?.tocCount,
   };
 }
 
@@ -1158,6 +1160,7 @@ export const App: React.FC = () => {
             detailBook ? (
               <BookDetailView
                 book={detailBook}
+                scope={visibilityScope}
                 allBooks={books}
                 bookmarks={bookmarks.filter((bm) => bm.bookId === detailBook.id)}
                 activeTab={page.tab ?? 'toc'}
@@ -1294,8 +1297,9 @@ export const App: React.FC = () => {
           settings={readerSettings}
           onIframeKeyDown={handleSecretKeyDown}
           onUpdateSettings={(patch) => setReaderSettings((s) => ({ ...s, ...patch }))}
-          onUpdateProgress={(chIdx, pct, cfi) => {
+          onUpdateProgress={(chIdx, pct, cfi, liveChapterTitle) => {
             const chapterTitle =
+              liveChapterTitle ||
               readerBook.chapters[chIdx]?.title ||
               readerBook.toc?.find((t) => t.index === chIdx)?.title ||
               readerBook.currentChapterTitle ||

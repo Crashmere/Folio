@@ -43,6 +43,8 @@ export const BookCover: React.FC<BookCoverProps> = ({
         <img
           src={book.coverUrl}
           alt={book.title}
+          loading="lazy"
+          decoding="async"
           draggable={false}
           onError={() => setImgError(true)}
           style={{

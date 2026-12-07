@@ -16,11 +16,11 @@ import {
   Layers,
   Trash2,
 } from 'lucide-react';
-import { Book, Bookmark, ReadingLocation, ShelfStatus, TocItem } from '../types';
+import { Book, Bookmark, ReadingLocation, ShelfStatus, TocItem, VisibilityScope } from '../types';
 import { BookCover } from '../components/BookCover';
 import { getBookDownloadUrl } from '../api';
 import { formatBytes, formatDuration, formatWordCount, shelfStatusLabel } from '../utils/format';
-import { getCachedBookToc, loadBookToc } from '../utils/foliateAdapter';
+import { getCachedBookToc, loadBookToc, prefetchEpubInit } from '../utils/foliateAdapter';
 import {
   formatSeriesBadge,
   formatSeriesIndex,
@@ -35,6 +35,7 @@ import type { BookDetailTab } from '../navigation';
 
 interface BookDetailViewProps {
   book: Book;
+  scope: VisibilityScope;
   allBooks: Book[];
   bookmarks: Bookmark[];
   activeTab: BookDetailTab;
@@ -63,6 +64,7 @@ const TOC_BUCKET_SIZE = 100;
 
 export const BookDetailView: React.FC<BookDetailViewProps> = ({
   book,
+  scope,
   allBooks,
   bookmarks,
   activeTab,
@@ -133,7 +135,7 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
     setTocItems([]);
     setTocLoading(true);
     setTocError(false);
-    void loadBookToc(book)
+    void loadBookToc(book, scope)
       .then((items) => {
         if (cancelled) return;
         setTocItems(items);
@@ -148,7 +150,16 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [book.id, book.sha256, book.epubUrl, book.localFile, book.format, book.chapters, book.toc]);
+  }, [book.id, book.sha256, book.epubUrl, book.localFile, book.format, book.chapters, book.toc, scope]);
+
+  // Warm the EPUB init bundle and reader engine chunks once per book while inspecting the detail page.
+  useEffect(() => {
+    prefetchEpubInit(book);
+    // Intentionally keyed to book identity/version so live progress updates while reading under the overlay do not re-prefetch.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [book.id, book.sha256, book.format, book.epubUrl, book.localFile]);
+
+  const displayTocCount = tocItems.length || book.tocCount || 0;
 
   useEffect(() => {
     setTocBucket(Math.max(0, Math.floor(Math.max(0, activeTocPos) / TOC_BUCKET_SIZE)));
@@ -532,7 +543,7 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
         <div className="detail-tabs-bar">
           <div className="segmented">
             <button className={activeTab === 'toc' ? 'active' : ''} onClick={() => handleSelectTab('toc')}>
-              目录大纲{tocItems.length > 0 ? ` (${tocItems.length})` : ''}
+              目录大纲{displayTocCount > 0 ? ` (${displayTocCount})` : ''}
             </button>
             <button className={activeTab === 'bookmarks' ? 'active' : ''} onClick={() => handleSelectTab('bookmarks')}>
               书签 ({bookmarks.length})
@@ -711,7 +722,7 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
               <div>
                 <div style={{ color: 'var(--ui-text-secondary)', fontSize: 12 }}>体量 / 目录</div>
                 <div style={{ fontWeight: 500, marginTop: 2 }}>
-                  {formatWordCount(book.wordCount)} · {tocItems.length > 0 ? `${tocItems.length.toLocaleString()} 章` : '—'} · {formatBytes(book.fileSizeBytes)}
+                  {formatWordCount(book.wordCount)} · {displayTocCount > 0 ? `${displayTocCount.toLocaleString()} 章` : '—'} · {formatBytes(book.fileSizeBytes)}
                 </div>
               </div>
               <div>

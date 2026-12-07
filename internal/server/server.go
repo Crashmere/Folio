@@ -35,6 +35,7 @@ type Server struct {
 	cfg        Config
 	origins    map[string]bool
 	assetETags map[string]string
+	epubCache  *epubArchiveCache
 }
 
 var fingerprintedAsset = regexp.MustCompile(`^assets/.+-[A-Za-z0-9_-]{8,}\.[a-z0-9]+$`)
@@ -60,6 +61,7 @@ func NewHandler(st *store.Store, cfg Config) (http.Handler, error) {
 		cfg:        cfg,
 		origins:    map[string]bool{},
 		assetETags: map[string]string{},
+		epubCache:  newEPUBArchiveCache(epubCacheMaxOpen),
 	}
 	if err := s.prepareAssets(); err != nil {
 		return nil, err
@@ -89,6 +91,8 @@ func NewHandler(st *store.Store, cfg Config) (http.Handler, error) {
 	mux.HandleFunc("GET "+base+"/books/{id}/file", s.bookFile)
 	mux.HandleFunc("GET "+base+"/books/{id}/download", s.bookDownload)
 	mux.HandleFunc("GET "+base+"/books/{id}/cover", s.bookCover)
+	mux.HandleFunc("GET "+base+"/books/{id}/epub/init", s.bookEpubInit)
+	mux.HandleFunc("GET "+base+"/books/{id}/epub/entry/{path...}", s.bookEpubEntry)
 	mux.HandleFunc("GET "+base+"/books/{id}/chapters", s.listChapters)
 	mux.HandleFunc("GET "+base+"/books/{id}/chapters/{index}", s.getChapter)
 
@@ -121,7 +125,7 @@ func NewHandler(st *store.Store, cfg Config) (http.Handler, error) {
 	}
 	mux.HandleFunc(prefix, s.static)
 
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return withGzip(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "same-origin")
 		if strings.HasPrefix(r.URL.Path, base+"/") {
@@ -137,7 +141,7 @@ func NewHandler(st *store.Store, cfg Config) (http.Handler, error) {
 			}
 		}
 		mux.ServeHTTP(w, r)
-	}), nil
+	})), nil
 }
 
 func (s *Server) prepareAssets() error {

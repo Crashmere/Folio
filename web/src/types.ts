@@ -89,6 +89,7 @@ export interface Book {
   addedAt: string;
   trashedAt?: string;
   chapters: Chapter[];
+  tocCount?: number;
   toc?: TocItem[];
 }
 

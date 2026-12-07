@@ -41,10 +41,26 @@ declare module '*/vendor/foliate-js/view.js' {
     addAnnotation(annotation: { value: string; color: string }): Promise<unknown>;
     deleteAnnotation(annotation: { value: string }): Promise<unknown>;
     resolveNavigation(target: any): { index: number; anchor?: any };
-    search(opts: { query: string; wholeWords?: boolean; matchCase?: boolean }): AsyncGenerator<any, void, unknown>;
+    search(opts: { query: string; index?: number; wholeWords?: boolean; matchCase?: boolean }): AsyncGenerator<any, void, unknown>;
+    clearSearch?: () => void;
   }
   export function makeBook(file: File | Blob | string): Promise<any>;
 }
+
+declare module '*/vendor/foliate-js/epub.js' {
+  export class EPUB {
+    constructor(loader: {
+      loadText: (href: string) => Promise<string | null> | string | null;
+      loadBlob: (href: string) => Promise<Blob | null> | Blob | null;
+      getSize: (href: string) => number;
+      sha1?: (str: string) => Promise<Uint8Array>;
+      getDirectURL?: (href: string) => string | null;
+    });
+    init(): Promise<any>;
+  }
+}
+
+declare module '*/vendor/foliate-js/paginator.js' {}
 
 declare module '*/vendor/foliate-js/overlayer.js' {
   export class Overlayer {

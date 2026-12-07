@@ -632,7 +632,7 @@ func (s *Store) listBooksInternal(ctx context.Context, includeAll bool, scope st
 
 	books := make([]Book, 0)
 	for rows.Next() {
-		bk, err := s.scanBookRow(rows, tagMap, secMap)
+		bk, err := s.scanBookRow(rows, tagMap, secMap, false)
 		if err != nil {
 			return nil, err
 		}
@@ -647,7 +647,7 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
-func (s *Store) scanBookRow(sc rowScanner, tagMap map[string][]string, secMap map[string]int) (Book, error) {
+func (s *Store) scanBookRow(sc rowScanner, tagMap map[string][]string, secMap map[string]int, includeTOC bool) (Book, error) {
 	var (
 		b            Book
 		hiddenInt    int
@@ -718,7 +718,10 @@ func (s *Store) scanBookRow(sc rowScanner, tagMap map[string][]string, secMap ma
 	if tocJSON != "" && tocJSON != "[]" {
 		var toc []ingest.TocItem
 		if err := json.Unmarshal([]byte(tocJSON), &toc); err == nil {
-			b.TOC = toc
+			b.TOCCount = len(toc)
+			if includeTOC {
+				b.TOC = toc
+			}
 		}
 	}
 	if tags := tagMap[b.ID]; len(tags) > 0 {
@@ -742,14 +745,14 @@ type sqlQueryer interface {
 }
 
 func (s *Store) GetBook(ctx context.Context, id string) (*Book, error) {
-	return s.getBookWith(ctx, s.db, id, "")
+	return s.getBookWith(ctx, s.db, id, "", true)
 }
 
 func (s *Store) GetBookScoped(ctx context.Context, id, scope string) (*Book, error) {
-	return s.getBookWith(ctx, s.db, id, NormalizeScope(scope))
+	return s.getBookWith(ctx, s.db, id, NormalizeScope(scope), true)
 }
 
-func (s *Store) getBookWith(ctx context.Context, q sqlQueryer, id, scope string) (*Book, error) {
+func (s *Store) getBookWith(ctx context.Context, q sqlQueryer, id, scope string, includeTOC bool) (*Book, error) {
 	var tags []string
 	tRows, err := q.QueryContext(ctx, `
 		SELECT t.name FROM book_tags bt JOIN tags t ON t.id = bt.tag_id
@@ -792,7 +795,7 @@ func (s *Store) getBookWith(ctx context.Context, q sqlQueryer, id, scope string)
 		args = append(args, scopeHiddenFlag(scope))
 	}
 	row := q.QueryRowContext(ctx, query, args...)
-	bk, err := s.scanBookRow(row, map[string][]string{id: tags}, map[string]int{id: secs})
+	bk, err := s.scanBookRow(row, map[string][]string{id: tags}, map[string]int{id: secs}, includeTOC)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -1143,7 +1146,7 @@ func (s *Store) SaveProgress(ctx context.Context, bookID string, in ProgressInpu
 			var prevTS string
 			if err := s.db.QueryRowContext(ctx, `SELECT updated_at FROM reading_progress WHERE book_id = ?`, bookID).Scan(&prevTS); err == nil && prevTS != "" {
 				if prevParsed, err := time.Parse(time.RFC3339, prevTS); err == nil && parsed.Before(prevParsed) {
-					return s.GetBook(ctx, bookID)
+					return s.getBookWith(ctx, s.db, bookID, "", false)
 				}
 			}
 		}
@@ -1184,7 +1187,7 @@ func (s *Store) SaveProgress(ctx context.Context, bookID string, in ProgressInpu
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	return s.GetBook(ctx, bookID)
+	return s.getBookWith(ctx, s.db, bookID, "", false)
 }
 
 // Bookmarks
@@ -2040,7 +2043,7 @@ func (s *Store) CompleteUploadWithOptions(ctx context.Context, id string, opts C
 		return nil, false, err
 	}
 
-	bk, err := s.getBookWith(ctx, tx, bookID, "")
+	bk, err := s.getBookWith(ctx, tx, bookID, "", true)
 	if err != nil {
 		cleanupNewFiles()
 		return nil, false, err
@@ -2249,7 +2252,7 @@ func (s *Store) completeReplaceUpload(ctx context.Context, u Upload, partPath, r
 		}
 	}
 
-	bk, err := s.getBookWith(ctx, tx, replaceID, "")
+	bk, err := s.getBookWith(ctx, tx, replaceID, "", true)
 	if err != nil {
 		cleanupNewFiles()
 		return nil, false, err

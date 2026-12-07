@@ -70,6 +70,60 @@ export async function fetchBookChapters(bookId: string): Promise<Chapter[]> {
   return data.chapters ?? [];
 }
 
+export interface EpubInitPayload {
+  entries: Record<string, number>;
+  inlineText: Record<string, string>;
+  encrypted: string[];
+}
+
+export function fetchEpubInit(
+  bookId: string,
+  version?: string,
+  chapter?: number,
+  signal?: AbortSignal
+): Promise<EpubInitPayload> {
+  const params = new URLSearchParams();
+  if (version) params.set('v', version);
+  if (typeof chapter === 'number' && Number.isFinite(chapter) && chapter >= 0) {
+    params.set('chapter', String(Math.floor(chapter)));
+  }
+  const qs = params.toString();
+  return requestJSON<EpubInitPayload>(
+    `/books/${encodeURIComponent(bookId)}/epub/init${qs ? `?${qs}` : ''}`,
+    { signal }
+  );
+}
+
+export function getEpubEntryUrl(bookId: string, entryPath: string, version?: string): string {
+  const encodedPath = entryPath
+    .replace(/^\/+/, '')
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+  const qs = version ? `?v=${encodeURIComponent(version)}` : '';
+  return `${API_BASE}/books/${encodeURIComponent(bookId)}/epub/entry/${encodedPath}${qs}`;
+}
+
+export interface BookSearchMatch {
+  chapterIndex: number;
+  chapterTitle: string;
+  snippet: string;
+}
+
+export async function searchBookApi(
+  bookId: string,
+  query: string,
+  signal?: AbortSignal
+): Promise<BookSearchMatch[]> {
+  const q = query.trim();
+  if (!q) return [];
+  const data = await requestJSON<{ matches: BookSearchMatch[] }>(
+    `/books/${encodeURIComponent(bookId)}/search?q=${encodeURIComponent(q)}`,
+    { signal }
+  );
+  return data.matches ?? [];
+}
+
 export interface BookUpdatePayload {
   title?: string;
   author?: string;

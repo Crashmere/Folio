@@ -630,6 +630,9 @@ class Encryption {
     getDecoder(uri) {
         return this.#decoders.get(this.#uris.get(uri)) ?? (x => x)
     }
+    isEncrypted(uri) {
+        return this.#uris.has(uri)
+    }
 }
 
 class Resources {
@@ -710,9 +713,10 @@ class Loader {
     #children = new Map()
     #refCount = new Map()
     eventTarget = new EventTarget()
-    constructor({ loadText, loadBlob, resources }) {
+    constructor({ loadText, loadBlob, getDirectURL, resources }) {
         this.loadText = loadText
         this.loadBlob = loadBlob
+        this.getDirectURL = getDirectURL
         this.manifest = resources.manifest
         this.assets = resources.manifest
         // needed only when replacing in (X)HTML w/o parsing (see below)
@@ -781,6 +785,10 @@ class Loader {
             // prevent circular references
             && parents.every(p => p !== href)
         if (shouldReplace) return this.loadReplaced(item, parents)
+        if (this.getDirectURL) {
+            const direct = this.getDirectURL(href)
+            if (direct) return direct
+        }
         // NOTE: this can be replaced with `Promise.try()`
         const tryLoadBlob = Promise.resolve().then(() => this.loadBlob(href))
         return this.createURL(href, tryLoadBlob, mediaType, parent)
@@ -935,10 +943,11 @@ export class EPUB {
     parser = new DOMParser()
     #loader
     #encryption
-    constructor({ loadText, loadBlob, getSize, sha1 }) {
+    constructor({ loadText, loadBlob, getSize, sha1, getDirectURL }) {
         this.loadText = loadText
         this.loadBlob = loadBlob
         this.getSize = getSize
+        this.getDirectURL = getDirectURL
         this.#encryption = new Encryption(deobfuscators(sha1))
     }
     async #loadXML(uri) {
@@ -975,6 +984,9 @@ ${doc.querySelector('parsererror').innerText}`)
             loadText: this.loadText,
             loadBlob: uri => Promise.resolve(this.loadBlob(uri))
                 .then(this.#encryption.getDecoder(uri)),
+            getDirectURL: this.getDirectURL
+                ? uri => (this.#encryption.isEncrypted(uri) ? null : this.getDirectURL(uri))
+                : null,
             resources: this.resources,
         })
         this.transformTarget = this.#loader.eventTarget

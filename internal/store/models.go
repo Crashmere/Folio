@@ -59,6 +59,7 @@ type Book struct {
 	UpdatedAt           string           `json:"updatedAt"`
 	TrashedAt           string           `json:"trashedAt,omitempty"`
 	IndexStatus         string           `json:"indexStatus"`
+	TOCCount            int              `json:"tocCount,omitempty"`
 	TOC                 []ingest.TocItem `json:"toc,omitempty"`
 	Chapters            []Chapter        `json:"chapters"`
 }
