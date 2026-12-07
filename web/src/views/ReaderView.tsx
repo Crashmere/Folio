@@ -4908,6 +4908,25 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 <div className="ab-bubble-actions">
                   <button
                     type="button"
+                    className="ab-bubble-ico-btn"
+                    title={
+                      activeHighlightObj.note || activeHighlightObj.tags.length > 0
+                        ? '编辑笔记与标签'
+                        : '添加批注或标签'
+                    }
+                    aria-label={
+                      activeHighlightObj.note || activeHighlightObj.tags.length > 0
+                        ? '编辑笔记与标签'
+                        : '添加批注或标签'
+                    }
+                    onClick={() =>
+                      setActiveAnnotation((prev) => (prev ? { ...prev, editing: true } : null))
+                    }
+                  >
+                    <Edit3 size={13} />
+                  </button>
+                  <button
+                    type="button"
                     className={`ab-bubble-ico-btn ${activeHighlightObj.pinned ? 'is-pinned' : ''}`}
                     title={activeHighlightObj.pinned ? '取消精选' : '星标精选'}
                     onClick={() =>
@@ -4944,9 +4963,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 </div>
               </div>
 
-              {activeHighlightObj.note ? (
+              {(activeHighlightObj.note || activeHighlightObj.tags.length > 0) && (
                 <div className="ab-bubble-note-preview">
-                  <NoteMarkdown text={activeHighlightObj.note} className="ab-bubble-md" />
+                  {activeHighlightObj.note && (
+                    <NoteMarkdown text={activeHighlightObj.note} className="ab-bubble-md" />
+                  )}
                   {activeHighlightObj.tags.length > 0 && (
                     <div className="ab-bubble-tags">
                       {activeHighlightObj.tags.map((t) => (
@@ -4956,36 +4977,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       ))}
                     </div>
                   )}
-                  <button
-                    type="button"
-                    className="ab-bubble-edit-link"
-                    onClick={() =>
-                      setActiveAnnotation((prev) => (prev ? { ...prev, editing: true } : null))
-                    }
-                  >
-                    <Edit3 size={12} /> 编辑笔记与标签
-                  </button>
-                </div>
-              ) : (
-                <div className="ab-bubble-empty-note">
-                  {activeHighlightObj.tags.length > 0 && (
-                    <div className="ab-bubble-tags">
-                      {activeHighlightObj.tags.map((t) => (
-                        <span key={t} className="note-tag-chip">
-                          #{t}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                  <button
-                    type="button"
-                    className="ab-bubble-edit-link"
-                    onClick={() =>
-                      setActiveAnnotation((prev) => (prev ? { ...prev, editing: true } : null))
-                    }
-                  >
-                    <Edit3 size={12} /> 添加批注或标签
-                  </button>
                 </div>
               )}
             </div>

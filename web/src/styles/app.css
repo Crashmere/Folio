@@ -6937,7 +6937,7 @@ button.stat-card:active {
 .ab-annotation-bubble {
   border-radius: 16px;
   padding: 10px 12px;
-  width: min(376px, calc(100vw - 24px));
+  width: min(396px, calc(100vw - 24px));
 }
 
 .ab-sel-colors,
