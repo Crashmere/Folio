@@ -3,6 +3,7 @@ package ingest
 import (
 	"math"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -205,6 +206,49 @@ func EnrichTOC(
 		lastVolEnd = subtreeEnd(items, primaryVols[len(primaryVols)-1])
 	}
 
+	// Build sorted unique TOC spine indices and max spine bound so multi-spine chapters
+	// (e.g. Calibre *_split_000.html title page + *_split_001.html body) aggregate their
+	// full contiguous spine range [start, nextTocSpine) accurately.
+	maxSpine := -1
+	for sp := range wordsBySpine {
+		if sp > maxSpine {
+			maxSpine = sp
+		}
+	}
+	spineSeen := make(map[int]struct{}, n)
+	sortedTocSpines := make([]int, 0, n)
+	for _, it := range items {
+		if it.Index >= 0 {
+			if it.Index > maxSpine {
+				maxSpine = it.Index
+			}
+			if _, ok := spineSeen[it.Index]; !ok {
+				spineSeen[it.Index] = struct{}{}
+				sortedTocSpines = append(sortedTocSpines, it.Index)
+			}
+		}
+	}
+	sort.Ints(sortedTocSpines)
+
+	spineRangeEnd := func(start int) int {
+		if start < 0 || maxSpine < start {
+			return start
+		}
+		pos := sort.SearchInts(sortedTocSpines, start+1)
+		if pos < len(sortedTocSpines) {
+			return sortedTocSpines[pos]
+		}
+		return maxSpine + 1
+	}
+
+	// Count how many leaf TOC items share each starting spine (e.g. #fragment anchors inside one XHTML).
+	leafCountAtSpine := make(map[int]int, n)
+	for i := 0; i < n; i++ {
+		if !hasChildren[i] && items[i].Index >= 0 {
+			leafCountAtSpine[items[i].Index]++
+		}
+	}
+
 	// Pass 1: assign kind & leaf word counts
 	for i := 0; i < n; i++ {
 		if hasChildren[i] {
@@ -230,8 +274,13 @@ func EnrichTOC(
 		} else {
 			items[i].Kind = TocKindChapter
 		}
-		if wordsBySpine != nil && items[i].Index >= 0 {
-			if wc := wordsBySpine[items[i].Index]; wc > 0 {
+		if wordsBySpine != nil && items[i].Index >= 0 && leafCountAtSpine[items[i].Index] == 1 {
+			endSp := spineRangeEnd(items[i].Index)
+			wc := 0
+			for sp := items[i].Index; sp < endSp; sp++ {
+				wc += wordsBySpine[sp]
+			}
+			if wc > 0 {
 				items[i].WordCount = wc
 			}
 		}
@@ -244,6 +293,15 @@ func EnrichTOC(
 		}
 		end := subtreeEnd(items, i)
 		seenSpine := make(map[int]struct{}, end-i)
+		addSpineRange := func(start int) {
+			if start < 0 {
+				return
+			}
+			endSp := spineRangeEnd(start)
+			for sp := start; sp < endSp; sp++ {
+				seenSpine[sp] = struct{}{}
+			}
+		}
 		leafCount := 0
 		firstChildSpine := -1
 		for j := i + 1; j < end; j++ {
@@ -252,15 +310,11 @@ func EnrichTOC(
 			}
 			if items[j].Kind != TocKindVolume {
 				leafCount++
-				if items[j].Index >= 0 {
-					seenSpine[items[j].Index] = struct{}{}
-				}
+				addSpineRange(items[j].Index)
 			}
 		}
-		// Include opener spine words if distinct from children (e.g. volume epigraph page)
-		if items[i].Index >= 0 {
-			seenSpine[items[i].Index] = struct{}{}
-		}
+		// Include opener spine range if distinct from children (e.g. volume epigraph or translator intro)
+		addSpineRange(items[i].Index)
 		sumWords := 0
 		if wordsBySpine != nil {
 			for sp := range seenSpine {

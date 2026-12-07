@@ -550,7 +550,7 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
           <span className="detail-toc-title">{node.item.title}</span>
         </span>
         <span className="detail-toc-right">
-          {node.wordCount > 0 && !isActive && (
+          {node.wordCount > 0 && (
             <span className="detail-toc-words">{formatWordCount(node.wordCount)}</span>
           )}
           {isActive ? (
