@@ -1,5 +1,14 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowRight,
+  ArrowUpDown,
+  Check,
+  ChevronRight,
+  FileText,
+  Layers,
+  X,
+} from 'lucide-react';
+import {
   Book,
   Bookmark,
   Highlight,
@@ -9,6 +18,7 @@ import {
   ReaderSettings,
   ReaderThemeId,
   ThemeTypographyConfig,
+  TocItem,
 } from '../types';
 import {
   APPLE_BOOK_THEMES,
@@ -22,10 +32,23 @@ import {
   createRemoteEpubBook,
   decorateQuotedDialogue,
   flattenFoliateToc,
+  mergeTocEnrichment,
   preloadReaderModules,
   resolvePrefetchChapter,
 } from '../utils/foliateAdapter';
-import { searchBookApi } from '../api';
+import {
+  buildTocTree,
+  computeVolumeProgress,
+  findActiveTocPos,
+  findChapterByNumber,
+  findVolumeForPos,
+  findVolumeForSpine,
+  flattenVisibleTree,
+  formatPrecisePercent,
+  getAncestorPositions,
+  type VolumeInfo,
+} from '../utils/tocTree';
+import { searchBookApi, type BookSearchScope } from '../api';
 import { createPaginatedWheelController } from '../utils/wheelController';
 import { FoliateView } from '../vendor/foliate-js/view.js';
 import { Overlayer } from '../vendor/foliate-js/overlayer.js';
@@ -48,11 +71,18 @@ import { AppleCustomizeThemeModal } from '../components/AppleCustomizeThemeModal
 interface ReaderViewProps {
   book: Book;
   initialLocation?: ReadingLocation;
+  nextSeriesBook?: Book;
   bookmarks: Bookmark[];
   highlights: Highlight[];
   settings: ReaderSettings;
   onUpdateSettings: (patch: Partial<ReaderSettings>) => void;
-  onUpdateProgress: (chapterIndex: number, progressPercent: number, cfi?: string, chapterTitle?: string) => void;
+  onUpdateProgress: (
+    chapterIndex: number,
+    progressPercent: number,
+    cfi?: string,
+    chapterTitle?: string,
+    extra?: { progressExact?: number; volumeTitle?: string; volumePercent?: number }
+  ) => void;
   onAddBookmark: (
     chapterIndex: number,
     excerpt: string,
@@ -74,6 +104,7 @@ interface ReaderViewProps {
   ) => void;
   onUpdateHighlightNote: (id: string, note: string) => void;
   onDeleteHighlight: (id: string) => void;
+  onOpenNextBook?: (bookId: string) => void;
   onExit: () => void;
   onIframeKeyDown?: (e: KeyboardEvent) => void;
 }
@@ -775,6 +806,7 @@ function formatRelativeDate(iso: string): string {
 export const ReaderView: React.FC<ReaderViewProps> = ({
   book,
   initialLocation,
+  nextSeriesBook,
   bookmarks,
   highlights,
   settings,
@@ -785,6 +817,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   onAddHighlight,
   onUpdateHighlightNote,
   onDeleteHighlight,
+  onOpenNextBook,
   onExit,
   onIframeKeyDown,
 }) => {
@@ -809,12 +842,19 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [bookPercent, setBookPercent] = useState(
     Math.max(1, book.progressPercent || Math.round(((book.currentChapterIndex + 1) / Math.max(1, book.chapters.length)) * 100))
   );
+  const [bookExactPercent, setBookExactPercent] = useState<number>(
+    book.progressExact ?? book.progressPercent ?? 0
+  );
 
   // Chrome & overlay states
   const [chromeVisible, setChromeVisible] = useState(true);
   const [activePopover, setActivePopover] = useState<ActivePopover>('none');
   const [customizeOpen, setCustomizeOpen] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
+  const [searchScope, setSearchScope] = useState<'all' | 'read' | 'current-vol' | 'pick-vol'>('all');
+  const [searchPickVolPos, setSearchPickVolPos] = useState<number | null>(null);
+  const [bookmarksScope, setBookmarksScope] = useState<'all' | 'volume'>('all');
+  const [notesScope, setNotesScope] = useState<'all' | 'volume'>('all');
   const [bookmarkMenu, setBookmarkMenu] = useState<BookmarkContextMenu | null>(null);
   const [selectionMenu, setSelectionMenu] = useState<SelectionMenuState | null>(null);
   const [selectionBarPos, setSelectionBarPos] = useState<SelectionBarPos | null>(null);
@@ -827,7 +867,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   // Jump-back history stack (bottom-left ↶ page badge)
   const [jumpStack, setJumpStack] = useState<JumpHistoryEntry[]>([]);
 
-  // Scrubber hover / drag state
+  // Scrubber hover / drag state — default to Current Volume ('volume') for multi-volume books
+  const [scrubberScope, setScrubberScope] = useState<'volume' | 'book'>('volume');
+  const [footerMetricMode, setFooterMetricMode] = useState<'chapter' | 'volume' | 'book'>('chapter');
+  const [runningTitleMode, setRunningTitleMode] = useState<'book' | 'chapter'>(() => {
+    try {
+      return window.localStorage.getItem('folio.runningTitleMode') === 'chapter' ? 'chapter' : 'book';
+    } catch {
+      return 'book';
+    }
+  });
   const [scrubberDragPage, setScrubberDragPage] = useState<number | null>(null);
   const scrubberPointerRef = useRef<{ x: number; atCurrentPage: boolean } | null>(null);
   const [tocScrollTop, setTocScrollTop] = useState(0);
@@ -835,6 +884,23 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [tocLocating, setTocLocating] = useState(false);
   const [tocLocateSeq, setTocLocateSeq] = useState(0);
   const [tocActiveOffscreen, setTocActiveOffscreen] = useState(false);
+  const [tocExpanded, setTocExpanded] = useState<Set<number>>(() => {
+    try {
+      const raw = window.localStorage.getItem(`folio.tocExpanded.${book.id}`);
+      if (raw) {
+        const arr = JSON.parse(raw);
+        if (Array.isArray(arr)) return new Set(arr.filter((v) => typeof v === 'number'));
+      }
+    } catch {
+      // ignore
+    }
+    return new Set<number>();
+  });
+  const [tocOverviewMode, setTocOverviewMode] = useState(false);
+  const [tocReversed, setTocReversed] = useState(false);
+  const [tocFilter, setTocFilter] = useState('');
+  const [volumeMilestoneMsg, setVolumeMilestoneMsg] = useState<string | null>(null);
+  const [nextBookDismissed, setNextBookDismissed] = useState(false);
 
   // Footnote & illustration modal (kept for EPUB rich content)
   const [activeFootnote, setActiveFootnote] = useState<ActiveFootnote | null>(null);
@@ -852,7 +918,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [isExiting, setIsExiting] = useState(false);
 
   // Real EPUB state (populated when opening a real .epub via foliate-js)
-  const [realToc, setRealToc] = useState<Array<{ index: number; title: string; href?: string }>>([]);
+  const [realToc, setRealToc] = useState<TocItem[]>([]);
   const [sectionCount, setSectionCount] = useState<number>(usesFileSource ? 1 : Math.max(1, book.chapters.length));
   const [sectionSizes, setSectionSizes] = useState<number[]>([]);
   const [calibratedBpp, setCalibratedBpp] = useState<number | null>(null);
@@ -875,6 +941,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const tocScrollAnimRef = useRef<number | null>(null);
   const tocLocateStartTimerRef = useRef<number | null>(null);
   const tocLocateEndTimerRef = useRef<number | null>(null);
+  const milestoneTimerRef = useRef<number | null>(null);
+  const prevVolumeRef = useRef<VolumeInfo | null>(null);
+  const suppressMilestoneRef = useRef<boolean>(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const hideChromeTimerRef = useRef<number | null>(null);
   const lastEscTimeRef = useRef<number>(0);
@@ -899,35 +968,76 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     drawnAnnotationsRef.current = current;
   }, []);
 
-  const effectiveToc = useMemo(() => {
+  const effectiveToc = useMemo<TocItem[]>(() => {
     if (realToc.length > 0) return realToc;
-    return book.chapters.map((ch) => ({ index: ch.index, title: ch.title, href: undefined as string | undefined }));
-  }, [realToc, book.chapters]);
+    if (book.toc && book.toc.length > 0) return book.toc;
+    return book.chapters.map((ch) => ({ index: ch.index, title: ch.title, depth: 0 }));
+  }, [realToc, book.toc, book.chapters]);
 
-  // Exact single active TOC position (handles multi-anchor spine sections and unindexed interstitial sections)
-  const activeTocPos = useMemo(() => {
-    if (effectiveToc.length === 0) return -1;
-    if (currentTocHref) {
-      const exactHrefIdx = effectiveToc.findIndex((t) => t.href === currentTocHref);
-      if (exactHrefIdx >= 0) return exactHrefIdx;
-    }
-    const trimmedTitle = currentTocTitle.trim();
-    if (trimmedTitle) {
-      const exactBothIdx = effectiveToc.findIndex(
-        (t) => t.index === chapterIndex && t.title.trim() === trimmedTitle
+  const tocTree = useMemo(() => buildTocTree(effectiveToc), [effectiveToc]);
+  const tocTreeRef = useRef(tocTree);
+  tocTreeRef.current = tocTree;
+
+  // Exact single active TOC position (handles shared volume/chapter spines & non-monotonic frontmatter)
+  const activeTocPos = useMemo(
+    () => findActiveTocPos(tocTree, chapterIndex, currentTocHref, currentTocTitle),
+    [tocTree, chapterIndex, currentTocHref, currentTocTitle]
+  );
+
+  const activeVolume = useMemo(
+    () => findVolumeForPos(tocTree, activeTocPos),
+    [tocTree, activeTocPos]
+  );
+
+  // Persist expanded volume state per book
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        `folio.tocExpanded.${book.id}`,
+        JSON.stringify(Array.from(tocExpanded))
       );
-      if (exactBothIdx >= 0) return exactBothIdx;
+    } catch {
+      // ignore
     }
-    const exactIndexIdx = effectiveToc.findIndex((t) => t.index === chapterIndex);
-    if (exactIndexIdx >= 0) return exactIndexIdx;
+  }, [book.id, tocExpanded]);
 
-    let best = -1;
-    for (let i = 0; i < effectiveToc.length; i++) {
-      if (effectiveToc[i].index <= chapterIndex) best = i;
-      else if (best >= 0) break;
+  // Persist running title mode
+  const toggleRunningTitleMode = useCallback(() => {
+    setRunningTitleMode((prev) => {
+      const next = prev === 'book' ? 'chapter' : 'book';
+      try {
+        window.localStorage.setItem('folio.runningTitleMode', next);
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  // Trigger a whisper-quiet 3.2s milestone pill when sequentially reading across a volume boundary
+  useEffect(() => {
+    if (openState !== 'ready' || !tocTree.hasVolumes) return;
+    const prev = prevVolumeRef.current;
+    if (prev && activeVolume && activeVolume.pos !== prev.pos) {
+      if (!suppressMilestoneRef.current && activeVolume.ordinal === prev.ordinal + 1) {
+        setVolumeMilestoneMsg(`已读完「${prev.title}」 · 进入「${activeVolume.title}」`);
+        if (milestoneTimerRef.current) window.clearTimeout(milestoneTimerRef.current);
+        milestoneTimerRef.current = window.setTimeout(() => {
+          setVolumeMilestoneMsg(null);
+          milestoneTimerRef.current = null;
+        }, 3200);
+      }
     }
-    return best >= 0 ? best : 0;
-  }, [effectiveToc, currentTocHref, currentTocTitle, chapterIndex]);
+    suppressMilestoneRef.current = false;
+    prevVolumeRef.current = activeVolume;
+  }, [openState, tocTree.hasVolumes, activeVolume]);
+
+  useEffect(
+    () => () => {
+      if (milestoneTimerRef.current) window.clearTimeout(milestoneTimerRef.current);
+    },
+    []
+  );
 
   const totalSections = Math.max(1, usesFileSource ? sectionCount : book.chapters.length);
 
@@ -1125,6 +1235,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         clamped !== chapterIndex ||
         (target.cfi ? target.cfi !== locationCfi : Boolean(target.href) || (target.sectionPage ?? 1) !== sectionPage);
       if (recordJump && isDifferent) {
+        suppressMilestoneRef.current = true;
         setJumpStack((prev) => [
           ...prev.slice(-7),
           {
@@ -1639,14 +1750,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       if (!detail) return;
       const secIdx = detail.section?.current ?? handlersRef.current.chapterIndex;
       const fraction = Number.isFinite(detail.fraction) ? detail.fraction : 0;
+      const exactPct = Math.max(0.1, Math.min(100, Math.round(fraction * 1000) / 10));
       const pct = Math.max(1, Math.min(100, Math.round(fraction * 100)));
       const cfi = readingPositionCfi(view);
       const tocTitle = detail.tocItem?.label ? String(detail.tocItem.label).trim() : '';
+      const tocHref = detail.tocItem?.href ? String(detail.tocItem.href).trim() : '';
       setChapterIndex(secIdx);
       setBookPercent(pct);
+      setBookExactPercent(exactPct);
       setLocationCfi(cfi);
       setCurrentTocTitle(tocTitle);
-      setCurrentTocHref(detail.tocItem?.href ? String(detail.tocItem.href).trim() : '');
+      setCurrentTocHref(tocHref);
       const cachedExcerpt = sectionExcerpts.get(secIdx);
       if (cachedExcerpt) setLiveExcerpt(cachedExcerpt);
 
@@ -1660,7 +1774,22 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         setSectionPage(page);
       }
 
-      handlersRef.current.onUpdateProgress(secIdx, pct, cfi, tocTitle || undefined);
+      const curTree = tocTreeRef.current;
+      let volTitle: string | undefined;
+      let volPct: number | undefined;
+      if (curTree.hasVolumes) {
+        const pos = findActiveTocPos(curTree, secIdx, tocHref, tocTitle);
+        const vol = findVolumeForPos(curTree, pos);
+        if (vol) {
+          volTitle = vol.title;
+          volPct = computeVolumeProgress(vol, pos, pct).percent;
+        }
+      }
+      handlersRef.current.onUpdateProgress(secIdx, pct, cfi, tocTitle || undefined, {
+        progressExact: exactPct,
+        volumeTitle: volTitle,
+        volumePercent: volPct,
+      });
 
       // Quietly prefetch adjacent chapters after current chapter media settles.
       if (prefetchTimer !== null) window.clearTimeout(prefetchTimer);
@@ -1995,15 +2124,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         );
         setSectionSizes(sizes);
 
-        const parsedToc = flattenFoliateToc(view.book);
+        const parsedToc = mergeTocEnrichment(flattenFoliateToc(view.book), book.toc);
         cacheBookToc(book, parsedToc);
-        setRealToc(
-          parsedToc.map((item) => ({
-            index: item.index,
-            title: `${'  '.repeat(Math.min(2, item.depth ?? 0))}${item.title}`,
-            href: item.href,
-          }))
-        );
+        setRealToc(parsedToc);
       } else {
         setRealToc([]);
         setSectionCount(Math.max(1, book.chapters.length));
@@ -2088,6 +2211,75 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   const TOC_ROW_HEIGHT = 38;
 
+  const visibleTocRows = useMemo(
+    () => flattenVisibleTree(tocTree, tocExpanded, tocReversed),
+    [tocTree, tocExpanded, tocReversed]
+  );
+
+  const activeVisibleIdx = useMemo(
+    () => visibleTocRows.findIndex((r) => r.node.pos === activeTocPos),
+    [visibleTocRows, activeTocPos]
+  );
+
+  const tocFilterResult = useMemo(() => {
+    const q = tocFilter.trim();
+    if (!q) return null;
+    const lower = q.toLowerCase();
+    const numericMatch = /^\d+$/.test(q) ? findChapterByNumber(tocTree, Number(q)) : null;
+    const matched = tocTree.nodes.filter((n) => n.item.title.toLowerCase().includes(lower));
+    const ordered = tocReversed ? [...matched].reverse() : matched;
+    return {
+      query: q,
+      numericMatch,
+      total: ordered.length,
+      items: ordered.slice(0, 120),
+    };
+  }, [tocFilter, tocTree, tocReversed]);
+
+  const stickyTocVolume = useMemo(() => {
+    if (!tocTree.hasVolumes || tocOverviewMode || tocFilter.trim() || tocScrollTop < TOC_ROW_HEIGHT) {
+      return null;
+    }
+    const topIdx = Math.min(
+      visibleTocRows.length - 1,
+      Math.max(0, Math.floor(tocScrollTop / TOC_ROW_HEIGHT))
+    );
+    const row = visibleTocRows[topIdx];
+    if (!row || row.node.volumePos < 0 || row.node.pos === row.node.volumePos) return null;
+    return tocTree.volumeByPos.get(row.node.volumePos) ?? null;
+  }, [tocTree, tocOverviewMode, tocFilter, tocScrollTop, visibleTocRows]);
+
+  const toggleTocNode = useCallback((pos: number) => {
+    setTocExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(pos)) next.delete(pos);
+      else next.add(pos);
+      return next;
+    });
+  }, []);
+
+  const jumpTocToVolume = useCallback(
+    (vol: VolumeInfo) => {
+      setTocOverviewMode(false);
+      setTocFilter('');
+      const anc = getAncestorPositions(tocTree, vol.pos);
+      const nextSet = new Set(tocExpanded);
+      for (const a of anc) nextSet.add(a);
+      nextSet.add(vol.pos);
+      setTocExpanded(nextSet);
+      const nextRows = flattenVisibleTree(tocTree, nextSet, tocReversed);
+      const targetRowIdx = nextRows.findIndex((r) => r.node.pos === vol.pos);
+      window.requestAnimationFrame(() => {
+        const container = tocListRef.current;
+        if (!container || targetRowIdx < 0) return;
+        const targetTop = Math.max(0, targetRowIdx * TOC_ROW_HEIGHT);
+        container.scrollTop = targetTop;
+        setTocScrollTop(targetTop);
+      });
+    },
+    [tocTree, tocExpanded, tocReversed]
+  );
+
   const cancelTocLocateMotion = useCallback(() => {
     if (tocScrollAnimRef.current !== null) {
       window.cancelAnimationFrame(tocScrollAnimRef.current);
@@ -2105,41 +2297,43 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   const updateTocOffscreenState = useCallback(
     (container: HTMLDivElement | null) => {
-      if (!container || activeTocPos < 0) {
+      if (!container || activeVisibleIdx < 0 || tocOverviewMode || tocFilter.trim()) {
         setTocActiveOffscreen(false);
         return;
       }
       const vh = container.clientHeight || 440;
       const top = container.scrollTop;
-      const rowTop =
-        effectiveToc.length > 350
-          ? activeTocPos * TOC_ROW_HEIGHT
-          : (container.querySelector<HTMLElement>('.ab-toc-row.active')?.offsetTop ?? activeTocPos * TOC_ROW_HEIGHT);
+      const isVirtual = visibleTocRows.length > 200;
+      const rowTop = isVirtual
+        ? activeVisibleIdx * TOC_ROW_HEIGHT
+        : (container.querySelector<HTMLElement>('.ab-toc-row.active')?.offsetTop ?? activeVisibleIdx * TOC_ROW_HEIGHT);
       const rowBottom = rowTop + TOC_ROW_HEIGHT;
       const offscreen = rowBottom < top + 12 || rowTop > top + vh - 12;
       setTocActiveOffscreen((prev) => (prev === offscreen ? prev : offscreen));
     },
-    [activeTocPos, effectiveToc.length]
+    [activeVisibleIdx, visibleTocRows.length, tocOverviewMode, tocFilter]
   );
 
   const runTocLocate = useCallback(
-    (mode: 'open' | 'manual') => {
+    (mode: 'open' | 'manual', overrideRows?: ReturnType<typeof flattenVisibleTree>) => {
       cancelTocLocateMotion();
       setTocLocating(false);
 
       const container = tocListRef.current;
-      if (!container || activeTocPos < 0) return;
+      const rows = overrideRows ?? visibleTocRows;
+      const targetIdx = rows.findIndex((r) => r.node.pos === activeTocPos);
+      if (!container || targetIdx < 0) return;
 
       const vh = container.clientHeight || 440;
       setTocViewportHeight(vh);
 
-      const isVirtual = effectiveToc.length > 350;
+      const isVirtual = rows.length > 200;
       const activeEl = !isVirtual ? container.querySelector<HTMLElement>('.ab-toc-row.active') : null;
       const rowTop = isVirtual
-        ? 6 + activeTocPos * TOC_ROW_HEIGHT
-        : (activeEl ? activeEl.offsetTop : 6 + activeTocPos * TOC_ROW_HEIGHT);
+        ? 6 + targetIdx * TOC_ROW_HEIGHT
+        : (activeEl ? activeEl.offsetTop : 6 + targetIdx * TOC_ROW_HEIGHT);
       const rowHeight = activeEl?.offsetHeight || TOC_ROW_HEIGHT;
-      const totalHeight = isVirtual ? 16 + effectiveToc.length * TOC_ROW_HEIGHT : container.scrollHeight;
+      const totalHeight = isVirtual ? 16 + rows.length * TOC_ROW_HEIGHT : container.scrollHeight;
       const maxScroll = Math.max(0, totalHeight - vh);
       const targetTop = Math.max(0, Math.min(maxScroll, rowTop - vh / 2 + rowHeight / 2));
 
@@ -2162,7 +2356,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
       if (reducedMotion) {
         container.scrollTop = targetTop;
-        if (isVirtual) setTocScrollTop(targetTop);
+        setTocScrollTop(targetTop);
         scheduleSpotlight(mode === 'open' ? 80 : 16);
         return;
       }
@@ -2170,10 +2364,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       let startTop: number;
       if (mode === 'open') {
         if (targetTop > 260) {
-          // Pre-position slightly above target so long books still glide briskly into vertical center
           startTop = Math.max(0, targetTop - 220);
           container.scrollTop = startTop;
-          if (isVirtual) setTocScrollTop(startTop);
+          setTocScrollTop(startTop);
         } else {
           startTop = 0;
         }
@@ -2182,7 +2375,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         if (Math.abs(targetTop - current) > 520) {
           startTop = targetTop > current ? Math.max(0, targetTop - 320) : Math.min(maxScroll, targetTop + 320);
           container.scrollTop = startTop;
-          if (isVirtual) setTocScrollTop(startTop);
+          setTocScrollTop(startTop);
         } else {
           startTop = current;
         }
@@ -2191,7 +2384,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       const delta = targetTop - startTop;
       if (Math.abs(delta) < 4) {
         container.scrollTop = targetTop;
-        if (isVirtual) setTocScrollTop(targetTop);
+        setTocScrollTop(targetTop);
         scheduleSpotlight(mode === 'open' ? 120 : 20);
         return;
       }
@@ -2203,7 +2396,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         const eased = 1 - Math.pow(1 - t, 4);
         const nextTop = startTop + delta * eased;
         container.scrollTop = nextTop;
-        if (isVirtual) setTocScrollTop(nextTop);
+        setTocScrollTop(nextTop);
         if (t < 1) {
           tocScrollAnimRef.current = window.requestAnimationFrame(step);
         } else {
@@ -2214,10 +2407,26 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       tocScrollAnimRef.current = window.requestAnimationFrame(step);
       scheduleSpotlight(Math.max(130, Math.round(duration * 0.56)));
     },
-    [activeTocPos, cancelTocLocateMotion, effectiveToc.length]
+    [activeTocPos, cancelTocLocateMotion, visibleTocRows]
   );
 
-  // Smoothly glide & spotlight-locate the active chapter whenever TOC popover opens
+  const handleManualTocLocate = useCallback(() => {
+    setTocOverviewMode(false);
+    setTocFilter('');
+    const nextExpanded = new Set(tocExpanded);
+    if (tocTree.unwrappedRootPos >= 0) nextExpanded.add(tocTree.unwrappedRootPos);
+    for (const anc of getAncestorPositions(tocTree, activeTocPos)) {
+      nextExpanded.add(anc);
+    }
+    if (tocTree.nodes[activeTocPos]?.isParent) nextExpanded.add(activeTocPos);
+    setTocExpanded(nextExpanded);
+    const nextRows = flattenVisibleTree(tocTree, nextExpanded, tocReversed);
+    window.requestAnimationFrame(() => {
+      runTocLocate('manual', nextRows);
+    });
+  }, [tocExpanded, tocTree, activeTocPos, tocReversed, runTocLocate]);
+
+  // Smoothly expand active volume & glide-spotlight active chapter whenever TOC popover opens
   const hasEffectiveToc = effectiveToc.length > 0;
   useEffect(() => {
     if (activePopover !== 'toc') {
@@ -2227,8 +2436,19 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       return;
     }
     if (!hasEffectiveToc) return;
+    setTocOverviewMode(false);
+    const nextExpanded = new Set(tocExpanded);
+    if (tocTree.unwrappedRootPos >= 0) nextExpanded.add(tocTree.unwrappedRootPos);
+    if (activeTocPos >= 0) {
+      for (const anc of getAncestorPositions(tocTree, activeTocPos)) nextExpanded.add(anc);
+      if (tocTree.nodes[activeTocPos]?.isParent) nextExpanded.add(activeTocPos);
+    } else if (tocTree.volumes.length > 0) {
+      nextExpanded.add(tocTree.volumes[0].pos);
+    }
+    setTocExpanded(nextExpanded);
+    const nextRows = flattenVisibleTree(tocTree, nextExpanded, tocReversed);
     const rafId = window.requestAnimationFrame(() => {
-      runTocLocate('open');
+      runTocLocate('open', nextRows);
     });
     return () => {
       window.cancelAnimationFrame(rafId);
@@ -2252,6 +2472,32 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     return () => window.removeEventListener('click', close);
   }, [bookmarkMenu]);
 
+  // Compute active search chapter bounds (defaults to 'all' per user preference)
+  const effectiveSearchRange = useMemo<BookSearchScope | undefined>(() => {
+    if (searchScope === 'all') return undefined;
+    if (searchScope === 'read') {
+      return { fromChapter: 0, toChapter: Math.max(0, chapterIndex) };
+    }
+    if (searchScope === 'current-vol' && activeVolume) {
+      return {
+        fromChapter: activeVolume.hasOwnOpener
+          ? Math.min(activeVolume.openerSpine, activeVolume.startSpine)
+          : activeVolume.startSpine,
+        toChapter: activeVolume.endSpine,
+      };
+    }
+    if (searchScope === 'pick-vol' && searchPickVolPos != null) {
+      const vol = tocTree.volumeByPos.get(searchPickVolPos);
+      if (vol) {
+        return {
+          fromChapter: vol.hasOwnOpener ? Math.min(vol.openerSpine, vol.startSpine) : vol.startSpine,
+          toChapter: vol.endSpine,
+        };
+      }
+    }
+    return undefined;
+  }, [searchScope, searchPickVolPos, chapterIndex, activeVolume, tocTree]);
+
   // Full-book search: use backend SQLite FTS5 for server-hosted books (instant, zero chapter downloads),
   // and foliate-js view.search() only for unsaved local files.
   useEffect(() => {
@@ -2271,7 +2517,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     if (!book.localFile) {
       const timer = window.setTimeout(async () => {
         try {
-          const matches = await searchBookApi(book.id, q, abortCtrl.signal);
+          const matches = await searchBookApi(book.id, q, abortCtrl.signal, effectiveSearchRange);
           if (cancelled) return;
           setEpubSearchResults(
             matches.map((m) => ({
@@ -2302,6 +2548,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       return;
     }
 
+    const inSearchRange = (idx: number) => {
+      if (!effectiveSearchRange) return true;
+      if (effectiveSearchRange.fromChapter != null && idx < effectiveSearchRange.fromChapter) return false;
+      if (effectiveSearchRange.toChapter != null && idx > effectiveSearchRange.toChapter) return false;
+      return true;
+    };
+
     const timer = window.setTimeout(async () => {
       try {
         const collected: Array<{ chapterIndex: number; title: string; pageNumber: number; snippet: string; cfi?: string }> = [];
@@ -2311,6 +2564,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           if (item.cfi && item.excerpt) {
             const nav = view.resolveNavigation?.(item.cfi);
             const idx = typeof nav?.index === 'number' ? nav.index : 0;
+            if (!inSearchRange(idx)) continue;
             const excerptText =
               typeof item.excerpt === 'string'
                 ? item.excerpt
@@ -2330,6 +2584,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               if (cancelled) break;
               const nav = sub.cfi ? view.resolveNavigation?.(sub.cfi) : null;
               const idx = typeof nav?.index === 'number' ? nav.index : 0;
+              if (!inSearchRange(idx)) continue;
               const excerptText =
                 typeof sub.excerpt === 'string'
                   ? sub.excerpt
@@ -2362,7 +2617,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [book.id, book.localFile, searchTerm, usesFileSource, openState, activePopover, effectiveToc, pageMetrics.chapterStarts]);
+  }, [book.id, book.localFile, searchTerm, effectiveSearchRange, usesFileSource, openState, activePopover, effectiveToc, pageMetrics.chapterStarts]);
 
   const jumpToSearchHit = useCallback(
     async (
@@ -2422,6 +2677,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     if (!q) return [];
     const out: Array<{ chapterIndex: number; title: string; pageNumber: number; snippet: string; cfi?: string }> = [];
     for (const ch of book.chapters) {
+      if (effectiveSearchRange?.fromChapter != null && ch.index < effectiveSearchRange.fromChapter) continue;
+      if (effectiveSearchRange?.toChapter != null && ch.index > effectiveSearchRange.toChapter) continue;
       for (const p of ch.paragraphs) {
         const idx = p.toLowerCase().indexOf(q);
         if (idx >= 0) {
@@ -2439,13 +2696,43 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       if (out.length >= 60) break;
     }
     return out;
-  }, [usesFileSource, epubSearchResults, book.chapters, searchTerm, pageMetrics.chapterStarts]);
+  }, [usesFileSource, epubSearchResults, book.chapters, searchTerm, effectiveSearchRange, pageMetrics.chapterStarts]);
 
-  // Seamless virtualized TOC for massive books (e.g., 1600+ chapters): full scrollbar & instant scroll across all chapters
+  const groupedSearchResults = useMemo(() => {
+    if (!tocTree.hasVolumes) {
+      return [{ volTitle: '', items: searchResults }];
+    }
+    const groups: Array<{ volPos: number; volTitle: string; items: typeof searchResults }> = [];
+    const map = new Map<number, { volPos: number; volTitle: string; items: typeof searchResults }>();
+    for (const res of searchResults) {
+      const vol = findVolumeForSpine(tocTree, res.chapterIndex);
+      const key = vol ? vol.pos : -1;
+      let grp = map.get(key);
+      if (!grp) {
+        grp = { volPos: key, volTitle: vol ? vol.title : '其他章节', items: [] };
+        map.set(key, grp);
+        groups.push(grp);
+      }
+      grp.items.push(res);
+    }
+    return groups;
+  }, [tocTree, searchResults]);
+
+  const filteredReaderBookmarks = useMemo(() => {
+    if (bookmarksScope !== 'volume' || !activeVolume) return bookmarks;
+    return bookmarks.filter((bm) => findVolumeForSpine(tocTree, bm.chapterIndex)?.pos === activeVolume.pos);
+  }, [bookmarks, bookmarksScope, activeVolume, tocTree]);
+
+  const filteredReaderHighlights = useMemo(() => {
+    if (notesScope !== 'volume' || !activeVolume) return highlights;
+    return highlights.filter((hl) => findVolumeForSpine(tocTree, hl.chapterIndex)?.pos === activeVolume.pos);
+  }, [highlights, notesScope, activeVolume, tocTree]);
+
+  // Seamless virtualized TOC for collapsible trees (keeps 4,200+ chapters at 60fps)
   const tocVirtual = useMemo(() => {
-    const total = effectiveToc.length;
-    if (total <= 350) {
-      return { virtualized: false, totalHeight: 0, offsetY: 0, start: 0, items: effectiveToc };
+    const total = visibleTocRows.length;
+    if (total <= 200) {
+      return { virtualized: false, totalHeight: 0, offsetY: 0, start: 0, rows: visibleTocRows };
     }
     const start = Math.max(0, Math.floor(tocScrollTop / TOC_ROW_HEIGHT) - 10);
     const visibleCount = Math.ceil(tocViewportHeight / TOC_ROW_HEIGHT) + 20;
@@ -2455,9 +2742,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       totalHeight: total * TOC_ROW_HEIGHT,
       offsetY: start * TOC_ROW_HEIGHT,
       start,
-      items: effectiveToc.slice(start, end),
+      rows: visibleTocRows.slice(start, end),
     };
-  }, [effectiveToc, tocScrollTop, tocViewportHeight]);
+  }, [visibleTocRows, tocScrollTop, tocViewportHeight]);
 
   const handleSelectTheme = (id: ReaderThemeId) => {
     const preset = APPLE_BOOK_THEMES[id];
@@ -2571,8 +2858,52 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const pdfCropPx =
     settings.pdfMarginCrop === 'off' ? 36 : settings.pdfMarginCrop === 'auto' ? 18 : Math.max(8, 38 - settings.pdfCropPercent);
 
-  const scrubberPage = scrubberDragPage ?? currentBookPage;
-  const scrubberPercent = ((scrubberPage - 1) / Math.max(1, pageMetrics.totalPages - 1)) * 100;
+  const effectiveScrubberScope: 'volume' | 'book' =
+    tocTree.hasVolumes && activeVolume && !isPdf ? scrubberScope : 'book';
+
+  const volumePageRange = useMemo(() => {
+    if (!activeVolume) return null;
+    const minSp = clampSection(
+      activeVolume.hasOwnOpener ? Math.min(activeVolume.openerSpine, activeVolume.startSpine) : activeVolume.startSpine,
+      totalSections
+    );
+    const maxSp = clampSection(activeVolume.endSpine, totalSections);
+    const startPage = pageMetrics.chapterStarts[minSp] ?? 1;
+    const endPage =
+      (pageMetrics.chapterStarts[maxSp] ?? startPage) + (pageMetrics.chapterLens[maxSp] ?? 1) - 1;
+    const totalPages = Math.max(1, endPage - startPage + 1);
+    const currentPage = Math.max(1, Math.min(totalPages, currentBookPage - startPage + 1));
+    return { startPage, endPage, totalPages, currentPage };
+  }, [activeVolume, pageMetrics, totalSections, currentBookPage]);
+
+  const volumeBoundaryTicks = useMemo(() => {
+    if (!tocTree.hasVolumes || effectiveScrubberScope !== 'book' || pageMetrics.totalPages <= 1) {
+      return [];
+    }
+    const denom = Math.max(1, pageMetrics.totalPages - 1);
+    return tocTree.volumes.slice(1).map((vol) => {
+      const sp = clampSection(
+        vol.hasOwnOpener ? Math.min(vol.openerSpine, vol.startSpine) : vol.startSpine,
+        totalSections
+      );
+      const startPage = pageMetrics.chapterStarts[sp] ?? 1;
+      const pct = ((startPage - 1) / denom) * 100;
+      return { pos: vol.pos, pct: Math.max(1, Math.min(99, pct)) };
+    });
+  }, [tocTree, effectiveScrubberScope, pageMetrics, totalSections]);
+
+  const scrubberMin =
+    effectiveScrubberScope === 'volume' && volumePageRange ? volumePageRange.startPage : 1;
+  const scrubberMax =
+    effectiveScrubberScope === 'volume' && volumePageRange
+      ? volumePageRange.endPage
+      : pageMetrics.totalPages;
+  const scrubberPage = Math.max(
+    scrubberMin,
+    Math.min(scrubberMax, scrubberDragPage ?? currentBookPage)
+  );
+  const scrubberPercent =
+    ((scrubberPage - scrubberMin) / Math.max(1, scrubberMax - scrubberMin)) * 100;
 
   const scrubberLocation = (page: number): JumpTarget => {
     let low = 0;
@@ -2597,6 +2928,62 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   };
 
   const previewChapter = scrubberDragPage == null ? null : scrubberLocation(scrubberDragPage).chapterIndex;
+  const previewChapterNode =
+    previewChapter !== null ? tocTree.nodes[findActiveTocPos(tocTree, previewChapter)] : null;
+  const previewChapterTitle =
+    previewChapter !== null
+      ? previewChapterNode?.item.title ??
+        effectiveToc.find((t) => t.index === previewChapter)?.title ??
+        `第 ${previewChapter + 1} 节`
+      : '';
+  const previewVolume =
+    previewChapter !== null && tocTree.hasVolumes ? findVolumeForSpine(tocTree, previewChapter) : null;
+
+  const currentChapterDisplayTitle =
+    currentTocTitle ||
+    (activeTocPos >= 0 ? tocTree.nodes[activeTocPos]?.item.title : '') ||
+    chapter?.title ||
+    '';
+
+  const activeVolProgress = useMemo(
+    () =>
+      activeVolume
+        ? computeVolumeProgress(activeVolume, activeTocPos, bookPercent, book.shelfStatus)
+        : null,
+    [activeVolume, activeTocPos, bookPercent, book.shelfStatus]
+  );
+
+  const preciseBookPercentLabel = formatPrecisePercent(
+    bookExactPercent,
+    bookPercent,
+    book.wordCount,
+    pageMetrics.totalPages
+  );
+
+  const cycleFooterMetric = () => {
+    if (isPdf || isScrollMode) return;
+    setFooterMetricMode((cur) => {
+      if (cur === 'chapter') return activeVolProgress ? 'volume' : 'book';
+      if (cur === 'volume') return 'book';
+      return 'chapter';
+    });
+  };
+
+  const showNextSeriesCard =
+    openState === 'ready' &&
+    !isPdf &&
+    !isScrollMode &&
+    !nextBookDismissed &&
+    Boolean(nextSeriesBook && onOpenNextBook) &&
+    chapterIndex >= totalSections - 1 &&
+    sectionPage >= sectionTotalPages;
+
+  const runningTitleText =
+    runningTitleMode === 'chapter' && currentChapterDisplayTitle
+      ? activeVolume && activeVolume.title !== currentChapterDisplayTitle
+        ? `${activeVolume.shortLabel} · ${currentChapterDisplayTitle}`
+        : currentChapterDisplayTitle
+      : book.title;
 
   const sampleExcerpt =
     liveExcerpt ||
@@ -2629,10 +3016,19 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         }
       }}
     >
-      {/* Always-present gentle running book title (top center) */}
-      <div className="ab-running-title" style={{ color: palette.muted }}>
-        {book.title}
-      </div>
+      {/* Always-present gentle running title (click to toggle book title vs current volume & chapter) */}
+      <button
+        type="button"
+        className="ab-running-title"
+        style={{ color: palette.muted }}
+        onClick={(e) => {
+          e.stopPropagation();
+          toggleRunningTitleMode();
+        }}
+        title={runningTitleMode === 'book' ? '点击切换显示当前卷与章节' : '点击切换显示书名'}
+      >
+        {runningTitleText}
+      </button>
 
       {/* Floating macOS Liquid Glass Top Controls */}
       <header className={`ab-floating-topbar ${chromeVisible ? 'visible' : 'hidden'}`}>
@@ -2926,10 +3322,46 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
       {/* Idle Footer: minimalist centered page number (exact match to Apple Books idle state) */}
       <div className={`ab-idle-footer ${chromeVisible || openState !== 'ready' ? 'hidden' : 'visible'}`} style={{ color: palette.muted }}>
-        {currentBookPage}
+        {effectiveScrubberScope === 'volume' && volumePageRange && activeVolume
+          ? `${activeVolume.shortLabel} · ${volumePageRange.currentPage}`
+          : currentBookPage}
       </div>
 
-      {/* Active Footer: Jump-back ↶ | Page X/Y 页 | 本章还剩N页 + bottom pill scrubber */}
+      {/* Subtle Cross-Volume Milestone Pill (auto-fades in 3.2s, never blocks turning pages) */}
+      {volumeMilestoneMsg && (
+        <div className="ab-vol-milestone" role="status" aria-live="polite">
+          {volumeMilestoneMsg}
+        </div>
+      )}
+
+      {/* Next-Book Handoff Card for cross-file series at the final page */}
+      {showNextSeriesCard && nextSeriesBook && onOpenNextBook && (
+        <div className="ab-next-book-card" onClick={(e) => e.stopPropagation()}>
+          <div className="ab-next-book-info">
+            <span className="ab-next-book-kicker">本册已读完</span>
+            <span className="ab-next-book-title">下一册：《{nextSeriesBook.title}》</span>
+          </div>
+          <div className="ab-next-book-actions">
+            <button
+              type="button"
+              className="ab-next-book-go"
+              onClick={() => onOpenNextBook(nextSeriesBook.id)}
+            >
+              继续阅读 <ArrowRight size={13} />
+            </button>
+            <button
+              type="button"
+              className="ab-next-book-close"
+              onClick={() => setNextBookDismissed(true)}
+              aria-label="关闭提示"
+            >
+              <X size={13} />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Active Footer: Jump-back ↶ + [本卷/全书] | Page X/Y 页 | metric cycle + bottom pill scrubber */}
       <footer className={`ab-active-footer ${chromeVisible && openState === 'ready' ? 'visible' : 'hidden'}`}>
         <div className="ab-footer-row">
           <div className="ab-footer-left">
@@ -2944,27 +3376,74 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 <span>{jumpStack[jumpStack.length - 1].pageNumber}</span>
               </button>
             )}
+            {tocTree.hasVolumes && activeVolume && !isPdf && (
+              <button
+                type="button"
+                className={`ab-scrubber-scope-btn ${effectiveScrubberScope === 'volume' ? 'is-volume' : ''}`}
+                onClick={() => {
+                  setScrubberDragPage(null);
+                  setScrubberScope((s) => (s === 'volume' ? 'book' : 'volume'));
+                }}
+                title={
+                  effectiveScrubberScope === 'volume'
+                    ? '当前进度条为本卷范围，点击切换全书'
+                    : '当前进度条为全书范围，点击切换本卷'
+                }
+              >
+                {effectiveScrubberScope === 'volume' ? '本卷' : '全书'}
+              </button>
+            )}
           </div>
 
           <div className="ab-footer-center" style={{ color: palette.muted }}>
             {previewChapter !== null
-              ? `${effectiveToc.find((t) => t.index === previewChapter)?.title ?? `第 ${previewChapter + 1} 节`} · ${scrubberPage}/${pageMetrics.totalPages} 页`
-              : `${currentBookPage}/${pageMetrics.totalPages} 页`}
+              ? effectiveScrubberScope === 'volume' && volumePageRange
+                ? `${previewChapterTitle} · 本卷 ${Math.max(1, scrubberPage - volumePageRange.startPage + 1)}/${volumePageRange.totalPages} 页`
+                : `${previewVolume && previewVolume.title !== previewChapterTitle ? `${previewVolume.shortLabel} · ` : ''}${previewChapterTitle} · ${scrubberPage}/${pageMetrics.totalPages} 页`
+              : effectiveScrubberScope === 'volume' && volumePageRange && activeVolume
+                ? `${activeVolume.shortLabel} · ${volumePageRange.currentPage}/${volumePageRange.totalPages} 页`
+                : `${currentBookPage}/${pageMetrics.totalPages} 页`}
           </div>
 
           <div className="ab-footer-right" style={{ color: palette.muted }}>
-            {isPdf
-              ? `第 ${chapterIndex + 1} / ${book.chapters.length} 页`
-              : isScrollMode
-                ? `连续滚动 · ${bookPercent}%`
-                : remainingInChapter > 0
-                  ? `本章还剩${remainingInChapter}页`
-                  : '本章最后一页'}
+            {isPdf ? (
+              `第 ${chapterIndex + 1} / ${book.chapters.length} 页`
+            ) : isScrollMode ? (
+              `连续滚动 · ${preciseBookPercentLabel}`
+            ) : (
+              <button
+                type="button"
+                className="ab-footer-metric-btn"
+                onClick={cycleFooterMetric}
+                title="点击切换进度维度（本章 / 本卷 / 全书）"
+              >
+                {footerMetricMode === 'volume' && activeVolProgress
+                  ? activeVolProgress.remainingChapters > 0
+                    ? `本卷还剩${activeVolProgress.remainingChapters}章`
+                    : '本卷最后一章'
+                  : footerMetricMode === 'book'
+                    ? `全书 ${preciseBookPercentLabel}`
+                    : remainingInChapter > 0
+                      ? `本章还剩${remainingInChapter}页`
+                      : '本章最后一页'}
+              </button>
+            )}
           </div>
         </div>
 
-        {/* Subtle bottom pill scrubber track (matching Apple Books bottom pill indicator) */}
+        {/* Subtle bottom pill scrubber track (with volume boundary ticks in full-book scope) */}
         <div className="ab-scrubber-track">
+          {volumeBoundaryTicks.length > 0 && (
+            <div className="ab-scrubber-ticks" aria-hidden="true">
+              {volumeBoundaryTicks.map((tk) => (
+                <span
+                  key={tk.pos}
+                  className="ab-scrubber-vol-tick"
+                  style={{ left: `${tk.pct}%` }}
+                />
+              ))}
+            </div>
+          )}
           <div
             className="ab-scrubber-pill"
             style={{
@@ -2974,11 +3453,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           <input
             type="range"
             className="ab-scrubber-input"
-            aria-label="阅读进度滑块"
-            min={1}
-            max={pageMetrics.totalPages}
+            aria-label={effectiveScrubberScope === 'volume' ? '本卷阅读进度滑块' : '全书阅读进度滑块'}
+            min={scrubberMin}
+            max={scrubberMax}
             value={scrubberPage}
-            disabled={pageMetrics.totalPages <= 1}
+            disabled={scrubberMax <= scrubberMin}
             onPointerDown={(e) => {
               const rect = e.currentTarget.getBoundingClientRect();
               const currentX = rect.left + rect.width * scrubberPercent / 100;
@@ -3006,24 +3485,126 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
       {/* ==================== 5 APPLE BOOKS FLOATING LIQUID GLASS POPOVERS ==================== */}
 
-      {/* 1. 目录 (TOC Popover) */}
+      {/* 1. 目录 (Collapsible Volume Tree + Volume Overview + Search/Jump) */}
       {activePopover === 'toc' && (
         <div className="ab-popover ab-popover-left ab-popover-toc" onClick={(e) => e.stopPropagation()}>
           <div className="ab-popover-caret" style={{ left: 18 }} />
           <div className="ab-popover-header ab-popover-toc-header">
-            <span>目录</span>
-            {activeTocPos >= 0 && (
-              <button
-                type="button"
-                className={`ab-toc-locate-btn ${tocActiveOffscreen ? 'is-offscreen' : ''}`}
-                title="定位当前章节"
-                aria-label="定位当前章节"
-                onClick={() => runTocLocate('manual')}
-              >
-                <IconLocateTarget size={14} />
-              </button>
-            )}
+            <div className="ab-toc-header-left">
+              {tocTree.hasVolumes && (
+                <button
+                  type="button"
+                  className={`ab-toc-tool-btn ${tocOverviewMode ? 'is-active' : ''}`}
+                  title={tocOverviewMode ? '返回目录树' : '查看分卷总览'}
+                  aria-label={tocOverviewMode ? '返回目录树' : '分卷总览'}
+                  onClick={() => {
+                    setTocFilter('');
+                    setTocOverviewMode((v) => !v);
+                  }}
+                >
+                  <Layers size={13} />
+                  <span>{tocOverviewMode ? '目录' : `${tocTree.volumes.length}卷`}</span>
+                </button>
+              )}
+            </div>
+            <span>{tocOverviewMode ? '分卷总览' : '目录'}</span>
+            <div className="ab-toc-header-right">
+              {!tocOverviewMode && effectiveToc.length > 1 && (
+                <button
+                  type="button"
+                  className={`ab-toc-icon-btn ${tocReversed ? 'is-active' : ''}`}
+                  title={tocReversed ? '当前倒序，点击恢复正序' : '倒序查看'}
+                  aria-label="切换正倒序"
+                  onClick={() => setTocReversed((r) => !r)}
+                >
+                  <ArrowUpDown size={13} />
+                </button>
+              )}
+              {activeTocPos >= 0 && (
+                <button
+                  type="button"
+                  className={`ab-toc-locate-btn ${tocActiveOffscreen ? 'is-offscreen' : ''}`}
+                  title="定位当前章节"
+                  aria-label="定位当前章节"
+                  onClick={handleManualTocLocate}
+                >
+                  <IconLocateTarget size={14} />
+                </button>
+              )}
+            </div>
           </div>
+
+          {/* Compact Filter / Chapter-Number Quick Jump */}
+          {!tocOverviewMode && effectiveToc.length > 12 && (
+            <div className="ab-toc-filter-wrap">
+              <IconSearch size={13} className="ab-search-ico" />
+              <input
+                value={tocFilter}
+                onChange={(e) => setTocFilter(e.target.value)}
+                placeholder="搜章节或输章号…"
+                aria-label="筛选目录或输入章号"
+              />
+              {tocFilter && (
+                <button
+                  type="button"
+                  className="ab-search-clear"
+                  onClick={() => setTocFilter('')}
+                  aria-label="清空目录筛选"
+                >
+                  ×
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Mobile quick volume switcher strip */}
+          {viewportWidth < 640 && tocTree.hasVolumes && !tocOverviewMode && !tocFilter.trim() && (
+            <div className="ab-toc-vol-pills">
+              {tocTree.volumes.map((vol) => {
+                const isCur = activeVolume?.pos === vol.pos;
+                return (
+                  <button
+                    key={vol.pos}
+                    type="button"
+                    className={`ab-toc-vol-pill ${isCur ? 'is-current' : ''}`}
+                    onClick={() => jumpTocToVolume(vol)}
+                  >
+                    {vol.shortLabel}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Sticky volume header when scrolling deep inside a long volume */}
+          {stickyTocVolume && (
+            <button
+              type="button"
+              className="ab-toc-sticky-vol"
+              title="点击折叠当前分卷"
+              onClick={() => {
+                const targetPos = stickyTocVolume.pos;
+                const nextSet = new Set(tocExpanded);
+                nextSet.delete(targetPos);
+                setTocExpanded(nextSet);
+                const nextRows = flattenVisibleTree(tocTree, nextSet, tocReversed);
+                const idx = nextRows.findIndex((r) => r.node.pos === targetPos);
+                window.requestAnimationFrame(() => {
+                  const container = tocListRef.current;
+                  if (container && idx >= 0) {
+                    const top = Math.max(0, idx * TOC_ROW_HEIGHT);
+                    container.scrollTop = top;
+                    setTocScrollTop(top);
+                  }
+                });
+              }}
+            >
+              <ChevronRight size={13} className="ab-toc-chevron open" />
+              <span className="ab-toc-sticky-title">{stickyTocVolume.title}</span>
+              <span className="ab-toc-sticky-count">{stickyTocVolume.chapterCount}章</span>
+            </button>
+          )}
+
           <div
             ref={tocListRef}
             className={`ab-popover-scroll ${tocLocating ? 'is-locating-list' : ''}`}
@@ -3047,76 +3628,162 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             }}
             onScroll={(e) => {
               const el = e.currentTarget;
-              if (tocVirtual.virtualized) {
-                setTocScrollTop(el.scrollTop);
-              }
+              setTocScrollTop(el.scrollTop);
               if (tocScrollAnimRef.current === null) {
                 updateTocOffscreenState(el);
               }
             }}
           >
-            {tocVirtual.virtualized ? (
-              <div style={{ position: 'relative', height: `${tocVirtual.totalHeight}px` }}>
-                <div style={{ transform: `translateY(${tocVirtual.offsetY}px)` }}>
-                  {tocVirtual.items.map((ch, i) => {
-                    const globalIdx = tocVirtual.start + i;
-                    const active = globalIdx === activeTocPos;
-                    const locating = active && tocLocating;
+            {tocOverviewMode && tocTree.hasVolumes ? (
+              <div className="ab-vol-overview-list">
+                {tocTree.volumes.map((vol) => {
+                  const vp = computeVolumeProgress(vol, activeTocPos, bookPercent, book.shelfStatus);
+                  const isReading = vp.status === 'reading';
+                  const isDone = vp.status === 'finished';
+                  return (
+                    <button
+                      key={vol.pos}
+                      type="button"
+                      className={`ab-vol-overview-row ${isReading ? 'active' : ''}`}
+                      onClick={() => jumpTocToVolume(vol)}
+                    >
+                      <div className="ab-vol-overview-top">
+                        <span className="ab-vol-overview-title">{vol.title}</span>
+                        <span className={`ab-vol-overview-state ${isDone ? 'is-done' : isReading ? 'is-reading' : ''}`}>
+                          {isDone ? <><Check size={11} /> 已读</> : isReading ? `${vp.percent}%` : `${vol.chapterCount}章`}
+                        </span>
+                      </div>
+                      <div className="ab-vol-overview-meta">
+                        <span>{vol.chapterCount} 章</span>
+                        <div className="ab-vol-overview-bar">
+                          <div style={{ width: `${vp.percent}%` }} />
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : tocFilterResult ? (
+              <div className="ab-toc-filter-list">
+                {tocFilterResult.numericMatch && (
+                  <button
+                    type="button"
+                    className="ab-toc-row ab-toc-quickjump-row"
+                    onClick={() => {
+                      const nd = tocFilterResult.numericMatch!;
+                      jumpToChapter(nd.item.index, true, nd.item.href);
+                      setActivePopover('none');
+                    }}
+                  >
+                    <span className="ab-toc-title-wrap">
+                      <span className="ab-toc-quickjump-tag">直达 #{tocFilterResult.query}</span>
+                      <span className="ab-toc-title">{tocFilterResult.numericMatch.item.title}</span>
+                    </span>
+                    <span className="ab-toc-page">
+                      {pageMetrics.chapterStarts[tocFilterResult.numericMatch.item.index] ??
+                        tocFilterResult.numericMatch.item.index + 1}
+                    </span>
+                  </button>
+                )}
+                {tocFilterResult.items.length === 0 && !tocFilterResult.numericMatch ? (
+                  <div className="ab-empty-popover" style={{ minHeight: 140 }}>
+                    <div className="ab-empty-sub">未找到匹配「{tocFilterResult.query}」的章节</div>
+                  </div>
+                ) : (
+                  tocFilterResult.items.map((nd) => {
+                    const vol = tocTree.hasVolumes ? findVolumeForPos(tocTree, nd.pos) : null;
+                    const active = nd.pos === activeTocPos;
                     return (
                       <button
-                        key={`${ch.index}-${globalIdx}`}
+                        key={nd.pos}
                         type="button"
-                        className={`ab-toc-row ${active ? 'active' : ''} ${locating ? 'is-locating' : ''}`}
-                        aria-current={active ? 'location' : undefined}
+                        className={`ab-toc-row ${active ? 'active' : ''}`}
                         onClick={() => {
-                          jumpToChapter(ch.index, true, ch.href);
+                          jumpToChapter(nd.item.index, true, nd.item.href);
                           setActivePopover('none');
                         }}
                       >
-                        {active && (
-                          <span
-                            key={`bar-${tocLocateSeq}`}
-                            className="ab-toc-active-bar"
-                            aria-hidden="true"
-                          />
-                        )}
-                        {locating && (
-                          <span
-                            key={`fx-${tocLocateSeq}`}
-                            className="ab-toc-locate-clip"
-                            aria-hidden="true"
-                          >
-                            <span className="ab-toc-locate-sweep" />
-                          </span>
-                        )}
                         <span className="ab-toc-title-wrap">
-                          {active && (
-                            <span
-                              key={`dot-${tocLocateSeq}`}
-                              className={`ab-toc-beacon ${locating ? 'is-pinging' : ''}`}
-                              aria-hidden="true"
-                            />
+                          {vol && nd.pos !== vol.pos && (
+                            <span className="ab-toc-vol-badge">{vol.shortLabel}</span>
                           )}
-                          <span className="ab-toc-title">{ch.title}</span>
+                          <span className="ab-toc-title">{nd.item.title}</span>
                         </span>
-                        <span className="ab-toc-page">{pageMetrics.chapterStarts[ch.index] ?? ch.index + 1}</span>
+                        <span className="ab-toc-page">
+                          {pageMetrics.chapterStarts[nd.item.index] ?? nd.item.index + 1}
+                        </span>
                       </button>
                     );
-                  })}
-                </div>
+                  })
+                )}
               </div>
-            ) : (
-              tocVirtual.items.map((ch, i) => {
-                const active = i === activeTocPos;
+            ) : (() => {
+              const renderVisibleRow = (row: (typeof visibleTocRows)[number]) => {
+                const { node, volume, expanded } = row;
+                const active = node.pos === activeTocPos;
                 const locating = active && tocLocating;
+                const depthPad = Math.min(3, node.depth) * 14;
+
+                if (node.isParent) {
+                  const vp = volume
+                    ? computeVolumeProgress(volume, activeTocPos, bookPercent, book.shelfStatus)
+                    : null;
+                  const containsCurrent =
+                    activeVolume?.pos === node.pos ||
+                    (activeTocPos >= 0 && getAncestorPositions(tocTree, activeTocPos).includes(node.pos));
+                  return (
+                    <div
+                      key={`vol-${node.pos}`}
+                      className={`ab-toc-row ab-toc-vol-row ${active ? 'active' : ''} ${
+                        containsCurrent ? 'is-reading-vol' : ''
+                      } ${locating ? 'is-locating' : ''}`}
+                      style={{ paddingLeft: `${10 + depthPad}px` }}
+                      onClick={() => toggleTocNode(node.pos)}
+                    >
+                      {active && (
+                        <span key={`bar-${tocLocateSeq}`} className="ab-toc-active-bar" aria-hidden="true" />
+                      )}
+                      <span className="ab-toc-title-wrap">
+                        <ChevronRight size={13} className={`ab-toc-chevron ${expanded ? 'open' : ''}`} />
+                        <span className="ab-toc-title">{node.item.title}</span>
+                      </span>
+                      <span className="ab-toc-vol-meta">
+                        {vp?.status === 'finished' ? (
+                          <span className="ab-toc-vol-done" title="本卷已读完"><Check size={11} /></span>
+                        ) : vp?.status === 'reading' ? (
+                          <span className="ab-toc-vol-pct">{vp.percent}%</span>
+                        ) : (
+                          <span className="ab-toc-page">{node.leafCount}章</span>
+                        )}
+                        {node.hasOwnOpener && (
+                          <button
+                            type="button"
+                            className="ab-toc-opener-btn"
+                            title="进入卷扉页"
+                            aria-label="进入卷扉页"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              jumpToChapter(node.item.index, true, node.item.href);
+                              setActivePopover('none');
+                            }}
+                          >
+                            <FileText size={11} />
+                          </button>
+                        )}
+                      </span>
+                    </div>
+                  );
+                }
+
                 return (
                   <button
-                    key={`${ch.index}-${i}`}
+                    key={`ch-${node.pos}`}
                     type="button"
                     className={`ab-toc-row ${active ? 'active' : ''} ${locating ? 'is-locating' : ''}`}
+                    style={{ paddingLeft: `${11 + depthPad}px` }}
                     aria-current={active ? 'location' : undefined}
                     onClick={() => {
-                      jumpToChapter(ch.index, true, ch.href);
+                      jumpToChapter(node.item.index, true, node.item.href);
                       setActivePopover('none');
                     }}
                   >
@@ -3144,75 +3811,119 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                           aria-hidden="true"
                         />
                       )}
-                      <span className="ab-toc-title">{ch.title}</span>
+                      <span className="ab-toc-title">{node.item.title}</span>
                     </span>
-                    <span className="ab-toc-page">{pageMetrics.chapterStarts[ch.index] ?? ch.index + 1}</span>
+                    <span className="ab-toc-page">
+                      {pageMetrics.chapterStarts[node.item.index] ?? node.item.index + 1}
+                    </span>
                   </button>
                 );
-              })
-            )}
+              };
+
+              return tocVirtual.virtualized ? (
+                <div style={{ position: 'relative', height: `${tocVirtual.totalHeight}px` }}>
+                  <div style={{ transform: `translateY(${tocVirtual.offsetY}px)` }}>
+                    {tocVirtual.rows.map(renderVisibleRow)}
+                  </div>
+                </div>
+              ) : (
+                tocVirtual.rows.map(renderVisibleRow)
+              );
+            })()}
           </div>
         </div>
       )}
 
-      {/* 2. 书签 (Bookmarks Popover — faithful Apple Books layout, WITHOUT Apple's "无书名" bug!) */}
+      {/* 2. 书签 (Bookmarks Popover with optional current-volume filter & volume tags) */}
       {activePopover === 'bookmarks' && (
         <div className="ab-popover ab-popover-left ab-popover-bookmarks" onClick={(e) => e.stopPropagation()}>
           <div className="ab-popover-caret" style={{ left: 54 }} />
-          <div className="ab-popover-header">书签</div>
+          <div className="ab-popover-header ab-popover-scoped-header">
+            <span>书签</span>
+            {tocTree.hasVolumes && activeVolume && bookmarks.length > 0 && (
+              <div className="ab-mini-seg">
+                <button
+                  type="button"
+                  className={bookmarksScope === 'all' ? 'active' : ''}
+                  onClick={() => setBookmarksScope('all')}
+                >
+                  全部
+                </button>
+                <button
+                  type="button"
+                  className={bookmarksScope === 'volume' ? 'active' : ''}
+                  onClick={() => setBookmarksScope('volume')}
+                >
+                  本卷
+                </button>
+              </div>
+            )}
+          </div>
           <div className="ab-popover-scroll">
-            {bookmarks.length === 0 ? (
+            {filteredReaderBookmarks.length === 0 ? (
               <div className="ab-empty-popover">
-                <div className="ab-empty-title">无书签</div>
-                <div className="ab-empty-sub">若要为页面添加书签，请点按工具栏中的书签图标。</div>
+                <div className="ab-empty-title">
+                  {bookmarks.length === 0 ? '无书签' : '本卷无书签'}
+                </div>
+                <div className="ab-empty-sub">
+                  {bookmarks.length === 0
+                    ? '若要为页面添加书签，请点按工具栏中的书签图标。'
+                    : '可切换至「全部」查看其他分卷的书签。'}
+                </div>
               </div>
             ) : (
               <div className="ab-bookmark-list">
-                {bookmarks.map((bm) => (
-                  <div
-                    key={bm.id}
-                    className={`ab-bookmark-row ${bookmarkMenu?.id === bm.id ? 'context-active' : ''}`}
-                    onClick={() => {
-                      jumpToLocation(bm, true);
-                      setActivePopover('none');
-                    }}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      setBookmarkMenu({ id: bm.id, x: e.clientX, y: e.clientY });
-                    }}
-                  >
-                    <div className="ab-bookmark-top">
-                      <span className="ab-bookmark-title">{bm.chapterTitle || book.title}</span>
-                      <span className="ab-bookmark-page">
-                        {bm.pageNumber ?? pageMetrics.chapterStarts[bm.chapterIndex] ?? bm.chapterIndex + 1}
-                      </span>
-                    </div>
-                    <div className="ab-bookmark-meta">
-                      <span>{formatRelativeDate(bm.createdAt)}</span>
-                      {bm.excerpt && <span className="ab-bookmark-excerpt">{bm.excerpt}</span>}
-                    </div>
-                    <button
-                      type="button"
-                      className="ab-bookmark-more"
-                      title="书签选项"
-                      onClick={(e) => {
+                {filteredReaderBookmarks.map((bm) => {
+                  const bmVol = tocTree.hasVolumes ? findVolumeForSpine(tocTree, bm.chapterIndex) : null;
+                  return (
+                    <div
+                      key={bm.id}
+                      className={`ab-bookmark-row ${bookmarkMenu?.id === bm.id ? 'context-active' : ''}`}
+                      onClick={() => {
+                        jumpToLocation(bm, true);
+                        setActivePopover('none');
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
                         e.stopPropagation();
-                        const r = e.currentTarget.getBoundingClientRect();
-                        setBookmarkMenu({ id: bm.id, x: r.left - 36, y: r.bottom + 4 });
+                        setBookmarkMenu({ id: bm.id, x: e.clientX, y: e.clientY });
                       }}
                     >
-                      ···
-                    </button>
-                  </div>
-                ))}
+                      <div className="ab-bookmark-top">
+                        <span className="ab-bookmark-title">
+                          {bmVol && bookmarksScope === 'all' ? `${bmVol.shortLabel} · ` : ''}
+                          {bm.chapterTitle || book.title}
+                        </span>
+                        <span className="ab-bookmark-page">
+                          {bm.pageNumber ?? pageMetrics.chapterStarts[bm.chapterIndex] ?? bm.chapterIndex + 1}
+                        </span>
+                      </div>
+                      <div className="ab-bookmark-meta">
+                        <span>{formatRelativeDate(bm.createdAt)}</span>
+                        {bm.excerpt && <span className="ab-bookmark-excerpt">{bm.excerpt}</span>}
+                      </div>
+                      <button
+                        type="button"
+                        className="ab-bookmark-more"
+                        title="书签选项"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          const r = e.currentTarget.getBoundingClientRect();
+                          setBookmarkMenu({ id: bm.id, x: r.left - 36, y: r.bottom + 4 });
+                        }}
+                      >
+                        ···
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
         </div>
       )}
 
-      {/* Exact macOS Bookmark Context Menu (选择 / 删除 — matching v2/f_059.png & v2/f_060.png!) */}
+      {/* Exact macOS Bookmark Context Menu (选择 / 删除) */}
       {bookmarkMenu && (
         <div
           className="ab-context-menu"
@@ -3244,85 +3955,115 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         </div>
       )}
 
-      {/* 3. 高亮标记和笔记 (Highlights & Notes Popover) */}
+      {/* 3. 高亮标记和笔记 (Highlights & Notes Popover with current-volume filter & volume tags) */}
       {activePopover === 'notes' && (
         <div className="ab-popover ab-popover-left ab-popover-notes" onClick={(e) => e.stopPropagation()}>
           <div className="ab-popover-caret" style={{ left: 90 }} />
-          <div className="ab-popover-header">高亮标记和笔记</div>
+          <div className="ab-popover-header ab-popover-scoped-header">
+            <span>高亮标记和笔记</span>
+            {tocTree.hasVolumes && activeVolume && highlights.length > 0 && (
+              <div className="ab-mini-seg">
+                <button
+                  type="button"
+                  className={notesScope === 'all' ? 'active' : ''}
+                  onClick={() => setNotesScope('all')}
+                >
+                  全部
+                </button>
+                <button
+                  type="button"
+                  className={notesScope === 'volume' ? 'active' : ''}
+                  onClick={() => setNotesScope('volume')}
+                >
+                  本卷
+                </button>
+              </div>
+            )}
+          </div>
           <div className="ab-popover-scroll">
-            {highlights.length === 0 ? (
+            {filteredReaderHighlights.length === 0 ? (
               <div className="ab-empty-popover">
-                <div className="ab-empty-title">无高亮标记或笔记</div>
+                <div className="ab-empty-title">
+                  {highlights.length === 0 ? '无高亮标记或笔记' : '本卷无高亮标记或笔记'}
+                </div>
                 <div className="ab-empty-sub">
-                  选择文本，点按高亮标记菜单，再选取颜色或点按“添加笔记”。
+                  {highlights.length === 0
+                    ? '选择文本，点按高亮标记菜单，再选取颜色或点按“添加笔记”。'
+                    : '可切换至「全部」查看其他分卷的高亮与笔记。'}
                 </div>
               </div>
             ) : (
               <div className="ab-notes-list">
-                {highlights.map((hl) => (
-                  <div
-                    key={hl.id}
-                    className="ab-note-item"
-                    onClick={() => {
-                      jumpToLocation(hl, true);
-                      setActivePopover('none');
-                    }}
-                  >
-                    <div className="ab-note-head">
-                      <span className="ab-note-ch">{hl.chapterTitle}</span>
-                      <span className="ab-note-page">{hl.pageNumber}</span>
-                    </div>
-                    <div className={`ab-note-quote ab-stripe-${hl.color}`}>{hl.text}</div>
-                    {editingNoteId === hl.id ? (
-                      <div className="ab-note-editor" onClick={(e) => e.stopPropagation()}>
-                        <input
-                          value={editingNoteText}
-                          onChange={(e) => setEditingNoteText(e.target.value)}
-                          placeholder="输入笔记…"
-                          autoFocus
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                {filteredReaderHighlights.map((hl) => {
+                  const hlVol = tocTree.hasVolumes ? findVolumeForSpine(tocTree, hl.chapterIndex) : null;
+                  return (
+                    <div
+                      key={hl.id}
+                      className="ab-note-item"
+                      onClick={() => {
+                        jumpToLocation(hl, true);
+                        setActivePopover('none');
+                      }}
+                    >
+                      <div className="ab-note-head">
+                        <span className="ab-note-ch">
+                          {hlVol && notesScope === 'all' ? `${hlVol.shortLabel} · ` : ''}
+                          {hl.chapterTitle}
+                        </span>
+                        <span className="ab-note-page">{hl.pageNumber}</span>
+                      </div>
+                      <div className={`ab-note-quote ab-stripe-${hl.color}`}>{hl.text}</div>
+                      {editingNoteId === hl.id ? (
+                        <div className="ab-note-editor" onClick={(e) => e.stopPropagation()}>
+                          <input
+                            value={editingNoteText}
+                            onChange={(e) => setEditingNoteText(e.target.value)}
+                            placeholder="输入笔记…"
+                            autoFocus
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                                onUpdateHighlightNote(hl.id, editingNoteText);
+                                setEditingNoteId(null);
+                              }
+                            }}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
                               onUpdateHighlightNote(hl.id, editingNoteText);
                               setEditingNoteId(null);
-                            }
-                          }}
-                        />
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onUpdateHighlightNote(hl.id, editingNoteText);
-                            setEditingNoteId(null);
-                          }}
-                        >
-                          保存
-                        </button>
-                      </div>
-                    ) : (
-                      hl.note && <div className="ab-note-body">{hl.note}</div>
-                    )}
-                    <div className="ab-note-actions" onClick={(e) => e.stopPropagation()}>
-                      <span>{formatRelativeDate(hl.createdAt)}</span>
-                      <div style={{ display: 'flex', gap: 10 }}>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingNoteId(hl.id);
-                            setEditingNoteText(hl.note ?? '');
-                          }}
-                        >
-                          {hl.note ? '编辑笔记' : '添加笔记'}
-                        </button>
-                        <button
-                          type="button"
-                          className="danger"
-                          onClick={() => onDeleteHighlight(hl.id)}
-                        >
-                          删除
-                        </button>
+                            }}
+                          >
+                            保存
+                          </button>
+                        </div>
+                      ) : (
+                        hl.note && <div className="ab-note-body">{hl.note}</div>
+                      )}
+                      <div className="ab-note-actions" onClick={(e) => e.stopPropagation()}>
+                        <span>{formatRelativeDate(hl.createdAt)}</span>
+                        <div style={{ display: 'flex', gap: 10 }}>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingNoteId(hl.id);
+                              setEditingNoteText(hl.note ?? '');
+                            }}
+                          >
+                            {hl.note ? '编辑笔记' : '添加笔记'}
+                          </button>
+                          <button
+                            type="button"
+                            className="danger"
+                            onClick={() => onDeleteHighlight(hl.id)}
+                          >
+                            删除
+                          </button>
+                        </div>
                       </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -3492,7 +4233,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         </div>
       )}
 
-      {/* 5. 搜索 (Search Popover) */}
+      {/* 5. 搜索 (Search Popover — default 全部, with 仅已读 / 当前卷 / 选卷 & volume grouping) */}
       {activePopover === 'search' && (
         <div className="ab-popover ab-popover-right ab-popover-search" onClick={(e) => e.stopPropagation()}>
           <div className="ab-popover-caret" style={{ right: 58 }} />
@@ -3503,7 +4244,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               ref={searchInputRef}
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
-              placeholder="搜索本书"
+              placeholder={
+                searchScope === 'read'
+                  ? '搜索已读章节（防剧透）'
+                  : searchScope === 'current-vol' && activeVolume
+                    ? `搜索 ${activeVolume.shortLabel}`
+                    : '搜索本书'
+              }
             />
             {searchTerm && (
               <button type="button" className="ab-search-clear" onClick={() => setSearchTerm('')}>
@@ -3511,38 +4258,110 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               </button>
             )}
           </div>
+          {!isPdf && (
+            <div className="ab-search-scope-bar">
+              <button
+                type="button"
+                className={`ab-search-scope-pill ${searchScope === 'all' ? 'active' : ''}`}
+                onClick={() => setSearchScope('all')}
+              >
+                全部
+              </button>
+              <button
+                type="button"
+                className={`ab-search-scope-pill ${searchScope === 'read' ? 'active' : ''}`}
+                onClick={() => setSearchScope('read')}
+                title="仅搜索已读章节，防止提前剧透"
+              >
+                仅已读
+              </button>
+              {tocTree.hasVolumes && activeVolume && (
+                <button
+                  type="button"
+                  className={`ab-search-scope-pill ${searchScope === 'current-vol' ? 'active' : ''}`}
+                  onClick={() => setSearchScope('current-vol')}
+                >
+                  当前卷
+                </button>
+              )}
+              {tocTree.hasVolumes && tocTree.volumes.length > 1 && (
+                <select
+                  className={`ab-search-vol-select ${searchScope === 'pick-vol' ? 'active' : ''}`}
+                  aria-label="选择搜索分卷"
+                  value={searchScope === 'pick-vol' && searchPickVolPos !== null ? String(searchPickVolPos) : ''}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    if (!v) {
+                      setSearchScope('all');
+                      setSearchPickVolPos(null);
+                    } else {
+                      setSearchScope('pick-vol');
+                      setSearchPickVolPos(Number(v));
+                    }
+                  }}
+                >
+                  <option value="">选卷</option>
+                  {tocTree.volumes.map((vol) => (
+                    <option key={vol.pos} value={vol.pos}>
+                      {vol.shortLabel}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+          )}
           <div className="ab-popover-scroll">
             {!searchTerm.trim() ? (
-              <div className="ab-empty-popover" style={{ minHeight: 160 }}>
-                <div className="ab-empty-sub">输入关键词搜索全书正文</div>
+              <div className="ab-empty-popover" style={{ minHeight: 150 }}>
+                <div className="ab-empty-sub">
+                  {searchScope === 'read'
+                    ? '输入关键词，仅在已读章节内检索'
+                    : searchScope === 'current-vol' && activeVolume
+                      ? `输入关键词，在「${activeVolume.shortLabel}」内检索`
+                      : '输入关键词搜索全书正文'}
+                </div>
               </div>
             ) : isSearchingEpub && searchResults.length === 0 ? (
-              <div className="ab-empty-popover" style={{ minHeight: 160 }}>
-                <div className="ab-empty-sub">正在搜索全书…</div>
+              <div className="ab-empty-popover" style={{ minHeight: 150 }}>
+                <div className="ab-empty-sub">正在搜索…</div>
               </div>
             ) : searchResults.length === 0 ? (
-              <div className="ab-empty-popover" style={{ minHeight: 160 }}>
+              <div className="ab-empty-popover" style={{ minHeight: 150 }}>
                 <div className="ab-empty-title">无结果</div>
-                <div className="ab-empty-sub">未找到“{searchTerm}”</div>
+                <div className="ab-empty-sub">
+                  {searchScope === 'all'
+                    ? `未找到“${searchTerm}”`
+                    : `当前范围内未找到“${searchTerm}”，可切换「全部」重试`}
+                </div>
               </div>
             ) : (
               <div className="ab-search-list">
-                {searchResults.map((res, idx) => (
-                  <button
-                    key={`${res.chapterIndex}-${idx}`}
-                    type="button"
-                    className="ab-search-row"
-                    onClick={() => {
-                      void jumpToSearchHit(res, searchTerm.trim());
-                      setActivePopover('none');
-                    }}
-                  >
-                    <div className="ab-search-row-head">
-                      <span>{res.title}</span>
-                      <span className="ab-toc-page">{res.pageNumber}</span>
-                    </div>
-                    <div className="ab-search-snippet">{res.snippet}</div>
-                  </button>
+                {groupedSearchResults.map((grp, grpIdx) => (
+                  <div key={`${grp.volTitle || 'all'}-${grpIdx}`} className="ab-search-group">
+                    {tocTree.hasVolumes && grp.volTitle && (
+                      <div className="ab-search-vol-header">
+                        <span>{grp.volTitle}</span>
+                        <span>{grp.items.length} 条</span>
+                      </div>
+                    )}
+                    {grp.items.map((res, idx) => (
+                      <button
+                        key={`${res.chapterIndex}-${idx}`}
+                        type="button"
+                        className="ab-search-row"
+                        onClick={() => {
+                          void jumpToSearchHit(res, searchTerm.trim());
+                          setActivePopover('none');
+                        }}
+                      >
+                        <div className="ab-search-row-head">
+                          <span>{res.title}</span>
+                          <span className="ab-toc-page">{res.pageNumber}</span>
+                        </div>
+                        <div className="ab-search-snippet">{res.snippet}</div>
+                      </button>
+                    ))}
+                  </div>
                 ))}
               </div>
             )}

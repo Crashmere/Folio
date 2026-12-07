@@ -19,11 +19,17 @@ export interface Chapter {
   illustration?: { caption: string; subtitle: string; palette: [string, string] };
 }
 
+export type TocItemKind = 'volume' | 'chapter' | 'frontmatter' | 'backmatter';
+
 export interface TocItem {
   index: number;
   title: string;
   href?: string;
   depth?: number;
+  kind?: TocItemKind;
+  wordCount?: number;
+  chapterCount?: number;
+  coverEntry?: string;
 }
 
 export interface ReadingLocation {
@@ -81,14 +87,19 @@ export interface Book {
   pageCount: number;
   wordCount: number;
   progressPercent: number;
+  progressExact?: number;
   currentChapterIndex: number;
   currentChapterTitle?: string;
+  currentVolumeTitle?: string;
+  currentVolumePercent?: number;
   lastCfi?: string;
   readingSeconds: number;
   lastReadAt?: string;
   addedAt: string;
   trashedAt?: string;
   chapters: Chapter[];
+  volumeCount?: number;
+  chapterCount?: number;
   tocCount?: number;
   toc?: TocItem[];
 }

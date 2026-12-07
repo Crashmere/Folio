@@ -21,9 +21,9 @@ const (
 )
 
 var (
-	reZhChapter = regexp.MustCompile(`^第\s*[0-9０-９零〇一二两三四五六七八九十百千万]+\s*[章节回卷篇部]`)
+	reZhChapter = regexp.MustCompile(`^第\s*[0-9０-９零〇一二两三四五六七八九十百千万]+\s*[章节回集](?:$|[\s·•・\-—:：])`)
 	reEnChapter = regexp.MustCompile(`(?i)^chapter\s+(?:\d+|[ivxlcdm]+)\b`)
-	reMdHeading = regexp.MustCompile(`^ {0,3}#{1,6}[ \t]+(.+)$`)
+	reMdHeading = regexp.MustCompile(`^ {0,3}(#{1,6})[ \t]+(.+)$`)
 	reMdFence   = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})(.*)$")
 )
 
@@ -59,10 +59,41 @@ func parseTextFile(filePath, format, fallbackTitle string) (*BookData, error) {
 	}
 
 	lines := strings.Split(text, "\n")
+
+	// For Markdown, use `#` as volume level only when the file has both multiple `#` and `##` headings.
+	mdHasNestedLevels := false
+	if format == "md" {
+		h1Count, h2PlusCount := 0, 0
+		scanFence := ""
+		for _, rawLine := range lines {
+			if m := reMdFence.FindStringSubmatch(rawLine); len(m) == 3 {
+				if scanFence == "" {
+					scanFence = m[1]
+				} else if m[1][0] == scanFence[0] && len(m[1]) >= len(scanFence) && strings.TrimSpace(m[2]) == "" {
+					scanFence = ""
+				}
+				continue
+			}
+			if scanFence != "" {
+				continue
+			}
+			if m := reMdHeading.FindStringSubmatch(rawLine); len(m) == 3 {
+				if len(m[1]) == 1 {
+					h1Count++
+				} else {
+					h2PlusCount++
+				}
+			}
+		}
+		mdHasNestedLevels = h1Count >= 2 && h2PlusCount >= 2
+	}
+
 	var chapters []ChapterData
+	var toc []TocItem
 	var currentTitle string
 	var currentParas []string
 	currentRunes := 0
+	inVolume := false
 	var fence string
 
 	flush := func() {
@@ -82,6 +113,15 @@ func parseTextFile(filePath, format, fallbackTitle string) (*BookData, error) {
 			Index:   idx,
 			Title:   t,
 			Content: strings.Join(currentParas, "\n"),
+		})
+		depth := 0
+		if inVolume {
+			depth = 1
+		}
+		toc = append(toc, TocItem{
+			Index: idx,
+			Title: t,
+			Depth: depth,
 		})
 		currentTitle = ""
 		currentParas = nil
@@ -107,20 +147,40 @@ func parseTextFile(filePath, format, fallbackTitle string) (*BookData, error) {
 		}
 
 		heading := ""
+		isVol := false
 		if fence == "" && utf8.RuneCountInString(line) <= 100 {
 			if format == "md" {
-				if m := reMdHeading.FindStringSubmatch(rawLine); len(m) == 2 {
-					heading = strings.TrimSpace(strings.TrimRight(m[1], "# \t"))
+				if m := reMdHeading.FindStringSubmatch(rawLine); len(m) == 3 {
+					heading = strings.TrimSpace(strings.TrimRight(m[2], "# \t"))
+					if mdHasNestedLevels && len(m[1]) == 1 {
+						isVol = true
+					} else if IsVolumeHeading(heading) {
+						isVol = true
+					}
 				}
 			}
-			if heading == "" && (reZhChapter.MatchString(line) || reEnChapter.MatchString(line)) {
-				heading = line
+			if heading == "" {
+				if IsVolumeHeading(line) {
+					heading = line
+					isVol = true
+				} else if reZhChapter.MatchString(line) || reEnChapter.MatchString(line) {
+					heading = line
+				}
 			}
 		}
 
 		if heading != "" {
 			flush()
-			currentTitle = heading
+			if isVol {
+				toc = append(toc, TocItem{
+					Index: -1,
+					Title: heading,
+					Depth: 0,
+				})
+				inVolume = true
+			} else {
+				currentTitle = heading
+			}
 			continue
 		}
 
@@ -133,17 +193,30 @@ func parseTextFile(filePath, format, fallbackTitle string) (*BookData, error) {
 	}
 	flush()
 
-	toc := make([]TocItem, 0, len(chapters))
-	for _, ch := range chapters {
-		toc = append(toc, TocItem{Index: ch.Index, Title: ch.Title, Depth: 0})
+	// If a text file contained only volume headings and zero body chapters, fallback gracefully
+	if len(chapters) == 0 {
+		chapters = append(chapters, ChapterData{
+			Index:   0,
+			Title:   fallbackTitle,
+			Content: strings.TrimSpace(text),
+		})
+		toc = []TocItem{{Index: 0, Title: fallbackTitle, Depth: 0}}
 	}
+
+	wordsBySpine := make(map[int]int, len(chapters))
+	for _, ch := range chapters {
+		wordsBySpine[ch.Index] = CountWords(ch.Content)
+	}
+	enrichedTOC, volCount, chapCount := EnrichTOC(toc, wordsBySpine, nil)
 
 	return &BookData{
 		Title:        fallbackTitle,
 		Author:       "未知作者",
 		Language:     "zh-CN",
 		WordCount:    CountWords(text),
-		TOC:          toc,
+		VolumeCount:  volCount,
+		ChapterCount: chapCount,
+		TOC:          enrichedTOC,
 		Chapters:     chapters,
 		CoverPalette: DefaultPalette(fallbackTitle),
 	}, nil

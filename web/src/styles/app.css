@@ -1913,10 +1913,10 @@ button.stat-card:active {
   box-shadow: none;
 }
 
-/* Always-present faint top center book title */
+/* Always-present faint top center book/volume title (clickable to toggle) */
 .ab-running-title {
   position: absolute;
-  top: 16px;
+  top: 14px;
   left: 50%;
   transform: translateX(-50%);
   max-width: 44vw;
@@ -1927,9 +1927,22 @@ button.stat-card:active {
   font-weight: 500;
   letter-spacing: 0.01em;
   opacity: 0.68;
-  pointer-events: none;
-  z-index: 8;
+  background: transparent;
+  border: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  pointer-events: auto;
+  cursor: pointer;
+  z-index: 25;
   user-select: none;
+  transition: opacity 150ms ease, background-color 150ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ab-running-title:hover {
+    opacity: 0.96;
+    background: rgba(128, 128, 128, 0.1);
+  }
 }
 
 /* Floating Liquid Glass Topbar */
@@ -2411,16 +2424,51 @@ button.stat-card:active {
 
 .ab-popover-toc-header {
   position: relative;
-  display: flex;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
   align-items: center;
-  justify-content: center;
+  padding-left: 10px;
+  padding-right: 10px;
 }
 
+.ab-toc-header-left {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 4px;
+}
+
+.ab-toc-header-right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.ab-toc-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: inherit;
+  opacity: 0.72;
+  background: rgba(128, 128, 128, 0.1);
+  cursor: pointer;
+  transition: opacity 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+
+.ab-toc-tool-btn.is-active {
+  opacity: 1;
+  color: var(--toc-accent);
+  background: rgba(var(--toc-accent-rgb), 0.16);
+}
+
+.ab-toc-icon-btn,
 .ab-toc-locate-btn {
-  position: absolute;
-  right: 11px;
-  top: 50%;
-  transform: translateY(-50%);
   width: 24px;
   height: 24px;
   border-radius: 50%;
@@ -2434,6 +2482,8 @@ button.stat-card:active {
 }
 
 @media (hover: hover) and (pointer: fine) {
+  .ab-toc-tool-btn:hover,
+  .ab-toc-icon-btn:hover,
   .ab-toc-locate-btn:hover {
     opacity: 1;
     background: rgba(var(--toc-accent-rgb), 0.12);
@@ -2441,10 +2491,12 @@ button.stat-card:active {
   }
 }
 
+.ab-toc-icon-btn:active,
 .ab-toc-locate-btn:active {
-  transform: translateY(-50%) scale(0.92);
+  transform: scale(0.92);
 }
 
+.ab-toc-icon-btn.is-active,
 .ab-toc-locate-btn.is-offscreen {
   opacity: 1;
   color: var(--toc-accent);
@@ -5443,6 +5495,1036 @@ button.stat-card:active {
 
   .edge-turn-btn {
     display: none;
+  }
+}
+
+/* ============================================================================
+ * Multi-Volume Book Detail & Reader Enhancements
+ * ========================================================================== */
+
+/* BookDetailView — TOC Search & Toolbar */
+.detail-toc-search {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  min-width: 176px;
+  padding: 0 26px 0 28px;
+  border-radius: 999px;
+  border: 1px solid var(--ui-border);
+  background: var(--ui-surface);
+  transition: border-color 140ms ease;
+}
+
+.detail-toc-search:focus-within {
+  border-color: var(--ui-accent);
+}
+
+.detail-toc-search-ico {
+  position: absolute;
+  left: 10px;
+  color: var(--ui-text-secondary);
+  pointer-events: none;
+}
+
+.detail-toc-search input {
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--ui-text);
+  font-size: 12.5px;
+  outline: none;
+}
+
+.detail-toc-search input::placeholder {
+  color: var(--ui-text-secondary);
+  opacity: 0.78;
+}
+
+.detail-toc-search-clear {
+  position: absolute;
+  right: 7px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ui-text-secondary);
+  cursor: pointer;
+}
+
+.detail-toc-tool-btn {
+  height: 32px;
+  padding: 0 10px;
+  font-size: 12.5px;
+  gap: 5px;
+}
+
+.detail-toc-tool-btn.is-active {
+  border-color: var(--ui-accent);
+  color: var(--ui-accent);
+  background: color-mix(in srgb, var(--ui-accent) 10%, transparent);
+}
+
+/* BookDetailView — Horizontal Volume Overview Strip */
+.detail-vol-strip {
+  margin: 0 0 18px;
+  padding: 14px 16px 12px;
+  border-radius: 14px;
+  border: 1px solid var(--ui-border);
+  background: var(--ui-surface);
+}
+
+.detail-vol-strip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+
+.detail-vol-strip-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ui-text);
+}
+
+.detail-vol-strip-meta {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--ui-text-secondary);
+}
+
+.detail-vol-cards {
+  display: flex;
+  gap: 10px;
+  overflow-x: auto;
+  padding: 2px 2px 8px;
+  scroll-snap-type: x proximity;
+  scrollbar-width: thin;
+}
+
+.detail-vol-card {
+  flex: 0 0 228px;
+  display: flex;
+  align-items: stretch;
+  gap: 10px;
+  padding: 10px;
+  border-radius: 11px;
+  border: 1px solid var(--ui-border);
+  background: var(--ui-bg);
+  text-align: left;
+  cursor: pointer;
+  scroll-snap-align: start;
+  transition: border-color 140ms ease, transform 140ms ease, background-color 140ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .detail-vol-card:hover {
+    border-color: color-mix(in srgb, var(--ui-accent) 55%, var(--ui-border));
+    transform: translateY(-1px);
+  }
+}
+
+.detail-vol-card.is-reading {
+  border-color: var(--ui-accent);
+  background: color-mix(in srgb, var(--ui-accent) 7%, var(--ui-surface));
+}
+
+.detail-vol-card.is-done {
+  opacity: 0.9;
+}
+
+.detail-vol-card-cover,
+.detail-vol-card-num {
+  width: 44px;
+  min-height: 60px;
+  border-radius: 7px;
+  overflow: hidden;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.detail-vol-card-cover {
+  background: var(--ui-surface);
+  border: 1px solid var(--ui-border);
+}
+
+.detail-vol-card-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.detail-vol-card-num {
+  font-family: "Songti SC", "STSong", Georgia, serif;
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  opacity: 0.92;
+}
+
+.detail-vol-card-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.detail-vol-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.detail-vol-card-short {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ui-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.detail-vol-card-status {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ui-text-secondary) 12%, transparent);
+  color: var(--ui-text-secondary);
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.detail-vol-card-status.is-reading {
+  background: color-mix(in srgb, var(--ui-accent) 16%, transparent);
+  color: var(--ui-accent);
+}
+
+.detail-vol-card-status.is-done {
+  background: color-mix(in srgb, #2e7d32 14%, transparent);
+  color: #2e7d32;
+}
+
+[data-ui-theme="dark"] .detail-vol-card-status.is-done {
+  background: rgba(102, 187, 106, 0.16);
+  color: #81c784;
+}
+
+.detail-vol-card-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ui-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.detail-vol-card-meta {
+  font-size: 11.5px;
+  color: var(--ui-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.detail-vol-card-bar {
+  height: 3px;
+  border-radius: 999px;
+  background: var(--ui-border);
+  overflow: hidden;
+  margin-top: 2px;
+}
+
+.detail-vol-card-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--ui-accent);
+  transition: width 200ms ease;
+}
+
+/* BookDetailView — Collapsible Volume Tree */
+.detail-toc-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.detail-vol-group {
+  border: 1px solid var(--ui-border);
+  border-radius: 12px;
+  background: var(--ui-surface);
+  overflow: hidden;
+  transition: border-color 180ms ease, box-shadow 180ms ease;
+}
+
+.detail-vol-group.depth-1,
+.detail-vol-group.depth-2 {
+  border-radius: 9px;
+  margin: 4px 10px;
+  background: var(--ui-bg);
+}
+
+.detail-vol-group.is-reading {
+  border-color: color-mix(in srgb, var(--ui-accent) 55%, var(--ui-border));
+}
+
+.detail-vol-group.is-pulsing {
+  border-color: var(--ui-accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ui-accent) 18%, transparent);
+}
+
+.detail-vol-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 14px;
+  background: transparent;
+  transition: background-color 140ms ease;
+}
+
+.detail-vol-header.is-expanded {
+  border-bottom: 1px solid var(--ui-border);
+  background: color-mix(in srgb, var(--ui-accent) 4%, transparent);
+}
+
+.detail-vol-header.is-active-self {
+  background: color-mix(in srgb, var(--ui-accent) 10%, transparent);
+}
+
+.detail-vol-toggle {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+  color: var(--ui-text);
+}
+
+.detail-vol-chevron {
+  flex-shrink: 0;
+  color: var(--ui-text-secondary);
+  transition: transform 160ms ease;
+}
+
+.detail-vol-chevron.open {
+  transform: rotate(90deg);
+  color: var(--ui-accent);
+}
+
+.detail-vol-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ui-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.detail-vol-state {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+
+.detail-vol-state.is-reading {
+  background: color-mix(in srgb, var(--ui-accent) 14%, transparent);
+  color: var(--ui-accent);
+}
+
+.detail-vol-state.is-done {
+  background: color-mix(in srgb, #2e7d32 14%, transparent);
+  color: #2e7d32;
+}
+
+[data-ui-theme="dark"] .detail-vol-state.is-done {
+  background: rgba(102, 187, 106, 0.16);
+  color: #81c784;
+}
+
+.detail-vol-header-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.detail-vol-stats {
+  font-size: 12px;
+  color: var(--ui-text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.detail-vol-opener-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--ui-border);
+  background: var(--ui-bg);
+  color: var(--ui-text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 140ms ease, color 140ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .detail-vol-opener-btn:hover {
+    border-color: var(--ui-accent);
+    color: var(--ui-accent);
+  }
+}
+
+.detail-vol-children {
+  padding: 4px 0;
+}
+
+.detail-vol-subpager {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 14px 10px;
+  border-bottom: 1px dashed var(--ui-border);
+  background: color-mix(in srgb, var(--ui-bg) 55%, transparent);
+}
+
+.detail-vol-subpill {
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--ui-border);
+  background: var(--ui-surface);
+  color: var(--ui-text-secondary);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: all 140ms ease;
+}
+
+.detail-vol-subpill.has-current {
+  border-color: color-mix(in srgb, var(--ui-accent) 45%, var(--ui-border));
+}
+
+.detail-vol-subpill.active {
+  background: var(--ui-accent);
+  border-color: var(--ui-accent);
+  color: #fff;
+  font-weight: 600;
+}
+
+.detail-toc-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.detail-toc-vol-tag {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--ui-accent) 11%, transparent);
+  color: var(--ui-accent);
+}
+
+.detail-toc-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.detail-toc-words {
+  font-size: 11.5px;
+  color: var(--ui-text-secondary);
+  opacity: 0.78;
+  font-variant-numeric: tabular-nums;
+}
+
+.detail-toc-quickjump {
+  background: color-mix(in srgb, var(--ui-accent) 8%, var(--ui-surface));
+  border-bottom: 1px solid color-mix(in srgb, var(--ui-accent) 24%, var(--ui-border));
+}
+
+/* ReaderView — Footer Scope Toggle, Volume Ticks & Clickable Metric */
+.ab-scrubber-scope-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 20px;
+  padding: 0 8px;
+  margin-left: 6px;
+  border-radius: 999px;
+  border: 0.5px solid rgba(128, 128, 128, 0.28);
+  background: rgba(128, 128, 128, 0.1);
+  color: var(--ab-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.ab-scrubber-scope-btn.is-volume {
+  color: var(--ab-fg);
+  border-color: rgba(47, 93, 80, 0.4);
+  background: rgba(47, 93, 80, 0.14);
+}
+
+.ab-reader-shell.theme-dark .ab-scrubber-scope-btn.is-volume {
+  border-color: rgba(104, 184, 164, 0.45);
+  background: rgba(104, 184, 164, 0.2);
+}
+
+.ab-footer-metric-btn {
+  color: inherit;
+  font-size: inherit;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ab-footer-metric-btn:hover {
+    background: rgba(128, 128, 128, 0.12);
+    color: var(--ab-fg);
+  }
+}
+
+.ab-scrubber-ticks {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 6px;
+  transform: translateY(-50%);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.ab-scrubber-vol-tick {
+  position: absolute;
+  top: 0;
+  width: 1.5px;
+  height: 6px;
+  border-radius: 1px;
+  background: rgba(128, 128, 128, 0.36);
+  transform: translateX(-50%);
+}
+
+/* ReaderView — Cross-Volume Milestone Pill & End-of-Book Next-Series Card */
+.ab-vol-milestone {
+  position: absolute;
+  top: 52px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 26;
+  max-width: min(82vw, 380px);
+  padding: 6px 14px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #1f2421;
+  background: rgba(255, 255, 255, 0.88);
+  border: 0.5px solid rgba(0, 0, 0, 0.1);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.1);
+  pointer-events: none;
+  animation: abVolFadeIn 220ms ease;
+}
+
+.ab-reader-shell.theme-dark .ab-vol-milestone {
+  color: #eef1ef;
+  background: rgba(36, 38, 40, 0.88);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+@keyframes abVolFadeIn {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -6px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
+.ab-next-book-card {
+  position: absolute;
+  left: 50%;
+  bottom: 58px;
+  transform: translateX(-50%);
+  z-index: 25;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  max-width: min(92vw, 440px);
+  padding: 10px 14px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.92);
+  color: #1d1d1f;
+  border: 0.5px solid rgba(0, 0, 0, 0.12);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.14);
+}
+
+.ab-reader-shell.theme-dark .ab-next-book-card {
+  background: rgba(34, 36, 38, 0.92);
+  color: #f3f4f6;
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+.ab-next-book-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ab-next-book-kicker {
+  font-size: 10.5px;
+  font-weight: 600;
+  opacity: 0.65;
+}
+
+.ab-next-book-title {
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ab-next-book-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.ab-next-book-go {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  background: #2f5d50;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ab-next-book-close {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.65;
+  cursor: pointer;
+}
+
+/* ReaderView — Enhanced TOC Popover (Filter, Mobile Pills, Sticky Header, Tree & Overview) */
+.ab-toc-filter-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  margin: 8px 10px 4px;
+  padding: 0 26px 0 28px;
+  height: 30px;
+  border-radius: 9px;
+  background: rgba(0, 0, 0, 0.055);
+}
+
+.ab-reader-shell.theme-dark .ab-toc-filter-wrap {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.ab-toc-filter-wrap input {
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+}
+
+.ab-toc-vol-pills {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 6px 10px 4px;
+  scrollbar-width: none;
+}
+
+.ab-toc-vol-pills::-webkit-scrollbar {
+  display: none;
+}
+
+.ab-toc-vol-pill {
+  flex-shrink: 0;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  background: rgba(128, 128, 128, 0.12);
+  color: inherit;
+  cursor: pointer;
+}
+
+.ab-toc-vol-pill.is-current {
+  background: rgba(var(--toc-accent-rgb), 0.18);
+  color: var(--toc-accent);
+  font-weight: 600;
+}
+
+.ab-toc-sticky-vol {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 12px;
+  font-size: 11.5px;
+  font-weight: 600;
+  text-align: left;
+  color: var(--toc-accent);
+  background: rgba(var(--toc-accent-rgb), 0.08);
+  border-bottom: 0.5px solid rgba(var(--toc-accent-rgb), 0.2);
+  cursor: pointer;
+}
+
+.ab-toc-sticky-title {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ab-toc-sticky-count {
+  font-size: 10.5px;
+  opacity: 0.78;
+  font-variant-numeric: tabular-nums;
+}
+
+.ab-toc-chevron {
+  flex-shrink: 0;
+  opacity: 0.6;
+  transition: transform 140ms ease;
+}
+
+.ab-toc-chevron.open {
+  transform: rotate(90deg);
+  opacity: 0.95;
+}
+
+.ab-toc-vol-row {
+  font-weight: 600;
+}
+
+.ab-toc-vol-row.is-reading-vol {
+  color: var(--toc-active-fg);
+}
+
+.ab-toc-vol-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.ab-toc-vol-pct {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--toc-accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.ab-toc-vol-done {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: rgba(var(--toc-accent-rgb), 0.16);
+  color: var(--toc-accent);
+}
+
+.ab-toc-opener-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  color: inherit;
+  opacity: 0.58;
+  cursor: pointer;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ab-toc-opener-btn:hover {
+    opacity: 1;
+    background: rgba(var(--toc-accent-rgb), 0.14);
+    color: var(--toc-accent);
+  }
+}
+
+.ab-toc-quickjump-row {
+  background: rgba(var(--toc-accent-rgb), 0.08);
+}
+
+.ab-toc-quickjump-tag,
+.ab-toc-vol-badge {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(var(--toc-accent-rgb), 0.15);
+  color: var(--toc-accent);
+  margin-right: 4px;
+}
+
+/* ReaderView — TOC Volume Overview Mode */
+.ab-vol-overview-list {
+  display: flex;
+  flex-direction: column;
+  padding: 4px 8px 8px;
+  gap: 5px;
+}
+
+.ab-vol-overview-row {
+  width: 100%;
+  text-align: left;
+  padding: 9px 10px;
+  border-radius: 9px;
+  background: rgba(128, 128, 128, 0.06);
+  cursor: pointer;
+  transition: background-color 140ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ab-vol-overview-row:hover {
+    background: rgba(var(--toc-accent-rgb), 0.1);
+  }
+}
+
+.ab-vol-overview-row.active {
+  background: var(--toc-active-bg);
+}
+
+.ab-vol-overview-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+}
+
+.ab-vol-overview-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ab-vol-overview-state {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-weight: 600;
+  opacity: 0.7;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ab-vol-overview-state.is-reading,
+.ab-vol-overview-state.is-done {
+  opacity: 1;
+  color: var(--toc-accent);
+}
+
+.ab-vol-overview-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  opacity: 0.7;
+}
+
+.ab-vol-overview-bar {
+  flex: 1;
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(128, 128, 128, 0.2);
+  overflow: hidden;
+}
+
+.ab-vol-overview-bar > div {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--toc-accent);
+}
+
+/* ReaderView — Scoped Bookmarks/Notes Header & Search Scope Bar */
+.ab-popover-scoped-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-left: 14px;
+  padding-right: 12px;
+}
+
+.ab-mini-seg {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 7px;
+  background: rgba(128, 128, 128, 0.14);
+}
+
+.ab-mini-seg button {
+  padding: 2px 8px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  color: inherit;
+  opacity: 0.72;
+  cursor: pointer;
+}
+
+.ab-mini-seg button.active {
+  opacity: 1;
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.85);
+  color: #1d1d1f;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.ab-reader-shell.theme-dark .ab-mini-seg button.active {
+  background: rgba(255, 255, 255, 0.18);
+  color: #fff;
+}
+
+.ab-search-scope-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 10px 8px;
+  flex-wrap: wrap;
+}
+
+.ab-search-scope-pill,
+.ab-search-vol-select {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 0.5px solid rgba(128, 128, 128, 0.24);
+  background: rgba(128, 128, 128, 0.08);
+  color: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.ab-search-scope-pill.active,
+.ab-search-vol-select.active {
+  border-color: rgba(47, 93, 80, 0.45);
+  background: rgba(47, 93, 80, 0.16);
+  color: #1d4036;
+  font-weight: 600;
+}
+
+.ab-reader-shell.theme-dark .ab-search-scope-pill.active,
+.ab-reader-shell.theme-dark .ab-search-vol-select.active {
+  border-color: rgba(104, 184, 164, 0.5);
+  background: rgba(104, 184, 164, 0.2);
+  color: #aaf0de;
+}
+
+.ab-search-vol-select {
+  max-width: 110px;
+  text-overflow: ellipsis;
+}
+
+.ab-search-vol-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 12px 3px;
+  font-size: 11px;
+  font-weight: 600;
+  opacity: 0.65;
+  border-top: 0.5px solid rgba(128, 128, 128, 0.16);
+}
+
+.ab-search-group:first-child .ab-search-vol-header {
+  border-top: none;
+}
+
+/* Mobile Responsive Adjustments for Multi-Volume UI */
+@media (max-width: 767px) {
+  .detail-toc-search {
+    width: 100%;
+    min-width: 0;
+  }
+  .detail-vol-strip {
+    padding: 12px;
+  }
+  .detail-vol-card {
+    flex: 0 0 202px;
+  }
+  .detail-vol-header {
+    padding: 10px 11px;
+  }
+  .detail-vol-stats {
+    display: none;
+  }
+  .ab-running-title {
+    max-width: 58vw;
+  }
+  .ab-next-book-card {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    bottom: 64px;
   }
 }
 

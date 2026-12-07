@@ -153,7 +153,7 @@ export function flattenFoliateToc(foliateBook: any): TocItem[] {
   const walk = (items: any[], depth = 0) => {
     for (const item of items) {
       if (!item) continue;
-      let idx = flat.length;
+      let idx = -1;
       if (item.href && typeof foliateBook?.resolveHref === 'function') {
         try {
           const nav = foliateBook.resolveHref(item.href);
@@ -180,6 +180,22 @@ export function flattenFoliateToc(foliateBook: any): TocItem[] {
   if (Array.isArray(foliateBook?.toc) && foliateBook.toc.length > 0) {
     walk(foliateBook.toc, 0);
   }
+  // Backfill parent/spanless TOC items that lack href by inheriting their first descendant's index
+  for (let i = flat.length - 1; i >= 0; i--) {
+    if (flat[i].index >= 0) continue;
+    let found = -1;
+    const d = flat[i].depth ?? 0;
+    for (let j = i + 1; j < flat.length && (flat[j].depth ?? 0) > d; j++) {
+      if (flat[j].index >= 0) {
+        found = flat[j].index;
+        break;
+      }
+    }
+    if (found < 0 && i + 1 < flat.length && flat[i + 1].index >= 0) {
+      found = flat[i + 1].index;
+    }
+    flat[i].index = found >= 0 ? found : 0;
+  }
   if (flat.length === 0) {
     const secLen = foliateBook?.sections?.length ?? 0;
     for (let i = 0; i < secLen; i++) {
@@ -189,20 +205,65 @@ export function flattenFoliateToc(foliateBook: any): TocItem[] {
   return flat;
 }
 
+export function mergeTocEnrichment(liveToc: TocItem[], serverToc?: TocItem[]): TocItem[] {
+  if (!serverToc || serverToc.length === 0) return liveToc;
+  if (liveToc.length === 0) return serverToc;
+
+  // If flat liveToc has no hierarchy but serverToc has enriched hierarchy (e.g. flat-volume detection), prefer serverToc
+  const liveHasDepth = liveToc.some((t) => (t.depth ?? 0) > 0);
+  const serverHasDepth = serverToc.some((t) => (t.depth ?? 0) > 0);
+  if (!liveHasDepth && serverHasDepth && serverToc.length === liveToc.length) {
+    return serverToc.map((st, i) => ({
+      ...st,
+      href: liveToc[i]?.href ?? st.href,
+      index: liveToc[i]?.index ?? st.index,
+    }));
+  }
+
+  // Merge derived metadata (kind, wordCount, chapterCount, coverEntry) by position or (index, title)
+  const byKey = new Map<string, TocItem>();
+  for (const st of serverToc) {
+    const key = `${st.index}|${st.title.trim()}`;
+    if (!byKey.has(key)) byKey.set(key, st);
+  }
+  return liveToc.map((lt, i) => {
+    const direct =
+      serverToc[i] && serverToc[i].index === lt.index && serverToc[i].title.trim() === lt.title.trim()
+        ? serverToc[i]
+        : byKey.get(`${lt.index}|${lt.title.trim()}`);
+    if (!direct) return lt;
+    return {
+      ...lt,
+      kind: lt.kind ?? direct.kind,
+      wordCount: lt.wordCount ?? direct.wordCount,
+      chapterCount: lt.chapterCount ?? direct.chapterCount,
+      coverEntry: lt.coverEntry ?? direct.coverEntry,
+    };
+  });
+}
+
 export function cacheBookToc(book: Pick<Book, 'id' | 'sha256' | 'epubUrl'>, toc: TocItem[]): void {
   if (toc.length > 0) {
     resolvedTocCache.set(tocCacheKey(book), toc);
   }
 }
 
+export function invalidateBookTocCache(book: Pick<Book, 'id' | 'sha256' | 'epubUrl'>): void {
+  resolvedTocCache.delete(tocCacheKey(book));
+}
+
 export function getCachedBookToc(book: Book): TocItem[] | null {
-  if (book.chapters.length > 0) {
-    return book.chapters.map((ch) => ({ index: ch.index, title: ch.title, depth: 0 }));
-  }
   if (book.toc && book.toc.length > 0) {
     return book.toc;
   }
-  return resolvedTocCache.get(tocCacheKey(book)) ?? null;
+  const cached = resolvedTocCache.get(tocCacheKey(book));
+  if (cached && cached.length > 0) {
+    return cached;
+  }
+  if (book.chapters.length > 0) {
+    return book.chapters.map((ch) => ({ index: ch.index, title: ch.title, depth: 0 }));
+  }
+  return null;
 }
 
 const pendingTocControllers = new Map<string, AbortController>();

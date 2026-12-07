@@ -3,6 +3,7 @@ import { BookOpen, Clock, Flame } from 'lucide-react';
 import { Book, DailyStat } from '../types';
 import { BookCover } from '../components/BookCover';
 import { formatDuration } from '../utils/format';
+import { formatPrecisePercent } from '../utils/tocTree';
 
 interface HomeViewProps {
   books: Book[];
@@ -103,6 +104,19 @@ export const HomeView: React.FC<HomeViewProps> = ({
               book.chapters[book.currentChapterIndex]?.title ||
               book.toc?.find((t) => t.index === book.currentChapterIndex)?.title ||
               '准备阅读';
+            const chapterLine =
+              book.currentVolumeTitle && book.currentVolumeTitle !== chapter
+                ? `${book.currentVolumeTitle} · ${chapter}`
+                : chapter;
+            const pctLabel = formatPrecisePercent(
+              book.progressExact,
+              book.progressPercent,
+              book.wordCount
+            );
+            const barWidth =
+              book.progressExact != null && book.progressExact > 0
+                ? Math.min(100, book.progressExact)
+                : book.progressPercent;
             return (
               <div key={book.id} className="continue-card">
                 <button
@@ -120,15 +134,18 @@ export const HomeView: React.FC<HomeViewProps> = ({
                       <div className="continue-title">{book.title}</div>
                       <div className="continue-author">{book.author}</div>
                     </button>
-                    <div className="continue-chapter">{chapter}</div>
+                    <div className="continue-chapter" title={chapterLine}>{chapterLine}</div>
                   </div>
                   <div>
                     <div className="progress-track" style={{ marginBottom: 8 }}>
-                      <div className="progress-fill" style={{ width: `${book.progressPercent}%` }} />
+                      <div className="progress-fill" style={{ width: `${barWidth}%` }} />
                     </div>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12 }}>
                       <span style={{ color: 'var(--ui-text-secondary)' }}>
-                        已读 {book.progressPercent}% · {formatDuration(book.readingSeconds)}
+                        已读 {pctLabel}
+                        {book.currentVolumeTitle && book.currentVolumePercent != null
+                          ? ` · 本卷 ${book.currentVolumePercent}%`
+                          : ` · ${formatDuration(book.readingSeconds)}`}
                       </span>
                       <button
                         style={{ color: 'var(--ui-accent)', fontWeight: 600 }}

@@ -218,6 +218,8 @@ func (s *Store) initSchema() error {
 			cover_palette TEXT NOT NULL DEFAULT '["#3D5A58","#A3B18A","#FAF9F6"]',
 			page_count INTEGER NOT NULL DEFAULT 0,
 			word_count INTEGER NOT NULL DEFAULT 0,
+			volume_count INTEGER NOT NULL DEFAULT 0,
+			chapter_count INTEGER NOT NULL DEFAULT 0,
 			toc_json TEXT NOT NULL DEFAULT '[]',
 			index_status TEXT NOT NULL DEFAULT 'ready',
 			index_error TEXT,
@@ -335,9 +337,15 @@ func (s *Store) initSchema() error {
 			return fmt.Errorf("init schema: %w", err)
 		}
 	}
-	// Additive migrations for existing catalogs created before hidden mode.
+	// Additive migrations for existing catalogs created before hidden mode and volume metadata.
 	if err := s.ensureColumn("books", "hidden", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return fmt.Errorf("migrate books.hidden: %w", err)
+	}
+	if err := s.ensureColumn("books", "volume_count", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("migrate books.volume_count: %w", err)
+	}
+	if err := s.ensureColumn("books", "chapter_count", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("migrate books.chapter_count: %w", err)
 	}
 	if err := s.ensureColumn("uploads", "scope", "TEXT NOT NULL DEFAULT 'normal'"); err != nil {
 		return fmt.Errorf("migrate uploads.scope: %w", err)
@@ -645,7 +653,8 @@ func (s *Store) listBooksInternal(ctx context.Context, includeAll bool, scope st
 			b.id, b.sha256, b.format, b.original_filename, b.file_size,
 			b.title, b.author, b.series, b.series_index, b.publisher, b.published_date,
 			b.language, b.description, b.shelf_status, b.hidden, b.cover_source, b.cover_path,
-			b.cover_palette, b.page_count, b.word_count, COALESCE(json_array_length(b.toc_json), 0), b.index_status,
+			b.cover_palette, b.page_count, b.word_count, b.volume_count, b.chapter_count,
+			COALESCE(json_array_length(b.toc_json), 0), b.index_status,
 			b.trashed_at, b.created_at, b.updated_at,
 			COALESCE(rp.locator, ''), COALESCE(rp.chapter_index, 0), COALESCE(rp.chapter_title, ''),
 			COALESCE(rp.percent, 0), COALESCE(rp.updated_at, '')
@@ -661,16 +670,58 @@ func (s *Store) listBooksInternal(ctx context.Context, includeAll bool, scope st
 	defer rows.Close()
 
 	books := make([]Book, 0)
+	activeVolBookIdx := map[string]int{}
 	for rows.Next() {
 		bk, err := s.scanBookRow(rows, tagMap, secMap, false)
 		if err != nil {
 			return nil, err
 		}
 		if includeAll || bk.TrashedAt == "" {
+			if bk.ProgressPercent > 0 && (bk.VolumeCount >= 2 || bk.TOCCount > 0) {
+				activeVolBookIdx[bk.ID] = len(books)
+			}
 			books = append(books, bk)
 		}
 	}
-	return books, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// Populate current volume title & within-volume progress for actively read books
+	if len(activeVolBookIdx) > 0 {
+		vRows, err := s.rdb.QueryContext(ctx, `
+			SELECT b.id, b.toc_json
+			FROM books b
+			JOIN reading_progress rp ON rp.book_id = b.id
+			WHERE b.hidden = ? AND rp.percent > 0 AND b.toc_json <> '[]'
+		`, hiddenFlag)
+		if err == nil {
+			for vRows.Next() {
+				var bid, tocJSON string
+				if err := vRows.Scan(&bid, &tocJSON); err != nil {
+					continue
+				}
+				idx, ok := activeVolBookIdx[bid]
+				if !ok || tocJSON == "" || tocJSON == "[]" {
+					continue
+				}
+				var toc []ingest.TocItem
+				if err := json.Unmarshal([]byte(tocJSON), &toc); err != nil || len(toc) == 0 {
+					continue
+				}
+				if books[idx].VolumeCount == 0 && books[idx].ChapterCount == 0 {
+					vc, cc := ingest.SummarizeTOC(toc)
+					books[idx].VolumeCount = vc
+					books[idx].ChapterCount = cc
+				}
+				volTitle, volPct := ingest.ResolveCurrentVolume(toc, books[idx].CurrentChapterIndex)
+				books[idx].CurrentVolumeTitle = volTitle
+				books[idx].CurrentVolumePercent = volPct
+			}
+			vRows.Close()
+		}
+	}
+	return books, nil
 }
 
 type rowScanner interface {
@@ -679,23 +730,23 @@ type rowScanner interface {
 
 func (s *Store) scanBookRow(sc rowScanner, tagMap map[string][]string, secMap map[string]int, includeTOC bool) (Book, error) {
 	var (
-		b           Book
-		hiddenInt   int
-		series      sql.NullString
-		seriesIdx   sql.NullFloat64
-		publisher   sql.NullString
-		pubDate     sql.NullString
-		lang        sql.NullString
-		coverPath   sql.NullString
-		paletteJSON string
-		tocJSON     string
-		tocCount    int
-		trashedAt   sql.NullString
-		rpLocator   string
-		rpChapIdx   int
-		rpChapTitle string
-		rpPercent   float64
-		rpUpdatedAt string
+		b            Book
+		hiddenInt    int
+		series       sql.NullString
+		seriesIdx    sql.NullFloat64
+		publisher    sql.NullString
+		pubDate      sql.NullString
+		lang         sql.NullString
+		coverPath    sql.NullString
+		paletteJSON  string
+		tocJSON      string
+		tocCount     int
+		trashedAt    sql.NullString
+		rpLocator    string
+		rpChapIdx    int
+		rpChapTitle  string
+		rpPercent    float64
+		rpUpdatedAt  string
 	)
 	var tocDest any = &tocCount
 	if includeTOC {
@@ -705,7 +756,8 @@ func (s *Store) scanBookRow(sc rowScanner, tagMap map[string][]string, secMap ma
 		&b.ID, &b.SHA256, &b.Format, &b.OriginalFilename, &b.FileSizeBytes,
 		&b.Title, &b.Author, &series, &seriesIdx, &publisher, &pubDate,
 		&lang, &b.Description, &b.ShelfStatus, &hiddenInt, &b.CoverSource, &coverPath,
-		&paletteJSON, &b.PageCount, &b.WordCount, tocDest, &b.IndexStatus,
+		&paletteJSON, &b.PageCount, &b.WordCount, &b.VolumeCount, &b.ChapterCount,
+		tocDest, &b.IndexStatus,
 		&trashedAt, &b.AddedAt, &b.UpdatedAt,
 		&rpLocator, &rpChapIdx, &rpChapTitle, &rpPercent, &rpUpdatedAt,
 	)
@@ -750,12 +802,32 @@ func (s *Store) scanBookRow(sc rowScanner, tagMap map[string][]string, secMap ma
 	if err := json.Unmarshal([]byte(paletteJSON), &b.CoverPalette); err != nil || b.CoverPalette[0] == "" {
 		b.CoverPalette = ingest.DefaultPalette(b.Title + "|" + b.Author)
 	}
+	b.ProgressPercent = int(math.Round(rpPercent))
+	if rpPercent > 0 {
+		b.ProgressExact = math.Round(rpPercent*10) / 10
+	}
+	b.CurrentChapterIndex = rpChapIdx
+	b.CurrentChapterTitle = rpChapTitle
+	b.LastCfi = rpLocator
+	b.LastReadAt = rpUpdatedAt
+	b.ReadingSeconds = secMap[b.ID]
+	b.Chapters = []Chapter{}
 	if includeTOC {
 		if tocJSON != "" && tocJSON != "[]" {
 			var toc []ingest.TocItem
 			if err := json.Unmarshal([]byte(tocJSON), &toc); err == nil {
 				b.TOCCount = len(toc)
 				b.TOC = toc
+				if b.VolumeCount == 0 && b.ChapterCount == 0 {
+					vc, cc := ingest.SummarizeTOC(toc)
+					b.VolumeCount = vc
+					b.ChapterCount = cc
+				}
+				if rpPercent > 0 {
+					volTitle, volPct := ingest.ResolveCurrentVolume(toc, rpChapIdx)
+					b.CurrentVolumeTitle = volTitle
+					b.CurrentVolumePercent = volPct
+				}
 			}
 		}
 	} else {
@@ -766,13 +838,6 @@ func (s *Store) scanBookRow(sc rowScanner, tagMap map[string][]string, secMap ma
 	} else {
 		b.Tags = []string{}
 	}
-	b.ProgressPercent = int(math.Round(rpPercent))
-	b.CurrentChapterIndex = rpChapIdx
-	b.CurrentChapterTitle = rpChapTitle
-	b.LastCfi = rpLocator
-	b.LastReadAt = rpUpdatedAt
-	b.ReadingSeconds = secMap[b.ID]
-	b.Chapters = []Chapter{}
 	return b, nil
 }
 
@@ -823,7 +888,8 @@ func (s *Store) getBookWith(ctx context.Context, q sqlQueryer, id, scope string,
 			b.id, b.sha256, b.format, b.original_filename, b.file_size,
 			b.title, b.author, b.series, b.series_index, b.publisher, b.published_date,
 			b.language, b.description, b.shelf_status, b.hidden, b.cover_source, b.cover_path,
-			b.cover_palette, b.page_count, b.word_count, ` + tocExpr + `, b.index_status,
+			b.cover_palette, b.page_count, b.word_count, b.volume_count, b.chapter_count,
+			` + tocExpr + `, b.index_status,
 			b.trashed_at, b.created_at, b.updated_at,
 			COALESCE(rp.locator, ''), COALESCE(rp.chapter_index, 0), COALESCE(rp.chapter_title, ''),
 			COALESCE(rp.percent, 0), COALESCE(rp.updated_at, '')
@@ -842,6 +908,18 @@ func (s *Store) getBookWith(ctx context.Context, q sqlQueryer, id, scope string,
 	}
 	if err != nil {
 		return nil, err
+	}
+	if !includeTOC && bk.ProgressPercent > 0 && (bk.VolumeCount >= 2 || bk.TOCCount > 0) {
+		var tocJSON string
+		if err := q.QueryRowContext(ctx, `SELECT toc_json FROM books WHERE id = ?`, id).Scan(&tocJSON); err == nil && tocJSON != "" && tocJSON != "[]" {
+			var toc []ingest.TocItem
+			if err := json.Unmarshal([]byte(tocJSON), &toc); err == nil && len(toc) > 0 {
+				if bk.VolumeCount == 0 && bk.ChapterCount == 0 {
+					bk.VolumeCount, bk.ChapterCount = ingest.SummarizeTOC(toc)
+				}
+				bk.CurrentVolumeTitle, bk.CurrentVolumePercent = ingest.ResolveCurrentVolume(toc, bk.CurrentChapterIndex)
+			}
+		}
 	}
 	return &bk, nil
 }
@@ -1020,6 +1098,62 @@ func (s *Store) ReplaceCover(ctx context.Context, id, scope string, rawImage []b
 		}
 	}
 	return s.GetBook(ctx, id)
+}
+
+// ReindexBookTOC re-parses the immutable original file to refresh derived TOC structure,
+// volume/chapter counts, per-volume word counts, and volume opener cover paths without
+// modifying originals, metadata edits, custom covers, progress, bookmarks, or highlights.
+func (s *Store) ReindexBookTOC(ctx context.Context, id, scope string) (*Book, error) {
+	var sha, format, origName string
+	query := `SELECT sha256, format, original_filename FROM books WHERE id = ?`
+	args := []any{id}
+	if scope != "" {
+		query += ` AND hidden = ?`
+		args = append(args, scopeHiddenFlag(scope))
+	}
+	err := s.rdb.QueryRowContext(ctx, query, args...).Scan(&sha, &format, &origName)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	origPath := s.OriginalPath(sha, format)
+	if _, err := os.Stat(origPath); err != nil {
+		return nil, fmt.Errorf("%w: original file missing", ErrNotFound)
+	}
+
+	parsed, err := ingest.ParseBook(origPath, format, origName)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+
+	tocJSON := "[]"
+	if len(parsed.TOC) > 0 {
+		if b, err := json.Marshal(parsed.TOC); err == nil {
+			tocJSON = string(b)
+		}
+	}
+
+	now := nowUTC()
+	if parsed.WordCount > 0 {
+		_, err = s.db.ExecContext(ctx, `
+			UPDATE books
+			SET toc_json = ?, volume_count = ?, chapter_count = ?, word_count = ?, updated_at = ?
+			WHERE id = ?`,
+			tocJSON, parsed.VolumeCount, parsed.ChapterCount, parsed.WordCount, now, id)
+	} else {
+		_, err = s.db.ExecContext(ctx, `
+			UPDATE books
+			SET toc_json = ?, volume_count = ?, chapter_count = ?, updated_at = ?
+			WHERE id = ?`,
+			tocJSON, parsed.VolumeCount, parsed.ChapterCount, now, id)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.getBookWith(ctx, s.db, id, "", true)
 }
 
 func (s *Store) TrashBook(ctx context.Context, id, scope string) (*Book, error) {
@@ -1472,6 +1606,11 @@ func (s *Store) DeleteHighlight(ctx context.Context, bookID, highlightID string)
 // Full-text search inside a book: FTS5 trigram for >= 3 runes when index_status='ready',
 // with transparent LIKE fallback on book_chapters for short queries (< 3 runes) or while indexing.
 func (s *Store) SearchBook(ctx context.Context, bookID, query string) ([]SearchMatch, error) {
+	return s.SearchBookScoped(ctx, bookID, query, nil, nil)
+}
+
+// SearchBookScoped searches inside a book optionally bounded to [fromChapter, toChapter].
+func (s *Store) SearchBookScoped(ctx context.Context, bookID, query string, fromChapter, toChapter *int) ([]SearchMatch, error) {
 	q := strings.TrimSpace(query)
 	if q == "" {
 		return []SearchMatch{}, nil
@@ -1483,17 +1622,29 @@ func (s *Store) SearchBook(ctx context.Context, bookID, query string) ([]SearchM
 		return nil, err
 	}
 
+	rangeConds := ""
+	rangeArgs := make([]any, 0, 2)
+	if fromChapter != nil {
+		rangeConds += " AND chapter_index >= ?"
+		rangeArgs = append(rangeArgs, *fromChapter)
+	}
+	if toChapter != nil {
+		rangeConds += " AND chapter_index <= ?"
+		rangeArgs = append(rangeArgs, *toChapter)
+	}
+
 	matches := make([]SearchMatch, 0)
 	if indexStatus == "ready" && utf8.RuneCountInString(q) >= 3 {
 		// Quote query for literal FTS5 phrase matching
 		escaped := `"` + strings.ReplaceAll(q, `"`, `""`) + `"`
+		ftsArgs := append([]any{bookID, escaped}, rangeArgs...)
 		rows, err := s.rdb.QueryContext(ctx, `
 			SELECT chapter_index, title, snippet(book_fts, 3, '', '', '…', 20)
 			FROM book_fts
-			WHERE book_id = ? AND book_fts MATCH ?
+			WHERE book_id = ? AND book_fts MATCH ?`+rangeConds+`
 			ORDER BY chapter_index ASC
 			LIMIT 80
-		`, bookID, escaped)
+		`, ftsArgs...)
 		if err == nil {
 			defer rows.Close()
 			for rows.Next() {
@@ -1508,13 +1659,14 @@ func (s *Store) SearchBook(ctx context.Context, bookID, query string) ([]SearchM
 
 	// Short query (< 3 runes) or FTS fallback: LIKE scan on book_chapters
 	likeArg := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
+	likeArgs := append([]any{bookID, likeArg, likeArg}, rangeArgs...)
 	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT chapter_index, title, content
 		FROM book_chapters
-		WHERE book_id = ? AND (content LIKE ? ESCAPE '\' OR title LIKE ? ESCAPE '\')
+		WHERE book_id = ? AND (content LIKE ? ESCAPE '\' OR title LIKE ? ESCAPE '\')`+rangeConds+`
 		ORDER BY chapter_index ASC
 		LIMIT 80
-	`, bookID, likeArg, likeArg)
+	`, likeArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -2055,13 +2207,13 @@ func (s *Store) CompleteUploadWithOptions(ctx context.Context, id string, opts C
 			id, sha256, format, original_filename, file_size,
 			title, author, series, series_index, publisher, published_date, language,
 			description, shelf_status, hidden, cover_source, cover_path, cover_palette,
-			page_count, word_count, toc_json, index_status, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unread', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			page_count, word_count, volume_count, chapter_count, toc_json, index_status, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unread', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		bookID, u.SHA256, u.Format, u.Filename, u.TotalSize,
 		parsed.Title, parsed.Author, seriesArg, seriesIdxArg, pubArg, dateArg, langArg,
 		parsed.Description, scopeHiddenFlag(u.Scope), coverSource, coverPathArg, string(palJSON),
-		parsed.PageCount, parsed.WordCount, tocJSON, indexStatus, now, now,
+		parsed.PageCount, parsed.WordCount, parsed.VolumeCount, parsed.ChapterCount, tocJSON, indexStatus, now, now,
 	); err != nil {
 		cleanupNewFiles()
 		return nil, false, err
@@ -2246,7 +2398,7 @@ func (s *Store) completeReplaceUpload(ctx context.Context, u Upload, partPath, r
 			title = ?, author = ?, series = ?, series_index = ?, publisher = ?,
 			published_date = ?, language = ?, description = ?,
 			cover_source = ?, cover_path = ?, cover_palette = ?,
-			page_count = ?, word_count = ?, toc_json = ?,
+			page_count = ?, word_count = ?, volume_count = ?, chapter_count = ?, toc_json = ?,
 			index_status = ?, index_error = NULL, updated_at = ?
 		WHERE id = ?
 	`,
@@ -2254,7 +2406,7 @@ func (s *Store) completeReplaceUpload(ctx context.Context, u Upload, partPath, r
 		parsed.Title, parsed.Author, seriesArg, seriesIdxArg, pubArg,
 		dateArg, langArg, parsed.Description,
 		newCoverSource, coverPathArg, newPalJSON,
-		parsed.PageCount, parsed.WordCount, tocJSON, indexStatus, now, replaceID,
+		parsed.PageCount, parsed.WordCount, parsed.VolumeCount, parsed.ChapterCount, tocJSON, indexStatus, now, replaceID,
 	); err != nil {
 		cleanupNewFiles()
 		return nil, false, err

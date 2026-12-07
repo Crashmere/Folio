@@ -20,10 +20,14 @@ import (
 )
 
 type TocItem struct {
-	Index int    `json:"index"`
-	Title string `json:"title"`
-	Href  string `json:"href,omitempty"`
-	Depth int    `json:"depth,omitempty"`
+	Index        int    `json:"index"`
+	Title        string `json:"title"`
+	Href         string `json:"href,omitempty"`
+	Depth        int    `json:"depth,omitempty"`
+	Kind         string `json:"kind,omitempty"`
+	WordCount    int    `json:"wordCount,omitempty"`
+	ChapterCount int    `json:"chapterCount,omitempty"`
+	CoverEntry   string `json:"coverEntry,omitempty"`
 }
 
 type ChapterData struct {
@@ -46,6 +50,8 @@ type BookData struct {
 	CoverPalette  [3]string
 	PageCount     int
 	WordCount     int
+	VolumeCount   int
+	ChapterCount  int
 	TOC           []TocItem
 	Chapters      []ChapterData
 }

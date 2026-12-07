@@ -39,6 +39,7 @@ import {
   patchBookApi,
   purgeBookApi,
   recordReadingSessionApi,
+  reindexBookTocApi,
   restoreBookApi,
   saveAnnualGoalApi,
   saveHighlightApi,
@@ -55,9 +56,9 @@ import { BookDetailView } from './views/BookDetailView';
 import { ReaderView } from './views/ReaderView';
 import { UploadQueue } from './components/UploadQueue';
 import { DEFAULT_LIBRARY_FILTERS, pageHref, readPage, type LibraryFilters, type Page } from './navigation';
-import { normalizeSeriesName } from './utils/series';
+import { getSeriesPeers, normalizeSeriesName } from './utils/series';
 import { countLibraryWorks } from './utils/libraryWorks';
-import { cancelBackgroundPrefetches } from './utils/foliateAdapter';
+import { cancelBackgroundPrefetches, invalidateBookTocCache } from './utils/foliateAdapter';
 import { useEscapeHandler } from './utils/useEscapeHandler';
 import { useLongPress } from './utils/useLongPress';
 
@@ -113,6 +114,11 @@ function mergeServerBook(existing: Book | undefined, serverBook: Book): Book {
     chapters: serverBook.chapters?.length ? serverBook.chapters : existing?.chapters ?? [],
     toc: serverBook.toc?.length ? serverBook.toc : existing?.toc,
     tocCount: serverBook.tocCount ?? serverBook.toc?.length ?? existing?.tocCount,
+    volumeCount: serverBook.volumeCount ?? existing?.volumeCount,
+    chapterCount: serverBook.chapterCount ?? existing?.chapterCount,
+    progressExact: serverBook.progressExact ?? existing?.progressExact,
+    currentVolumeTitle: serverBook.currentVolumeTitle ?? existing?.currentVolumeTitle,
+    currentVolumePercent: serverBook.currentVolumePercent ?? existing?.currentVolumePercent,
   };
 }
 
@@ -805,6 +811,30 @@ export const App: React.FC = () => {
       });
   };
 
+  const reindexBookToc = async (bookId: string): Promise<Book | null> => {
+    const scope = currentScopeRef.current;
+    const epoch = scopeEpochRef.current;
+    try {
+      const serverBook = await reindexBookTocApi(bookId, scope);
+      if (epoch !== scopeEpochRef.current) return null;
+      invalidateBookTocCache(serverBook);
+      setCatalog((prev) => ({
+        ...prev,
+        books: prev.books.map((b) => (b.id === serverBook.id ? mergeServerBook(b, serverBook) : b)),
+      }));
+      const vols = serverBook.volumeCount ?? 0;
+      const chs = serverBook.chapterCount ?? serverBook.tocCount ?? 0;
+      showToast(
+        vols > 0 ? `已刷新目录索引（${vols} 卷 · ${chs} 章）` : `已刷新目录索引（共 ${chs} 章）`
+      );
+      return serverBook;
+    } catch (err) {
+      if (epoch !== scopeEpochRef.current) return null;
+      showToast(err instanceof Error ? err.message : '刷新目录索引失败');
+      return null;
+    }
+  };
+
   const trashBook = (id: string) => {
     const scope = currentScopeRef.current;
     const epoch = scopeEpochRef.current;
@@ -1284,6 +1314,7 @@ export const App: React.FC = () => {
                 onOpenReader={(location) => openBookReader(detailBook.id, location)}
                 onUpdateBook={(id, patch) => updateBook(id, patch, '已保存更新')}
                 onUploadCover={uploadCover}
+                onReindexToc={reindexBookToc}
                 onTrashBook={trashBook}
               />
             ) : (
@@ -1399,17 +1430,27 @@ export const App: React.FC = () => {
       />
 
       {/* Fullscreen Reader Shell */}
-      {readerBook && (
+      {readerBook && (() => {
+        const seriesPeers = readerBook.series ? getSeriesPeers(books, readerBook.series) : [];
+        const peerIdx = seriesPeers.findIndex((b) => b.id === readerBook.id);
+        const nextSeriesBook = peerIdx >= 0 && peerIdx + 1 < seriesPeers.length ? seriesPeers[peerIdx + 1] : undefined;
+        return (
         <ReaderView
           key={readerBook.id}
           book={readerBook}
           initialLocation={reader?.location}
+          nextSeriesBook={nextSeriesBook}
+          onOpenNextBook={(nextId) => {
+            flushPendingProgress();
+            flushActiveSession(true);
+            openBookReader(nextId);
+          }}
           bookmarks={bookmarks.filter((bm) => bm.bookId === readerBook.id)}
           highlights={highlights.filter((hl) => hl.bookId === readerBook.id)}
           settings={readerSettings}
           onIframeKeyDown={handleSecretKeyDown}
           onUpdateSettings={(patch) => setReaderSettings((s) => ({ ...s, ...patch }))}
-          onUpdateProgress={(chIdx, pct, cfi, liveChapterTitle) => {
+          onUpdateProgress={(chIdx, pct, cfi, liveChapterTitle, extra) => {
             const chapterTitle =
               liveChapterTitle ||
               readerBook.chapters[chIdx]?.title ||
@@ -1417,6 +1458,7 @@ export const App: React.FC = () => {
               readerBook.currentChapterTitle ||
               '';
             const nowIso = new Date().toISOString();
+            const exactPct = extra?.progressExact ?? pct;
             setCatalog((prev) => ({
               ...prev,
               books: prev.books.map((b) =>
@@ -1426,6 +1468,9 @@ export const App: React.FC = () => {
                       currentChapterIndex: chIdx,
                       currentChapterTitle: chapterTitle || b.currentChapterTitle,
                       progressPercent: pct,
+                      progressExact: exactPct,
+                      ...(extra?.volumeTitle !== undefined ? { currentVolumeTitle: extra.volumeTitle } : {}),
+                      ...(extra?.volumePercent !== undefined ? { currentVolumePercent: extra.volumePercent } : {}),
                       ...(cfi !== undefined ? { lastCfi: cfi } : {}),
                       shelfStatus: pct >= 100 ? 'finished' : 'reading',
                       lastReadAt: nowIso,
@@ -1437,7 +1482,7 @@ export const App: React.FC = () => {
               bookId: readerBook.id,
               chapterIndex: chIdx,
               chapterTitle,
-              percent: pct,
+              percent: exactPct,
               cfi,
             };
             if (progressTimerRef.current) window.clearTimeout(progressTimerRef.current);
@@ -1533,7 +1578,8 @@ export const App: React.FC = () => {
             setReader(null);
           }}
         />
-      )}
+        );
+      })()}
 
       {/* Subtle Toast Notification */}
       {toastMsg && (

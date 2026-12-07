@@ -198,18 +198,33 @@ func parseEPUB(filePath string) (*BookData, error) {
 			}
 		}
 	}
-	out.TOC = toc
+	backfillMissingTOCIndices(toc)
 
-	// Build best title lookup by spine index from TOC
+	// Build best title lookup by spine index from TOC, preferring leaf chapter titles over volume wrappers
 	titleBySpine := map[int]string{}
+	for i, item := range toc {
+		if item.Title == "" || item.Index < 0 {
+			continue
+		}
+		isParent := i+1 < len(toc) && toc[i+1].Depth > item.Depth
+		if !isParent {
+			if _, exists := titleBySpine[item.Index]; !exists {
+				titleBySpine[item.Index] = item.Title
+			}
+		}
+	}
 	for _, item := range toc {
-		if _, exists := titleBySpine[item.Index]; !exists && item.Title != "" {
+		if item.Title == "" || item.Index < 0 {
+			continue
+		}
+		if _, exists := titleBySpine[item.Index]; !exists {
 			titleBySpine[item.Index] = item.Title
 		}
 	}
 
 	// 5. Extract chapter text & word count across spine
 	totalWords := 0
+	wordsBySpine := make(map[int]int, len(spinePaths))
 	chapters := make([]ChapterData, 0, len(spinePaths))
 	for i, spPath := range spinePaths {
 		docBytes, err := readZipFile(spPath, 8<<20)
@@ -220,7 +235,9 @@ func parseEPUB(filePath string) (*BookData, error) {
 		if plainText == "" {
 			continue
 		}
-		totalWords += CountWords(plainText)
+		wc := CountWords(plainText)
+		wordsBySpine[i] = wc
+		totalWords += wc
 		chTitle := titleBySpine[i]
 		if chTitle == "" {
 			chTitle = docTitle
@@ -236,13 +253,54 @@ func parseEPUB(filePath string) (*BookData, error) {
 	}
 	out.Chapters = chapters
 	out.WordCount = totalWords
-	if len(out.TOC) == 0 && len(chapters) > 0 {
+	if len(toc) == 0 && len(chapters) > 0 {
 		fallbackTOC := make([]TocItem, 0, len(chapters))
 		for _, ch := range chapters {
 			fallbackTOC = append(fallbackTOC, TocItem{Index: ch.Index, Title: ch.Title, Depth: 0})
 		}
-		out.TOC = fallbackTOC
+		toc = fallbackTOC
 	}
+
+	// Resolve canonical archive entry path for volume opener poster/cover images
+	findZipEntryCanon := func(target string) string {
+		clean := strings.TrimPrefix(path.Clean("/"+strings.ReplaceAll(target, "\\", "/")), "/")
+		if f := files[clean]; f != nil {
+			return strings.TrimPrefix(path.Clean("/"+strings.ReplaceAll(f.Name, "\\", "/")), "/")
+		}
+		if unesc, err := url.PathUnescape(clean); err == nil {
+			if f := files[unesc]; f != nil {
+				return strings.TrimPrefix(path.Clean("/"+strings.ReplaceAll(f.Name, "\\", "/")), "/")
+			}
+			if f := filesLower[strings.ToLower(unesc)]; f != nil {
+				return strings.TrimPrefix(path.Clean("/"+strings.ReplaceAll(f.Name, "\\", "/")), "/")
+			}
+		}
+		if f := filesLower[strings.ToLower(clean)]; f != nil {
+			return strings.TrimPrefix(path.Clean("/"+strings.ReplaceAll(f.Name, "\\", "/")), "/")
+		}
+		return ""
+	}
+	volumeCoverFn := func(item TocItem, firstChildSpine int) string {
+		if item.Index < 0 || item.Index == firstChildSpine || item.Index >= len(spinePaths) {
+			return ""
+		}
+		openerPath := spinePaths[item.Index]
+		raw, err := readZipFile(openerPath, 256<<10)
+		if err != nil || len(raw) == 0 {
+			return ""
+		}
+		imgSrc := findVolumePosterImgSrc(raw)
+		if imgSrc == "" {
+			return ""
+		}
+		resolved := resolveRel(path.Dir(openerPath), imgSrc)
+		return findZipEntryCanon(resolved)
+	}
+
+	enrichedTOC, volCount, chapCount := EnrichTOC(toc, wordsBySpine, volumeCoverFn)
+	out.TOC = enrichedTOC
+	out.VolumeCount = volCount
+	out.ChapterCount = chapCount
 	return out, nil
 }
 
@@ -512,6 +570,43 @@ func findFirstImageSrc(htmlBytes []byte) string {
 	return ""
 }
 
+func findVolumePosterImgSrc(htmlBytes []byte) string {
+	matches := reImgSrc.FindAllSubmatch(htmlBytes, 8)
+	for _, m := range matches {
+		if len(m) < 2 {
+			continue
+		}
+		src := strings.TrimSpace(string(m[1]))
+		if src == "" {
+			continue
+		}
+		lower := strings.ToLower(src)
+		if strings.HasPrefix(lower, "data:") || strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+			continue
+		}
+		ext := strings.ToLower(path.Ext(strings.Split(lower, "?")[0]))
+		switch ext {
+		case ".jpg", ".jpeg", ".png", ".webp", ".avif", ".gif":
+			return src
+		}
+	}
+	return ""
+}
+
+func resolveSpineHref(baseDir, href string, spineIndex map[string]int, resolveRel func(baseDir, href string) string) int {
+	if strings.TrimSpace(href) == "" {
+		return -1
+	}
+	resolved := resolveRel(baseDir, href)
+	if idx, ok := spineIndex[resolved]; ok {
+		return idx
+	}
+	if idx, ok := spineIndex[strings.ToLower(resolved)]; ok {
+		return idx
+	}
+	return -1
+}
+
 func parseNavTOC(
 	data []byte,
 	navDir string,
@@ -524,6 +619,7 @@ func parseNavTOC(
 	inTocNav := false
 	navDepth := 0
 	olDepth := 0
+	var liHasLabel []bool
 	var items []TocItem
 
 	for {
@@ -544,20 +640,20 @@ func parseNavTOC(
 						inTocNav = true
 						navDepth = 1
 						olDepth = 0
+						liHasLabel = liHasLabel[:0]
 					}
 				}
 			} else if inTocNav {
-				if local == "ol" {
+				switch local {
+				case "ol":
 					olDepth++
-				} else if local == "a" {
+				case "li":
+					liHasLabel = append(liHasLabel, false)
+				case "a":
 					href := strings.TrimSpace(attrVal(t.Attr, "href"))
 					label := cleanMetaLine(readElementText(dec))
 					if label != "" {
-						resolved := resolveRel(navDir, href)
-						idx, ok := spineIndex[resolved]
-						if !ok {
-							idx = spineIndex[strings.ToLower(resolved)]
-						}
+						idx := resolveSpineHref(navDir, href, spineIndex, resolveRel)
 						d := olDepth - 1
 						if d < 0 {
 							d = 0
@@ -568,15 +664,42 @@ func parseNavTOC(
 							Href:  href,
 							Depth: d,
 						})
+						if len(liHasLabel) > 0 {
+							liHasLabel[len(liHasLabel)-1] = true
+						}
+					}
+				case "span":
+					// EPUB 3 allows non-clickable <li><span>Volume Title</span><ol>...</ol></li> group headers.
+					if len(liHasLabel) > 0 && !liHasLabel[len(liHasLabel)-1] {
+						label := cleanMetaLine(readElementText(dec))
+						if label != "" {
+							d := olDepth - 1
+							if d < 0 {
+								d = 0
+							}
+							items = append(items, TocItem{
+								Index: -1,
+								Title: label,
+								Depth: d,
+							})
+							liHasLabel[len(liHasLabel)-1] = true
+						}
 					}
 				}
 			}
 		case xml.EndElement:
 			local := strings.ToLower(t.Name.Local)
 			if inTocNav {
-				if local == "ol" && olDepth > 0 {
-					olDepth--
-				} else if local == "nav" {
+				switch local {
+				case "ol":
+					if olDepth > 0 {
+						olDepth--
+					}
+				case "li":
+					if len(liHasLabel) > 0 {
+						liHasLabel = liHasLabel[:len(liHasLabel)-1]
+					}
+				case "nav":
 					navDepth--
 					if navDepth <= 0 {
 						inTocNav = false
@@ -620,11 +743,7 @@ func parseNCXTOC(
 				// Flush parent before pushing child so order is pre-order
 				if len(stack) > 0 && !stack[len(stack)-1].saved && stack[len(stack)-1].label != "" {
 					top := &stack[len(stack)-1]
-					resolved := resolveRel(ncxDir, top.src)
-					idx, ok := spineIndex[resolved]
-					if !ok {
-						idx = spineIndex[strings.ToLower(resolved)]
-					}
+					idx := resolveSpineHref(ncxDir, top.src, spineIndex, resolveRel)
 					items = append(items, TocItem{Index: idx, Title: top.label, Href: top.src, Depth: top.depth})
 					top.saved = true
 				}
@@ -649,11 +768,7 @@ func parseNCXTOC(
 				if len(stack) > 0 {
 					top := stack[len(stack)-1]
 					if !top.saved && top.label != "" {
-						resolved := resolveRel(ncxDir, top.src)
-						idx, ok := spineIndex[resolved]
-						if !ok {
-							idx = spineIndex[strings.ToLower(resolved)]
-						}
+						idx := resolveSpineHref(ncxDir, top.src, spineIndex, resolveRel)
 						items = append(items, TocItem{Index: idx, Title: top.label, Href: top.src, Depth: top.depth})
 					}
 					stack = stack[:len(stack)-1]

@@ -84,6 +84,7 @@ func NewHandler(st *store.Store, cfg Config) (http.Handler, error) {
 	mux.HandleFunc("GET "+base+"/books/{id}", s.getBook)
 	mux.HandleFunc("PATCH "+base+"/books/{id}", s.patchBook)
 	mux.HandleFunc("POST "+base+"/books/{id}/cover", s.replaceCover)
+	mux.HandleFunc("POST "+base+"/books/{id}/reindex-toc", s.reindexBookTOC)
 	mux.HandleFunc("DELETE "+base+"/books/{id}", s.trashBook)
 	mux.HandleFunc("POST "+base+"/books/{id}/restore", s.restoreBook)
 	mux.HandleFunc("POST "+base+"/books/purge", s.purgeBooks)
@@ -721,8 +722,35 @@ func (s *Server) deleteHighlight(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func (s *Server) reindexBookTOC(w http.ResponseWriter, r *http.Request) {
+	bk, err := s.store.ReindexBookTOC(r.Context(), r.PathValue("id"), requestScope(r))
+	if err != nil {
+		apiError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"book": bk})
+}
+
 func (s *Server) searchBook(w http.ResponseWriter, r *http.Request) {
-	matches, err := s.store.SearchBook(r.Context(), r.PathValue("id"), r.URL.Query().Get("q"))
+	q := r.URL.Query()
+	var fromChap, toChap *int
+	if raw := strings.TrimSpace(q.Get("fromChapter")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 0 {
+			apiError(w, fmt.Errorf("%w: invalid fromChapter", store.ErrInvalid))
+			return
+		}
+		fromChap = &v
+	}
+	if raw := strings.TrimSpace(q.Get("toChapter")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 0 {
+			apiError(w, fmt.Errorf("%w: invalid toChapter", store.ErrInvalid))
+			return
+		}
+		toChap = &v
+	}
+	matches, err := s.store.SearchBookScoped(r.Context(), r.PathValue("id"), q.Get("q"), fromChap, toChap)
 	if err != nil {
 		apiError(w, err)
 		return

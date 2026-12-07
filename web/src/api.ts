@@ -145,18 +145,42 @@ export interface BookSearchMatch {
   snippet: string;
 }
 
+export interface BookSearchScope {
+  fromChapter?: number;
+  toChapter?: number;
+}
+
 export async function searchBookApi(
   bookId: string,
   query: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  range?: BookSearchScope
 ): Promise<BookSearchMatch[]> {
   const q = query.trim();
   if (!q) return [];
+  const params = new URLSearchParams({ q });
+  if (typeof range?.fromChapter === 'number' && Number.isFinite(range.fromChapter) && range.fromChapter >= 0) {
+    params.set('fromChapter', String(Math.floor(range.fromChapter)));
+  }
+  if (typeof range?.toChapter === 'number' && Number.isFinite(range.toChapter) && range.toChapter >= 0) {
+    params.set('toChapter', String(Math.floor(range.toChapter)));
+  }
   const data = await requestJSON<{ matches: BookSearchMatch[] }>(
-    `/books/${encodeURIComponent(bookId)}/search?q=${encodeURIComponent(q)}`,
+    `/books/${encodeURIComponent(bookId)}/search?${params.toString()}`,
     { signal }
   );
   return data.matches ?? [];
+}
+
+export async function reindexBookTocApi(
+  bookId: string,
+  scope: VisibilityScope = 'normal'
+): Promise<Book> {
+  const data = await requestJSON<{ book: Book }>(
+    scoped(`/books/${encodeURIComponent(bookId)}/reindex-toc`, scope),
+    { method: 'POST' }
+  );
+  return data.book;
 }
 
 export interface BookUpdatePayload {

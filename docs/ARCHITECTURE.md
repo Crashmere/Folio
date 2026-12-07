@@ -15,9 +15,9 @@ Folio 采用 **Go 1.24 + 嵌入式 React 19 前端**编译为单个静态 Linux 
 
 | 格式 | 前端阅读引擎 | 服务端入库解析 | 核心边界 |
 | --- | --- | --- | --- |
-| **EPUB** | `foliate-js` | 解析 OPF/NCX 提取书名、作者、简介、封面、目录树与章节纯文本；阅读时由后端只读 ZIP LRU 缓存提供 `/epub/init` 单次启动包与 `/epub/entry/{path}` 按需资源直链 | 支持分页与连续滚动、自定义字体/字号/行高/主题、按章预取与书内 FTS5 检索直达，避免公网打开整本下载 |
+| **EPUB** | `foliate-js` | 解析 OPF/NAV/NCX（兼容 `<li><span>卷名</span><ol>` 分组、单根包装解包、共享 spine 与分卷扉页插图提取）生成增强目录树、分卷/章数与字数统计、章节纯文本及封面；阅读时由后端只读 ZIP LRU 缓存提供 `/epub/init` 单次启动包与 `/epub/entry/{path}` 按需资源直链 | 支持分页与连续滚动、自定义字体/字号/行高/主题、分卷目录树与分卷进度条、按章预取与全书/分卷/防剧透 FTS5 检索直达，避免公网打开整本下载 |
 | **MOBI / AZW3** | `foliate-js` | 入库时提取元数据、封面与可读文本写入章节表与 FTS5 索引 | 由 `foliate-js` 原生解析，不在 `nas` 维护 Calibre 转码环境 |
-| **TXT / Markdown** | 自研轻量章节阅读器 | 统一检测编码（UTF-8 / GB18030）并按规则切分章节存入 `book_chapters` | 服务端预切分章节，前端按需拉取单章，避免大体积文本一次性载入卡顿 |
+| **TXT / Markdown** | 自研轻量章节阅读器 | 统一检测编码（UTF-8 / GB18030）并区分分卷标题（如 `第X卷`/`卷一`/Markdown `#`）与章节标题（`第X章`/Markdown `##`），生成两级分卷目录树并存入 `book_chapters` | 服务端预切分章节，前端按需拉取单章，避免大体积文本一次性载入卡顿 |
 | **PDF** | `pdf.js` | 抽取首页生成 JPEG 封面缩略图，提取内嵌文本层写入 FTS5（纯扫描版跳过文本索引） | 支持适应宽度/整页、缩放、目录跳转、双页视图与 HTTP `Range` 分片加载 |
 
 > **原件不可变原则**：所有上传电子书按完整 SHA-256 存入 `data/originals/`，保留原始字节。修改书名、作者、标签或替换封面仅更新 `folio.sqlite` 与 `data/derived/`，绝不改写原件。
@@ -47,7 +47,7 @@ Folio 采用 **Go 1.24 + 嵌入式 React 19 前端**编译为单个静态 Linux 
 
 | 表名 | 关键字段与约束 | 说明 |
 | --- | --- | --- |
-| `books` | `id TEXT PK`, `sha256 TEXT UNIQUE NOT NULL`, `format TEXT NOT NULL`, `original_filename TEXT NOT NULL`, `file_size INTEGER NOT NULL`, `title TEXT NOT NULL`, `author TEXT NOT NULL`, `series TEXT`, `series_index REAL`, `publisher TEXT`, `published_date TEXT`, `language TEXT`, `description TEXT`, `shelf_status TEXT NOT NULL DEFAULT 'unread'`, `cover_source TEXT NOT NULL DEFAULT 'none'`, `cover_path TEXT`, `page_count INTEGER DEFAULT 0`, `word_count INTEGER DEFAULT 0`, `toc_json TEXT NOT NULL DEFAULT '[]'`, `index_status TEXT NOT NULL DEFAULT 'pending'`, `index_error TEXT`, `hidden INTEGER NOT NULL DEFAULT 0`, `trashed_at TEXT`, `created_at TEXT NOT NULL`, `updated_at TEXT NOT NULL` | `format` 限定 `epub`/`pdf`/`mobi`/`azw3`/`txt`/`md`；`shelf_status` 限定 `unread`/`reading`/`finished`/`archived`；`hidden` 区分普通模式（`0`）与隐藏模式（`1`）；`trashed_at` 非空表示在回收站 |
+| `books` | `id TEXT PK`, `sha256 TEXT UNIQUE NOT NULL`, `format TEXT NOT NULL`, `original_filename TEXT NOT NULL`, `file_size INTEGER NOT NULL`, `title TEXT NOT NULL`, `author TEXT NOT NULL`, `series TEXT`, `series_index REAL`, `publisher TEXT`, `published_date TEXT`, `language TEXT`, `description TEXT`, `shelf_status TEXT NOT NULL DEFAULT 'unread'`, `cover_source TEXT NOT NULL DEFAULT 'none'`, `cover_path TEXT`, `page_count INTEGER DEFAULT 0`, `word_count INTEGER DEFAULT 0`, `volume_count INTEGER NOT NULL DEFAULT 0`, `chapter_count INTEGER NOT NULL DEFAULT 0`, `toc_json TEXT NOT NULL DEFAULT '[]'`, `index_status TEXT NOT NULL DEFAULT 'pending'`, `index_error TEXT`, `hidden INTEGER NOT NULL DEFAULT 0`, `trashed_at TEXT`, `created_at TEXT NOT NULL`, `updated_at TEXT NOT NULL` | `format` 限定 `epub`/`pdf`/`mobi`/`azw3`/`txt`/`md`；`shelf_status` 限定 `unread`/`reading`/`finished`/`archived`；`volume_count` / `chapter_count` 缓存分卷数与叶章数；`toc_json` 存储含 `depth`、`kind`、`wordCount`、`chapterCount`、`coverEntry` 的结构化目录树；`hidden` 区分普通模式（`0`）与隐藏模式（`1`）；`trashed_at` 非空表示在回收站 |
 | `tags` | `id TEXT PK`, `name TEXT UNIQUE NOT NULL`, `created_at TEXT NOT NULL` | 书库标签 |
 | `book_tags` | `book_id TEXT`, `tag_id TEXT`, `PRIMARY KEY(book_id, tag_id)` | 书籍与标签关联，级联删除 |
 | `reading_progress` | `book_id TEXT PK`, `locator TEXT NOT NULL`, `chapter_index INTEGER DEFAULT 0`, `chapter_title TEXT`, `percent REAL NOT NULL DEFAULT 0`, `device_label TEXT`, `updated_at TEXT NOT NULL` | 每本书一条最新进度（EPUB/MOBI 存 CFI，PDF 存页码与缩放模式，TXT 存章节号与滚动比例） |

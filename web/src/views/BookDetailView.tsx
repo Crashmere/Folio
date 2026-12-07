@@ -2,25 +2,45 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 're
 import {
   ArrowLeft,
   ArrowUp,
+  ArrowUpDown,
   BookOpen,
   Bookmark as BookmarkIcon,
   Check,
   ChevronLeft,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Crosshair,
   Download,
   Edit3,
   Eye,
   EyeOff,
+  FileText,
   ImagePlus,
   Layers,
+  RefreshCw,
+  Search,
   Trash2,
+  X,
 } from 'lucide-react';
 import { Book, Bookmark, ReadingLocation, ShelfStatus, TocItem, VisibilityScope } from '../types';
 import { BookCover } from '../components/BookCover';
-import { getBookDownloadUrl } from '../api';
+import { getBookDownloadUrl, getEpubEntryUrl } from '../api';
 import { formatBytes, formatDuration, formatWordCount, shelfStatusLabel } from '../utils/format';
 import { getCachedBookToc, loadBookToc, prefetchEpubInit } from '../utils/foliateAdapter';
+import {
+  buildTocTree,
+  computeVolumeProgress,
+  findActiveTocPos,
+  findChapterByNumber,
+  findVolumeForPos,
+  findVolumeForSpine,
+  formatBookStructureLabel,
+  formatPrecisePercent,
+  getAncestorPositions,
+  type TocNode,
+  type VolumeInfo,
+} from '../utils/tocTree';
 import {
   formatSeriesBadge,
   formatSeriesIndex,
@@ -47,6 +67,7 @@ interface BookDetailViewProps {
   onOpenReader: (location?: ReadingLocation) => void;
   onUpdateBook: (bookId: string, patch: Partial<Book>) => void;
   onUploadCover: (bookId: string, file: File) => void;
+  onReindexToc: (bookId: string) => Promise<Book | null>;
   onTrashBook: (bookId: string) => void;
 }
 
@@ -61,6 +82,7 @@ interface MetadataDraft {
 }
 
 const TOC_BUCKET_SIZE = 100;
+const VOL_SUB_BUCKET_SIZE = 100;
 
 export const BookDetailView: React.FC<BookDetailViewProps> = ({
   book,
@@ -76,18 +98,24 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
   onOpenReader,
   onUpdateBook,
   onUploadCover,
+  onReindexToc,
   onTrashBook,
 }) => {
   const [draft, setDraft] = useState<MetadataDraft | null>(null);
+  const [reindexing, setReindexing] = useState(false);
   const coverInputRef = useRef<HTMLInputElement | null>(null);
   const seriesListRef = useRef<HTMLDivElement | null>(null);
   const activeSeriesItemRef = useRef<HTMLButtonElement | null>(null);
+  const volumeStripRef = useRef<HTMLDivElement | null>(null);
+  const activeVolumeCardRef = useRef<HTMLButtonElement | null>(null);
   const detailSectionRef = useRef<HTMLElement | null>(null);
   const activeTocItemRef = useRef<HTMLButtonElement | null>(null);
   const locateTimerRef = useRef<number | null>(null);
+
   useEscapeHandler(() => {
     setDraft(null);
   }, draft !== null, 40);
+
   const existingSeriesNames = useMemo(() => getAllSeriesNames(allBooks), [allBooks]);
   const seriesPeers = useMemo(() => getSeriesPeers(allBooks, book.series), [allBooks, book.series]);
   const suggestedSeriesIndex = useMemo(() => {
@@ -95,26 +123,37 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
     if (!name) return undefined;
     return getNextSeriesIndex(allBooks, name, book.id);
   }, [allBooks, book.id, draft?.series]);
+
   const [tocItems, setTocItems] = useState<TocItem[]>(() => getCachedBookToc(book) ?? []);
   const [tocLoading, setTocLoading] = useState(
     () => getCachedBookToc(book) === null && book.format !== 'pdf' && Boolean(book.localFile ?? book.epubUrl)
   );
   const [tocError, setTocError] = useState(false);
 
-  const activeTocPos = useMemo(() => {
-    if (tocItems.length === 0) return -1;
-    let best = -1;
-    for (let i = 0; i < tocItems.length; i++) {
-      if (tocItems[i].index <= book.currentChapterIndex) best = i;
-      else if (best >= 0) break;
-    }
-    return best >= 0 ? best : 0;
-  }, [tocItems, book.currentChapterIndex]);
+  const tocTree = useMemo(() => buildTocTree(tocItems), [tocItems]);
 
-  const [tocBucket, setTocBucket] = useState(() => Math.max(0, Math.floor(Math.max(0, activeTocPos) / TOC_BUCKET_SIZE)));
+  const activeTocPos = useMemo(
+    () => findActiveTocPos(tocTree, book.currentChapterIndex, undefined, book.currentChapterTitle),
+    [tocTree, book.currentChapterIndex, book.currentChapterTitle]
+  );
+
+  const activeVolume = useMemo(
+    () => (book.progressPercent > 0 ? findVolumeForPos(tocTree, activeTocPos) : null),
+    [tocTree, activeTocPos, book.progressPercent]
+  );
+
+  const [tocBucket, setTocBucket] = useState(() =>
+    Math.max(0, Math.floor(Math.max(0, activeTocPos) / TOC_BUCKET_SIZE))
+  );
+  const [tocQuery, setTocQuery] = useState('');
+  const [tocReversed, setTocReversed] = useState(false);
+  const [expandedNodes, setExpandedNodes] = useState<Set<number>>(() => new Set());
+  const [volSubBuckets, setVolSubBuckets] = useState<Record<number, number>>({});
+  const [pulsingVolPos, setPulsingVolPos] = useState<number | null>(null);
   const [pendingLocateActive, setPendingLocateActive] = useState(false);
   const [locatingActive, setLocatingActive] = useState(false);
   const [locatePulseSeq, setLocatePulseSeq] = useState(0);
+  const [bookmarkScope, setBookmarkScope] = useState<'all' | 'volume'>('all');
 
   useEffect(() => {
     const cached = getCachedBookToc(book);
@@ -157,24 +196,138 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
   // Warm the EPUB init bundle and reader engine chunks once per book while inspecting the detail page.
   useEffect(() => {
     prefetchEpubInit(book);
-    // Intentionally keyed to book identity/version so live progress updates while reading under the overlay do not re-prefetch.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [book.id, book.sha256, book.format, book.epubUrl, book.localFile]);
 
-  const displayTocCount = tocItems.length || book.tocCount || 0;
-
+  // Initialize expanded volumes & intra-volume sub-buckets when book or TOC loads
   useEffect(() => {
-    setTocBucket(Math.max(0, Math.floor(Math.max(0, activeTocPos) / TOC_BUCKET_SIZE)));
-  }, [book.id, tocItems.length]);
+    setTocQuery('');
+    setTocReversed(false);
+    setBookmarkScope('all');
+    if (!tocTree.hasNested) {
+      setExpandedNodes(new Set());
+      setVolSubBuckets({});
+      setTocBucket(Math.max(0, Math.floor(Math.max(0, activeTocPos) / TOC_BUCKET_SIZE)));
+      return;
+    }
 
-  const hasNestedToc = useMemo(() => tocItems.some((item) => (item.depth ?? 0) > 0), [tocItems]);
+    const nextExpanded = new Set<number>();
+    if (tocTree.unwrappedRootPos >= 0) {
+      nextExpanded.add(tocTree.unwrappedRootPos);
+    }
+
+    const initialSubBuckets: Record<number, number> = {};
+    if (book.progressPercent > 0 && activeTocPos >= 0) {
+      const ancestors = getAncestorPositions(tocTree, activeTocPos);
+      for (const ap of ancestors) nextExpanded.add(ap);
+      if (tocTree.nodes[activeTocPos]?.isParent) {
+        nextExpanded.add(activeTocPos);
+      }
+      // Compute sub-bucket for direct parent if it has > 100 children
+      const parentPos = tocTree.nodes[activeTocPos]?.parentPos ?? -1;
+      if (parentPos >= 0) {
+        const parentNode = tocTree.nodes[parentPos];
+        if (parentNode && parentNode.children.length > VOL_SUB_BUCKET_SIZE) {
+          const childIdx = parentNode.children.findIndex((c) => c.pos === activeTocPos);
+          if (childIdx >= 0) {
+            initialSubBuckets[parentPos] = Math.floor(childIdx / VOL_SUB_BUCKET_SIZE);
+          }
+        }
+      }
+    } else if (tocTree.volumes.length > 0) {
+      nextExpanded.add(tocTree.volumes[0].pos);
+    } else {
+      const firstParent = tocTree.roots.find((r) => r.isParent);
+      if (firstParent) nextExpanded.add(firstParent.pos);
+    }
+
+    setExpandedNodes(nextExpanded);
+    setVolSubBuckets(initialSubBuckets);
+  }, [book.id, tocItems.length]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const shortSha = book.sha256 ? book.sha256.slice(0, 12) : undefined;
+  const effectiveVolumeCount = tocTree.hasVolumes ? tocTree.volumes.length : (book.volumeCount ?? 0);
+  const effectiveChapterCount =
+    tocItems.length > 0 ? tocTree.totalChapters : (book.chapterCount || book.tocCount || 0);
+  const structureLabel = formatBookStructureLabel(
+    effectiveVolumeCount,
+    effectiveChapterCount,
+    book.tocCount
+  );
+  const preciseProgressLabel = formatPrecisePercent(
+    book.progressExact,
+    book.progressPercent,
+    book.wordCount
+  );
+
   const hasActiveToc = activeTocPos >= 0 && book.progressPercent > 0;
-  const bucketCount = Math.ceil(tocItems.length / TOC_BUCKET_SIZE);
+
+  // Flat-mode pagination (only used for flat books with > 100 chapters)
+  const orderedFlatToc = useMemo(
+    () => (tocReversed ? [...tocTree.nodes].reverse() : tocTree.nodes),
+    [tocTree.nodes, tocReversed]
+  );
+  const bucketCount = Math.ceil(orderedFlatToc.length / TOC_BUCKET_SIZE);
   const safeBucket = Math.max(0, Math.min(Math.max(0, bucketCount - 1), tocBucket));
-  const visibleChapters =
-    tocItems.length > TOC_BUCKET_SIZE
-      ? tocItems.slice(safeBucket * TOC_BUCKET_SIZE, (safeBucket + 1) * TOC_BUCKET_SIZE)
-      : tocItems;
+  const visibleFlatNodes =
+    orderedFlatToc.length > TOC_BUCKET_SIZE
+      ? orderedFlatToc.slice(safeBucket * TOC_BUCKET_SIZE, (safeBucket + 1) * TOC_BUCKET_SIZE)
+      : orderedFlatToc;
+
+  // TOC filter & chapter-number quick jump
+  const tocSearchResult = useMemo(() => {
+    const q = tocQuery.trim();
+    if (!q) return null;
+    const lower = q.toLowerCase();
+    const numericMatch = /^\d+$/.test(q) ? findChapterByNumber(tocTree, Number(q)) : null;
+    const matches: TocNode[] = [];
+    for (const node of tocTree.nodes) {
+      if (node.item.title.toLowerCase().includes(lower)) {
+        matches.push(node);
+      }
+    }
+    const ordered = tocReversed ? [...matches].reverse() : matches;
+    return {
+      query: q,
+      numericMatch,
+      total: ordered.length,
+      items: ordered.slice(0, 150),
+    };
+  }, [tocQuery, tocTree, tocReversed]);
+
+  // All parent node positions (for expand/collapse all)
+  const allParentPositions = useMemo(
+    () => tocTree.nodes.filter((n) => n.isParent).map((n) => n.pos),
+    [tocTree.nodes]
+  );
+  const allExpanded =
+    allParentPositions.length > 0 && allParentPositions.every((pos) => expandedNodes.has(pos));
+
+  // Finished volumes count for Volume Overview Strip summary
+  const volumeProgressMap = useMemo(() => {
+    const map = new Map<number, ReturnType<typeof computeVolumeProgress>>();
+    for (const vol of tocTree.volumes) {
+      map.set(vol.pos, computeVolumeProgress(vol, activeTocPos, book.progressPercent, book.shelfStatus));
+    }
+    return map;
+  }, [tocTree.volumes, activeTocPos, book.progressPercent, book.shelfStatus]);
+
+  const finishedVolumeCount = useMemo(() => {
+    let count = 0;
+    for (const vp of volumeProgressMap.values()) {
+      if (vp.status === 'finished') count++;
+    }
+    return count;
+  }, [volumeProgressMap]);
+
+  // Bookmarks filtered by scope
+  const filteredBookmarks = useMemo(() => {
+    if (bookmarkScope !== 'volume' || !activeVolume) return bookmarks;
+    return bookmarks.filter((bm) => {
+      const vol = findVolumeForSpine(tocTree, bm.chapterIndex);
+      return vol?.pos === activeVolume.pos;
+    });
+  }, [bookmarks, bookmarkScope, activeVolume, tocTree]);
 
   useEffect(
     () => () => {
@@ -185,8 +338,11 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
 
   useEffect(() => {
     if (!pendingLocateActive || activeTab !== 'toc') return;
-    const targetBucket = Math.floor(Math.max(0, activeTocPos) / TOC_BUCKET_SIZE);
-    if (tocItems.length > TOC_BUCKET_SIZE && safeBucket !== targetBucket) return;
+    if (!tocTree.hasNested) {
+      const flatPos = orderedFlatToc.findIndex((n) => n.pos === activeTocPos);
+      const targetBucket = Math.floor(Math.max(0, flatPos) / TOC_BUCKET_SIZE);
+      if (orderedFlatToc.length > TOC_BUCKET_SIZE && safeBucket !== targetBucket) return;
+    }
     const el = activeTocItemRef.current;
     setPendingLocateActive(false);
     if (!el) return;
@@ -198,7 +354,21 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
       setLocatingActive(false);
       locateTimerRef.current = null;
     }, 1400);
-  }, [pendingLocateActive, activeTab, activeTocPos, safeBucket, tocItems.length]);
+  }, [pendingLocateActive, activeTab, activeTocPos, safeBucket, orderedFlatToc, tocTree.hasNested]);
+
+  // Center active volume card in horizontal volume overview strip
+  useLayoutEffect(() => {
+    const strip = volumeStripRef.current;
+    const card = activeVolumeCardRef.current;
+    if (!strip || !card) return;
+    const stripRect = strip.getBoundingClientRect();
+    const cardRect = card.getBoundingClientRect();
+    if (stripRect.width <= 0) return;
+    const targetLeft =
+      strip.scrollLeft + (cardRect.left - stripRect.left) - (stripRect.width - cardRect.width) / 2;
+    const maxScroll = Math.max(0, strip.scrollWidth - strip.clientWidth);
+    strip.scrollLeft = Math.max(0, Math.min(maxScroll, targetLeft));
+  }, [book.id, activeVolume?.pos, activeTab, tocTree.volumes.length]);
 
   const scrollToDetailSectionTop = () => {
     const section = detailSectionRef.current;
@@ -223,13 +393,92 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
     scrollToDetailSectionTop();
   };
 
+  const toggleNodeExpand = (pos: number) => {
+    setExpandedNodes((prev) => {
+      const next = new Set(prev);
+      if (next.has(pos)) next.delete(pos);
+      else next.add(pos);
+      return next;
+    });
+  };
+
+  const handleToggleExpandAll = () => {
+    if (allExpanded) {
+      const minimal = new Set<number>();
+      if (tocTree.unwrappedRootPos >= 0) minimal.add(tocTree.unwrappedRootPos);
+      setExpandedNodes(minimal);
+    } else {
+      setExpandedNodes(new Set(allParentPositions));
+    }
+  };
+
+  const handleSelectVolumeCard = (vol: VolumeInfo) => {
+    setTocQuery('');
+    setExpandedNodes((prev) => {
+      const next = new Set(prev);
+      for (const anc of getAncestorPositions(tocTree, vol.pos)) next.add(anc);
+      next.add(vol.pos);
+      return next;
+    });
+    setPulsingVolPos(vol.pos);
+    window.setTimeout(() => {
+      const headerEl = detailSectionRef.current?.querySelector<HTMLElement>(
+        `[data-vol-pos="${vol.pos}"]`
+      );
+      headerEl?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 30);
+    window.setTimeout(() => {
+      setPulsingVolPos((cur) => (cur === vol.pos ? null : cur));
+    }, 1300);
+  };
+
   const handleLocateCurrentToc = () => {
     if (!hasActiveToc) return;
-    const targetBucket = Math.floor(activeTocPos / TOC_BUCKET_SIZE);
-    if (targetBucket !== safeBucket) {
-      setTocBucket(targetBucket);
+    setTocQuery('');
+    if (tocTree.hasNested) {
+      const ancestors = getAncestorPositions(tocTree, activeTocPos);
+      setExpandedNodes((prev) => {
+        const next = new Set(prev);
+        for (const ap of ancestors) next.add(ap);
+        if (tocTree.nodes[activeTocPos]?.isParent) next.add(activeTocPos);
+        return next;
+      });
+      const parentPos = tocTree.nodes[activeTocPos]?.parentPos ?? -1;
+      if (parentPos >= 0) {
+        const parentNode = tocTree.nodes[parentPos];
+        if (parentNode && parentNode.children.length > VOL_SUB_BUCKET_SIZE) {
+          const orderedChildren = tocReversed ? [...parentNode.children].reverse() : parentNode.children;
+          const idx = orderedChildren.findIndex((c) => c.pos === activeTocPos);
+          if (idx >= 0) {
+            setVolSubBuckets((prev) => ({
+              ...prev,
+              [parentPos]: Math.floor(idx / VOL_SUB_BUCKET_SIZE),
+            }));
+          }
+        }
+      }
+    } else {
+      const flatPos = orderedFlatToc.findIndex((n) => n.pos === activeTocPos);
+      const targetBucket = Math.floor(Math.max(0, flatPos) / TOC_BUCKET_SIZE);
+      if (targetBucket !== safeBucket) {
+        setTocBucket(targetBucket);
+      }
     }
     setPendingLocateActive(true);
+  };
+
+  const handleReindexClick = async () => {
+    if (reindexing) return;
+    setReindexing(true);
+    try {
+      const updated = await onReindexToc(book.id);
+      if (updated?.toc) {
+        setTocItems(updated.toc);
+        setTocError(false);
+      }
+    } finally {
+      setReindexing(false);
+    }
   };
 
   useEffect(() => {
@@ -279,6 +528,163 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
     });
     setDraft(null);
   };
+
+  const renderLeafRow = (node: TocNode, indentDepth: number, showVolumeTag = false) => {
+    const isActive = node.pos === activeTocPos && book.progressPercent > 0;
+    const clampedDepth = Math.min(3, Math.max(0, indentDepth));
+    const vol = showVolumeTag ? findVolumeForPos(tocTree, node.pos) : null;
+    return (
+      <button
+        key={`${node.item.index}-${node.item.href ?? node.pos}`}
+        ref={isActive ? activeTocItemRef : undefined}
+        type="button"
+        className={`detail-toc-item depth-${clampedDepth} ${isActive ? 'active' : ''} ${
+          isActive && locatingActive ? 'is-locating' : ''
+        }`}
+        style={{ '--toc-depth': clampedDepth } as React.CSSProperties}
+        aria-current={isActive ? 'location' : undefined}
+        onClick={() => onOpenReader({ chapterIndex: node.item.index, href: node.item.href })}
+      >
+        <span className="detail-toc-title-group">
+          {vol && <span className="detail-toc-vol-tag">{vol.shortLabel}</span>}
+          <span className="detail-toc-title">{node.item.title}</span>
+        </span>
+        <span className="detail-toc-right">
+          {node.wordCount > 0 && !isActive && (
+            <span className="detail-toc-words">{formatWordCount(node.wordCount)}</span>
+          )}
+          {isActive ? (
+            <span key={`badge-${locatePulseSeq}`} className="detail-toc-badge">
+              当前阅读
+            </span>
+          ) : (
+            <span className="detail-toc-hint">点击跳转</span>
+          )}
+        </span>
+      </button>
+    );
+  };
+
+  const renderTreeNode = (node: TocNode, displayDepth = 0): React.ReactNode => {
+    if (!node.isParent) {
+      return renderLeafRow(node, displayDepth);
+    }
+
+    const expanded = expandedNodes.has(node.pos);
+    const vol = tocTree.volumeByPos.get(node.pos);
+    const vp = vol ? volumeProgressMap.get(vol.pos) : undefined;
+    const isActiveSelf = node.pos === activeTocPos && book.progressPercent > 0;
+    const isReadingHere = vp?.status === 'reading';
+    const isFinished = vp?.status === 'finished';
+    const orderedChildren = tocReversed ? [...node.children].reverse() : node.children;
+
+    // Intra-volume sub-pagination for giant single volumes (> 100 direct children)
+    const needsSubPaging = orderedChildren.length > VOL_SUB_BUCKET_SIZE;
+    const subBucketCount = needsSubPaging ? Math.ceil(orderedChildren.length / VOL_SUB_BUCKET_SIZE) : 1;
+    const curSubBucket = Math.max(
+      0,
+      Math.min(subBucketCount - 1, volSubBuckets[node.pos] ?? 0)
+    );
+    const visibleChildren = needsSubPaging
+      ? orderedChildren.slice(
+          curSubBucket * VOL_SUB_BUCKET_SIZE,
+          (curSubBucket + 1) * VOL_SUB_BUCKET_SIZE
+        )
+      : orderedChildren;
+
+    return (
+      <div
+        key={`group-${node.pos}`}
+        className={`detail-vol-group depth-${Math.min(2, displayDepth)} ${
+          isReadingHere ? 'is-reading' : ''
+        } ${pulsingVolPos === node.pos ? 'is-pulsing' : ''}`}
+      >
+        <div
+          data-vol-pos={node.pos}
+          className={`detail-vol-header ${expanded ? 'is-expanded' : ''} ${
+            isActiveSelf ? 'is-active-self' : ''
+          }`}
+        >
+          <button
+            ref={isActiveSelf ? activeTocItemRef : undefined}
+            type="button"
+            className="detail-vol-toggle"
+            aria-expanded={expanded}
+            onClick={() => toggleNodeExpand(node.pos)}
+          >
+            <ChevronRight size={15} className={`detail-vol-chevron ${expanded ? 'open' : ''}`} />
+            <span className="detail-vol-title">{node.item.title}</span>
+            {isFinished && (
+              <span className="detail-vol-state is-done">
+                <Check size={11} /> 已读
+              </span>
+            )}
+            {isReadingHere && vp && (
+              <span className="detail-vol-state is-reading">在读 {vp.percent}%</span>
+            )}
+          </button>
+
+          <div className="detail-vol-header-right">
+            <span className="detail-vol-stats">
+              {node.leafCount.toLocaleString()} 章
+              {node.wordCount > 0 ? ` · ${formatWordCount(node.wordCount)}` : ''}
+            </span>
+            {node.hasOwnOpener && (
+              <button
+                type="button"
+                className="detail-vol-opener-btn"
+                title="进入卷扉页"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenReader({ chapterIndex: node.item.index, href: node.item.href });
+                }}
+              >
+                <FileText size={12} /> 卷扉页
+              </button>
+            )}
+          </div>
+        </div>
+
+        {expanded && (
+          <div className="detail-vol-children">
+            {needsSubPaging && (
+              <div className="detail-vol-subpager">
+                {Array.from({ length: subBucketCount }, (_, bIdx) => {
+                  const startNum = bIdx * VOL_SUB_BUCKET_SIZE + 1;
+                  const endNum = Math.min(orderedChildren.length, (bIdx + 1) * VOL_SUB_BUCKET_SIZE);
+                  const containsActive =
+                    hasActiveToc &&
+                    orderedChildren
+                      .slice(bIdx * VOL_SUB_BUCKET_SIZE, (bIdx + 1) * VOL_SUB_BUCKET_SIZE)
+                      .some((c) => c.pos === activeTocPos);
+                  return (
+                    <button
+                      key={bIdx}
+                      type="button"
+                      className={`detail-vol-subpill ${curSubBucket === bIdx ? 'active' : ''} ${
+                        containsActive ? 'has-current' : ''
+                      }`}
+                      onClick={() =>
+                        setVolSubBuckets((prev) => ({ ...prev, [node.pos]: bIdx }))
+                      }
+                    >
+                      {startNum}–{endNum}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            {visibleChildren.map((child) => renderTreeNode(child, displayDepth + 1))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const orderedRoots = useMemo(
+    () => (tocReversed ? [...tocTree.roots].reverse() : tocTree.roots),
+    [tocTree.roots, tocReversed]
+  );
 
   return (
     <div className="page-container">
@@ -414,7 +820,9 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
                   {book.publisher && !/^folio\s*精排(?:典藏)?版$/i.test(book.publisher.trim())
                     ? ` · ${book.publisher.trim()}`
                     : ''}
-                  {` · ${book.format.toUpperCase()} · ${formatWordCount(book.wordCount)} · ${formatBytes(book.fileSizeBytes)}`}
+                  {` · ${book.format.toUpperCase()} · ${formatWordCount(book.wordCount)}`}
+                  {structureLabel ? ` · ${structureLabel}` : ''}
+                  {` · ${formatBytes(book.fileSizeBytes)}`}
                 </div>
 
                 {/* Shelf Status Selector */}
@@ -441,7 +849,7 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
                 <div className="detail-actions">
                   <button className="btn btn-primary" onClick={() => onOpenReader()}>
                     <BookOpen size={15} />
-                    {book.progressPercent > 0 ? `继续阅读 (${book.progressPercent}%)` : '开始阅读'}
+                    {book.progressPercent > 0 ? `继续阅读 (${preciseProgressLabel})` : '开始阅读'}
                   </button>
                   <button className="btn btn-secondary" onClick={handleEdit}>
                     <Edit3 size={15} /> 编辑元数据
@@ -478,7 +886,11 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
                   >
                     {book.hidden ? <><Eye size={15} /> 取消隐藏</> : <><EyeOff size={15} /> 隐藏书籍</>}
                   </button>
-                  <button className="btn btn-secondary" style={{ color: 'var(--ui-danger)' }} onClick={() => onTrashBook(book.id)}>
+                  <button
+                    className="btn btn-secondary"
+                    style={{ color: 'var(--ui-danger)' }}
+                    onClick={() => onTrashBook(book.id)}
+                  >
                     <Trash2 size={15} /> 移入回收站
                   </button>
                 </div>
@@ -545,7 +957,7 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
         <div className="detail-tabs-bar">
           <div className="segmented">
             <button className={activeTab === 'toc' ? 'active' : ''} onClick={() => handleSelectTab('toc')}>
-              目录大纲{displayTocCount > 0 ? ` (${displayTocCount})` : ''}
+              目录大纲{structureLabel ? ` (${structureLabel})` : ''}
             </button>
             <button className={activeTab === 'bookmarks' ? 'active' : ''} onClick={() => handleSelectTab('bookmarks')}>
               书签 ({bookmarks.length})
@@ -557,7 +969,27 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
 
           {activeTab === 'toc' && !tocLoading && tocItems.length > 0 && (
             <div className="detail-toc-controls">
-              {tocItems.length > TOC_BUCKET_SIZE && (
+              <div className="detail-toc-search">
+                <Search size={13} className="detail-toc-search-ico" />
+                <input
+                  value={tocQuery}
+                  onChange={(e) => setTocQuery(e.target.value)}
+                  placeholder="搜章节或输章号…"
+                  aria-label="筛选目录或输入章号"
+                />
+                {tocQuery && (
+                  <button
+                    type="button"
+                    className="detail-toc-search-clear"
+                    onClick={() => setTocQuery('')}
+                    aria-label="清除目录筛选"
+                  >
+                    <X size={12} />
+                  </button>
+                )}
+              </div>
+
+              {!tocTree.hasNested && !tocQuery.trim() && orderedFlatToc.length > TOC_BUCKET_SIZE && (
                 <div className="detail-toc-pager">
                   <button
                     type="button"
@@ -577,7 +1009,7 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
                   >
                     {Array.from({ length: bucketCount }, (_, i) => {
                       const start = i * TOC_BUCKET_SIZE + 1;
-                      const end = Math.min(tocItems.length, (i + 1) * TOC_BUCKET_SIZE);
+                      const end = Math.min(orderedFlatToc.length, (i + 1) * TOC_BUCKET_SIZE);
                       return (
                         <option key={i} value={i}>
                           第 {start} – {end} 章
@@ -597,18 +1029,130 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
                   </button>
                 </div>
               )}
+
+              <button
+                type="button"
+                className={`btn btn-secondary detail-toc-tool-btn ${tocReversed ? 'is-active' : ''}`}
+                onClick={() => setTocReversed((r) => !r)}
+                title={tocReversed ? '当前倒序，点击切换正序' : '切换倒序查看最新章节'}
+              >
+                <ArrowUpDown size={13} /> {tocReversed ? '倒序' : '正序'}
+              </button>
+
+              {tocTree.hasNested && !tocQuery.trim() && (
+                <button
+                  type="button"
+                  className="btn btn-secondary detail-toc-tool-btn"
+                  onClick={handleToggleExpandAll}
+                  title={allExpanded ? '全部收起分卷' : '全部展开分卷'}
+                >
+                  {allExpanded ? <ChevronsDownUp size={13} /> : <ChevronsUpDown size={13} />}
+                  {allExpanded ? '收起' : '展开'}
+                </button>
+              )}
+
               {hasActiveToc && (
                 <button
                   type="button"
                   className="btn btn-secondary detail-toc-locate-btn"
                   onClick={handleLocateCurrentToc}
                 >
-                  <Crosshair size={14} /> 定位当前位置
+                  <Crosshair size={14} /> 定位当前
                 </button>
               )}
             </div>
           )}
         </div>
+
+        {/* Volume Overview Horizontal Card Strip */}
+        {activeTab === 'toc' && !tocLoading && tocTree.hasVolumes && (
+          <div className="detail-vol-strip">
+            <div className="detail-vol-strip-head">
+              <div className="detail-vol-strip-title">
+                <Layers size={14} color="var(--ui-accent)" />
+                <span>分卷总览</span>
+                <span className="detail-vol-strip-meta">
+                  共 {tocTree.volumes.length} 卷 · {tocTree.totalChapters.toLocaleString()} 章
+                  {book.progressPercent > 0
+                    ? ` · 已读完 ${finishedVolumeCount}/${tocTree.volumes.length} 卷`
+                    : ''}
+                </span>
+              </div>
+              {activeVolume && (
+                <button
+                  type="button"
+                  className="section-link"
+                  onClick={() => handleSelectVolumeCard(activeVolume)}
+                >
+                  当前：{activeVolume.shortLabel} →
+                </button>
+              )}
+            </div>
+            <div ref={volumeStripRef} className="detail-vol-cards">
+              {tocTree.volumes.map((vol) => {
+                const vp = volumeProgressMap.get(vol.pos);
+                const isReading = vp?.status === 'reading';
+                const isDone = vp?.status === 'finished';
+                return (
+                  <button
+                    key={vol.pos}
+                    ref={isReading ? activeVolumeCardRef : undefined}
+                    type="button"
+                    className={`detail-vol-card ${isReading ? 'is-reading' : ''} ${
+                      isDone ? 'is-done' : ''
+                    }`}
+                    onClick={() => handleSelectVolumeCard(vol)}
+                  >
+                    {vol.coverEntry ? (
+                      <div className="detail-vol-card-cover">
+                        <img
+                          src={getEpubEntryUrl(book.id, vol.coverEntry, shortSha)}
+                          alt=""
+                          loading="lazy"
+                        />
+                      </div>
+                    ) : (
+                      <div
+                        className="detail-vol-card-num"
+                        style={{
+                          background: `linear-gradient(145deg, ${book.coverPalette[0]}, ${book.coverPalette[1]})`,
+                          color: book.coverPalette[2] || '#FAF9F6',
+                        }}
+                      >
+                        <span>{String(vol.ordinal).padStart(2, '0')}</span>
+                      </div>
+                    )}
+                    <div className="detail-vol-card-body">
+                      <div className="detail-vol-card-top">
+                        <span className="detail-vol-card-short">{vol.shortLabel}</span>
+                        {isDone ? (
+                          <span className="detail-vol-card-status is-done">
+                            <Check size={10} /> 已读
+                          </span>
+                        ) : isReading && vp ? (
+                          <span className="detail-vol-card-status is-reading">{vp.percent}%</span>
+                        ) : (
+                          <span className="detail-vol-card-status">未读</span>
+                        )}
+                      </div>
+                      <div className="detail-vol-card-title">{vol.subtitle || vol.title}</div>
+                      <div className="detail-vol-card-meta">
+                        {vol.chapterCount} 章
+                        {vol.wordCount > 0 ? ` · ${formatWordCount(vol.wordCount)}` : ''}
+                      </div>
+                      <div className="detail-vol-card-bar">
+                        <div
+                          className="detail-vol-card-bar-fill"
+                          style={{ width: `${vp?.percent ?? 0}%` }}
+                        />
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         <div className={`detail-tab-panel ${activeTab === 'toc' ? 'is-toc' : ''}`}>
           {activeTab === 'toc' && (
@@ -621,119 +1165,213 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
                   {tocError ? '目录解析失败，可在阅读器中查看。' : '本书暂无可解析的目录大纲。'}
                 </div>
               )}
-              {visibleChapters.length > 0 && (
+
+              {/* Search / Chapter-Number Quick-Jump Results */}
+              {!tocLoading && tocSearchResult && (
                 <div className="detail-toc-list">
-                  {visibleChapters.map((ch, idx) => {
-                    const globalPos = (tocItems.length > TOC_BUCKET_SIZE ? safeBucket * TOC_BUCKET_SIZE : 0) + idx;
-                    const isActive = globalPos === activeTocPos && book.progressPercent > 0;
-                    const depth = Math.min(3, ch.depth ?? 0);
-                    return (
-                      <button
-                        key={`${ch.index}-${ch.href ?? globalPos}`}
-                        ref={isActive ? activeTocItemRef : undefined}
-                        type="button"
-                        className={`detail-toc-item depth-${depth} ${isActive ? 'active' : ''} ${hasNestedToc && depth === 0 ? 'is-section-head' : ''} ${isActive && locatingActive ? 'is-locating' : ''}`}
-                        style={{ '--toc-depth': depth } as React.CSSProperties}
-                        aria-current={isActive ? 'location' : undefined}
-                        onClick={() => onOpenReader({ chapterIndex: ch.index, href: ch.href })}
-                      >
-                        <span className="detail-toc-title">{ch.title}</span>
-                        {isActive ? (
-                          <span key={`badge-${locatePulseSeq}`} className="detail-toc-badge">
-                            当前阅读
-                          </span>
-                        ) : (
-                          <span className="detail-toc-hint">点击跳转</span>
-                        )}
-                      </button>
-                    );
-                  })}
+                  {tocSearchResult.numericMatch && (
+                    <button
+                      type="button"
+                      className="detail-toc-item detail-toc-quickjump"
+                      onClick={() =>
+                        onOpenReader({
+                          chapterIndex: tocSearchResult.numericMatch!.item.index,
+                          href: tocSearchResult.numericMatch!.item.href,
+                        })
+                      }
+                    >
+                      <span className="detail-toc-title-group">
+                        <span className="detail-toc-badge">直达第 {tocSearchResult.query} 章</span>
+                        <span className="detail-toc-title">
+                          {tocSearchResult.numericMatch.item.title}
+                        </span>
+                      </span>
+                      <span className="detail-toc-hint" style={{ opacity: 0.85 }}>
+                        立即阅读 →
+                      </span>
+                    </button>
+                  )}
+                  {tocSearchResult.items.length === 0 && !tocSearchResult.numericMatch ? (
+                    <div className="detail-toc-empty">
+                      未找到包含「{tocSearchResult.query}」的章节。
+                    </div>
+                  ) : (
+                    <>
+                      {tocSearchResult.items.map((node) => renderLeafRow(node, 0, tocTree.hasVolumes))}
+                      {tocSearchResult.total > tocSearchResult.items.length && (
+                        <div className="detail-toc-empty" style={{ textAlign: 'center' }}>
+                          仅展示前 {tocSearchResult.items.length} 条，共命中 {tocSearchResult.total} 条，请进一步缩小关键词。
+                        </div>
+                      )}
+                    </>
+                  )}
                 </div>
               )}
-              {tocItems.length > TOC_BUCKET_SIZE && (
-                <div className="detail-toc-footer">
-                  <span className="detail-toc-footer-meta">
-                    第 {safeBucket * TOC_BUCKET_SIZE + 1} – {Math.min(tocItems.length, (safeBucket + 1) * TOC_BUCKET_SIZE)} 章，共 {tocItems.length.toLocaleString()} 章
-                  </span>
-                  <div className="detail-toc-footer-actions">
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      disabled={safeBucket <= 0}
-                      onClick={() => handleChangeTocBucket(safeBucket - 1)}
-                    >
-                      <ChevronLeft size={14} /> 上一组
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      disabled={safeBucket >= bucketCount - 1}
-                      onClick={() => handleChangeTocBucket(safeBucket + 1)}
-                    >
-                      下一组 <ChevronRight size={14} />
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      onClick={scrollToDetailSectionTop}
-                      title="回到目录顶部"
-                    >
-                      <ArrowUp size={14} /> 回到顶部
-                    </button>
-                  </div>
+
+              {/* Collapsible Volume Tree */}
+              {!tocLoading && !tocSearchResult && tocTree.hasNested && (
+                <div className="detail-toc-tree">
+                  {orderedRoots.map((root) => renderTreeNode(root, 0))}
                 </div>
+              )}
+
+              {/* Flat TOC Mode (e.g. Harry Potter or unvolumed books) */}
+              {!tocLoading && !tocSearchResult && !tocTree.hasNested && visibleFlatNodes.length > 0 && (
+                <>
+                  <div className="detail-toc-list">
+                    {visibleFlatNodes.map((node) => renderLeafRow(node, 0, false))}
+                  </div>
+                  {orderedFlatToc.length > TOC_BUCKET_SIZE && (
+                    <div className="detail-toc-footer">
+                      <span className="detail-toc-footer-meta">
+                        第 {safeBucket * TOC_BUCKET_SIZE + 1} –{' '}
+                        {Math.min(orderedFlatToc.length, (safeBucket + 1) * TOC_BUCKET_SIZE)} 章，共{' '}
+                        {orderedFlatToc.length.toLocaleString()} 章
+                      </span>
+                      <div className="detail-toc-footer-actions">
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          disabled={safeBucket <= 0}
+                          onClick={() => handleChangeTocBucket(safeBucket - 1)}
+                        >
+                          <ChevronLeft size={14} /> 上一组
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          disabled={safeBucket >= bucketCount - 1}
+                          onClick={() => handleChangeTocBucket(safeBucket + 1)}
+                        >
+                          下一组 <ChevronRight size={14} />
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          onClick={scrollToDetailSectionTop}
+                          title="回到目录顶部"
+                        >
+                          <ArrowUp size={14} /> 回到顶部
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </>
               )}
             </div>
           )}
 
           {activeTab === 'bookmarks' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              {bookmarks.length === 0 ? (
-                <div style={{ color: 'var(--ui-text-secondary)', fontSize: 13 }}>暂无书签，可在阅读器内点击书签图标添加。</div>
-              ) : (
-                bookmarks.map((bm) => (
+              {tocTree.hasVolumes && activeVolume && bookmarks.length > 0 && (
+                <div className="pill-group" style={{ marginBottom: 4 }}>
                   <button
-                    key={bm.id}
-                    style={{
-                      textAlign: 'left',
-                      padding: 12,
-                      borderRadius: 8,
-                      border: '1px solid var(--ui-border)',
-                    }}
-                    onClick={() => onOpenReader({ chapterIndex: bm.chapterIndex, sectionPage: bm.sectionPage, cfi: bm.cfi })}
+                    type="button"
+                    className={`filter-pill ${bookmarkScope === 'all' ? 'active' : ''}`}
+                    onClick={() => setBookmarkScope('all')}
                   >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: 'var(--ui-accent)', marginBottom: 4 }}>
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                        <BookmarkIcon size={12} /> {bm.chapterTitle}
-                      </span>
-                      <span>{bm.percent}%</span>
-                    </div>
-                    <div style={{ fontSize: 13, lineHeight: 1.5 }}>{bm.excerpt}</div>
+                    全部 ({bookmarks.length})
                   </button>
-                ))
+                  <button
+                    type="button"
+                    className={`filter-pill ${bookmarkScope === 'volume' ? 'active' : ''}`}
+                    onClick={() => setBookmarkScope('volume')}
+                  >
+                    当前卷 · {activeVolume.shortLabel}
+                  </button>
+                </div>
+              )}
+              {filteredBookmarks.length === 0 ? (
+                <div style={{ color: 'var(--ui-text-secondary)', fontSize: 13 }}>
+                  {bookmarks.length === 0
+                    ? '暂无书签，可在阅读器内点击书签图标添加。'
+                    : '当前卷暂无书签。'}
+                </div>
+              ) : (
+                filteredBookmarks.map((bm) => {
+                  const vol = tocTree.hasVolumes ? findVolumeForSpine(tocTree, bm.chapterIndex) : null;
+                  return (
+                    <button
+                      key={bm.id}
+                      style={{
+                        textAlign: 'left',
+                        padding: 12,
+                        borderRadius: 8,
+                        border: '1px solid var(--ui-border)',
+                      }}
+                      onClick={() =>
+                        onOpenReader({
+                          chapterIndex: bm.chapterIndex,
+                          sectionPage: bm.sectionPage,
+                          cfi: bm.cfi,
+                        })
+                      }
+                    >
+                      <div
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          fontSize: 12,
+                          color: 'var(--ui-accent)',
+                          marginBottom: 4,
+                          gap: 8,
+                        }}
+                      >
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
+                          <BookmarkIcon size={12} style={{ flexShrink: 0 }} />
+                          {vol && <span className="detail-toc-vol-tag">{vol.shortLabel}</span>}
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {bm.chapterTitle}
+                          </span>
+                        </span>
+                        <span style={{ flexShrink: 0 }}>{bm.percent}%</span>
+                      </div>
+                      <div style={{ fontSize: 13, lineHeight: 1.5 }}>{bm.excerpt}</div>
+                    </button>
+                  );
+                })
               )}
             </div>
           )}
 
           {activeTab === 'file' && (
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 14, fontSize: 13 }}>
-              <div>
-                <div style={{ color: 'var(--ui-text-secondary)', fontSize: 12 }}>原始文件名</div>
-                <div style={{ fontWeight: 500, marginTop: 2 }}>{book.originalFilename}</div>
-              </div>
-              <div>
-                <div style={{ color: 'var(--ui-text-secondary)', fontSize: 12 }}>体量 / 目录</div>
-                <div style={{ fontWeight: 500, marginTop: 2 }}>
-                  {formatWordCount(book.wordCount)} · {displayTocCount > 0 ? `${displayTocCount.toLocaleString()} 章` : '—'} · {formatBytes(book.fileSizeBytes)}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 14, fontSize: 13 }}>
+                <div>
+                  <div style={{ color: 'var(--ui-text-secondary)', fontSize: 12 }}>原始文件名</div>
+                  <div style={{ fontWeight: 500, marginTop: 2 }}>{book.originalFilename}</div>
+                </div>
+                <div>
+                  <div style={{ color: 'var(--ui-text-secondary)', fontSize: 12 }}>体量 / 结构</div>
+                  <div style={{ fontWeight: 500, marginTop: 2 }}>
+                    {formatWordCount(book.wordCount)}
+                    {structureLabel ? ` · ${structureLabel}` : ''}
+                    {` · ${formatBytes(book.fileSizeBytes)}`}
+                  </div>
+                </div>
+                <div>
+                  <div style={{ color: 'var(--ui-text-secondary)', fontSize: 12 }}>累计阅读时长</div>
+                  <div style={{ fontWeight: 500, marginTop: 2 }}>
+                    {book.readingSeconds > 0 ? formatDuration(book.readingSeconds) : '尚未开始'}
+                  </div>
+                </div>
+                <div>
+                  <div style={{ color: 'var(--ui-text-secondary)', fontSize: 12 }}>SHA-256 指纹</div>
+                  <div style={{ fontFamily: 'monospace', fontSize: 12, wordBreak: 'break-all', marginTop: 2 }}>
+                    {book.sha256}
+                  </div>
                 </div>
               </div>
               <div>
-                <div style={{ color: 'var(--ui-text-secondary)', fontSize: 12 }}>累计阅读时长</div>
-                <div style={{ fontWeight: 500, marginTop: 2 }}>{book.readingSeconds > 0 ? formatDuration(book.readingSeconds) : '尚未开始'}</div>
-              </div>
-              <div>
-                <div style={{ color: 'var(--ui-text-secondary)', fontSize: 12 }}>SHA-256 指纹</div>
-                <div style={{ fontFamily: 'monospace', fontSize: 12, wordBreak: 'break-all', marginTop: 2 }}>{book.sha256}</div>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={reindexing}
+                  onClick={() => void handleReindexClick()}
+                >
+                  <RefreshCw size={14} className={reindexing ? 'spin' : ''} />
+                  {reindexing ? '正在重解析目录…' : '重新解析目录与分卷统计'}
+                </button>
               </div>
             </div>
           )}

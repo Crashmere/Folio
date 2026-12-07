@@ -47,21 +47,26 @@ type Book struct {
 	CoverURL            string           `json:"coverUrl,omitempty"`
 	EpubURL             string           `json:"epubUrl"`
 	CoverPalette        [3]string        `json:"coverPalette"`
-	PageCount           int              `json:"pageCount"`
-	WordCount           int              `json:"wordCount"`
-	ProgressPercent     int              `json:"progressPercent"`
-	CurrentChapterIndex int              `json:"currentChapterIndex"`
-	CurrentChapterTitle string           `json:"currentChapterTitle,omitempty"`
-	LastCfi             string           `json:"lastCfi,omitempty"`
-	ReadingSeconds      int              `json:"readingSeconds"`
-	LastReadAt          string           `json:"lastReadAt,omitempty"`
-	AddedAt             string           `json:"addedAt"`
-	UpdatedAt           string           `json:"updatedAt"`
-	TrashedAt           string           `json:"trashedAt,omitempty"`
-	IndexStatus         string           `json:"indexStatus"`
-	TOCCount            int              `json:"tocCount,omitempty"`
-	TOC                 []ingest.TocItem `json:"toc,omitempty"`
-	Chapters            []Chapter        `json:"chapters"`
+	PageCount            int              `json:"pageCount"`
+	WordCount            int              `json:"wordCount"`
+	ProgressPercent      int              `json:"progressPercent"`
+	ProgressExact        float64          `json:"progressExact,omitempty"`
+	CurrentChapterIndex  int              `json:"currentChapterIndex"`
+	CurrentChapterTitle  string           `json:"currentChapterTitle,omitempty"`
+	CurrentVolumeTitle   string           `json:"currentVolumeTitle,omitempty"`
+	CurrentVolumePercent int              `json:"currentVolumePercent,omitempty"`
+	LastCfi              string           `json:"lastCfi,omitempty"`
+	ReadingSeconds       int              `json:"readingSeconds"`
+	LastReadAt           string           `json:"lastReadAt,omitempty"`
+	AddedAt              string           `json:"addedAt"`
+	UpdatedAt            string           `json:"updatedAt"`
+	TrashedAt            string           `json:"trashedAt,omitempty"`
+	IndexStatus          string           `json:"indexStatus"`
+	VolumeCount          int              `json:"volumeCount,omitempty"`
+	ChapterCount         int              `json:"chapterCount,omitempty"`
+	TOCCount             int              `json:"tocCount,omitempty"`
+	TOC                  []ingest.TocItem `json:"toc,omitempty"`
+	Chapters             []Chapter        `json:"chapters"`
 }
 
 type Chapter struct {
@@ -173,13 +178,13 @@ type BookPatch struct {
 }
 
 type ProgressInput struct {
-	Locator      string `json:"locator"`
-	Cfi          string `json:"cfi"`
-	ChapterIndex int    `json:"chapterIndex"`
-	ChapterTitle string `json:"chapterTitle"`
-	Percent      int    `json:"percent"`
-	DeviceLabel  string `json:"deviceLabel"`
-	UpdatedAt    string `json:"updatedAt"`
+	Locator      string  `json:"locator"`
+	Cfi          string  `json:"cfi"`
+	ChapterIndex int     `json:"chapterIndex"`
+	ChapterTitle string  `json:"chapterTitle"`
+	Percent      float64 `json:"percent"`
+	DeviceLabel  string  `json:"deviceLabel"`
+	UpdatedAt    string  `json:"updatedAt"`
 }
 
 type BookmarkInput struct {
