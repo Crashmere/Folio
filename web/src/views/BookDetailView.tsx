@@ -109,6 +109,7 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
   const volumeStripRef = useRef<HTMLDivElement | null>(null);
   const activeVolumeCardRef = useRef<HTMLButtonElement | null>(null);
   const detailSectionRef = useRef<HTMLElement | null>(null);
+  const tabsBarRef = useRef<HTMLDivElement | null>(null);
   const activeTocItemRef = useRef<HTMLButtonElement | null>(null);
   const locateTimerRef = useRef<number | null>(null);
 
@@ -356,6 +357,28 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
     }, 1400);
   }, [pendingLocateActive, activeTab, activeTocPos, safeBucket, orderedFlatToc, tocTree.hasNested]);
 
+  // Keep sticky volume headers aligned flush beneath .detail-tabs-bar (desktop) or .topbar (mobile)
+  useLayoutEffect(() => {
+    const section = detailSectionRef.current;
+    const tabsBar = tabsBarRef.current;
+    if (!section || !tabsBar) return;
+    const updateOffset = () => {
+      const topbarH =
+        parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--topbar-height')) || 60;
+      const isTabsSticky = getComputedStyle(tabsBar).position === 'sticky';
+      const tabsH = isTabsSticky ? Math.round(tabsBar.getBoundingClientRect().height) : 0;
+      section.style.setProperty('--detail-vol-sticky-top', `${Math.round(topbarH) + tabsH}px`);
+    };
+    updateOffset();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateOffset) : null;
+    ro?.observe(tabsBar);
+    window.addEventListener('resize', updateOffset);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', updateOffset);
+    };
+  }, [activeTab, tocLoading, tocItems.length, tocTree.hasNested]);
+
   // Center active volume card in horizontal volume overview strip
   useLayoutEffect(() => {
     const strip = volumeStripRef.current;
@@ -394,12 +417,30 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
   };
 
   const toggleNodeExpand = (pos: number) => {
+    const collapsing = expandedNodes.has(pos);
+    let stuckDelta = 0;
+    if (collapsing) {
+      const groupEl = detailSectionRef.current?.querySelector(`[data-vol-group-pos="${pos}"]`) as HTMLElement | null;
+      if (groupEl) {
+        const stickyTop =
+          parseFloat(detailSectionRef.current?.style.getPropertyValue('--detail-vol-sticky-top') || '') || 112;
+        const rect = groupEl.getBoundingClientRect();
+        if (rect.top < stickyTop) {
+          stuckDelta = rect.top - stickyTop - 8;
+        }
+      }
+    }
     setExpandedNodes((prev) => {
       const next = new Set(prev);
       if (next.has(pos)) next.delete(pos);
       else next.add(pos);
       return next;
     });
+    if (stuckDelta < 0) {
+      window.requestAnimationFrame(() => {
+        window.scrollBy({ top: stuckDelta, behavior: 'auto' });
+      });
+    }
   };
 
   const handleToggleExpandAll = () => {
@@ -595,6 +636,7 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
     return (
       <div
         key={`group-${node.pos}`}
+        data-vol-group-pos={node.pos}
         className={`detail-vol-group depth-${Math.min(2, displayDepth)} ${
           isReadingHere ? 'is-reading' : ''
         } ${pulsingVolPos === node.pos ? 'is-pulsing' : ''}`}
@@ -954,7 +996,7 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
 
       {/* Bottom Tabs: TOC / Bookmarks / File Info */}
       <section ref={detailSectionRef} className="detail-bottom-section">
-        <div className="detail-tabs-bar">
+        <div ref={tabsBarRef} className="detail-tabs-bar">
           <div className="segmented">
             <button className={activeTab === 'toc' ? 'active' : ''} onClick={() => handleSelectTab('toc')}>
               目录大纲{structureLabel ? ` (${structureLabel})` : ''}

@@ -5766,7 +5766,7 @@ button.stat-card:active {
   border: 1px solid var(--ui-border);
   border-radius: 12px;
   background: var(--ui-surface);
-  overflow: hidden;
+  scroll-margin-top: calc(var(--detail-vol-sticky-top, 112px) + 8px);
   transition: border-color 180ms ease, box-shadow 180ms ease;
 }
 
@@ -5792,17 +5792,40 @@ button.stat-card:active {
   justify-content: space-between;
   gap: 10px;
   padding: 11px 14px;
+  border-radius: 11px;
   background: transparent;
-  transition: background-color 140ms ease;
+  scroll-margin-top: calc(var(--detail-vol-sticky-top, 112px) + 8px);
+  transition: background-color 140ms ease, box-shadow 140ms ease;
 }
 
 .detail-vol-header.is-expanded {
+  border-radius: 11px 11px 0 0;
   border-bottom: 1px solid var(--ui-border);
-  background: color-mix(in srgb, var(--ui-accent) 4%, transparent);
+  background: color-mix(in srgb, var(--ui-accent) 4%, var(--ui-surface));
+}
+
+.detail-vol-group.depth-0 > .detail-vol-header.is-expanded {
+  position: sticky;
+  top: var(--detail-vol-sticky-top, calc(var(--topbar-height) + 52px));
+  z-index: 6;
+  background: color-mix(in srgb, var(--ui-accent) 5%, color-mix(in srgb, var(--ui-surface) 94%, transparent));
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  box-shadow: 0 1px 0 var(--ui-border), 0 4px 12px rgba(0, 0, 0, 0.04);
+}
+
+[data-ui-theme="dark"] .detail-vol-group.depth-0 > .detail-vol-header.is-expanded {
+  background: color-mix(in srgb, var(--ui-accent) 8%, color-mix(in srgb, var(--ui-surface) 94%, transparent));
+  box-shadow: 0 1px 0 var(--ui-border), 0 4px 14px rgba(0, 0, 0, 0.24);
+}
+
+.detail-vol-group.depth-1 > .detail-vol-header.is-expanded,
+.detail-vol-group.depth-2 > .detail-vol-header.is-expanded {
+  border-radius: 8px 8px 0 0;
 }
 
 .detail-vol-header.is-active-self {
-  background: color-mix(in srgb, var(--ui-accent) 10%, transparent);
+  background: color-mix(in srgb, var(--ui-accent) 10%, var(--ui-surface));
 }
 
 .detail-vol-toggle {
@@ -5900,6 +5923,15 @@ button.stat-card:active {
 
 .detail-vol-children {
   padding: 4px 0;
+  border-radius: 0 0 11px 11px;
+}
+
+.detail-vol-children .detail-toc-item {
+  scroll-margin-top: calc(var(--detail-vol-sticky-top, 112px) + 56px);
+}
+
+.detail-vol-children > .detail-toc-item:last-child {
+  border-radius: 0 0 11px 11px;
 }
 
 .detail-vol-subpager {
