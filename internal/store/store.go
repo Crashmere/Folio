@@ -12,6 +12,7 @@ import (
 	"io"
 	"log"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -48,6 +49,7 @@ var validHighlightColors = map[string]bool{
 
 type Store struct {
 	db      *sql.DB
+	rdb     *sql.DB
 	dataDir string
 	prefix  string
 
@@ -91,6 +93,26 @@ func openStore(dataDir, prefix string, startIndexer bool) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+
+	roURI := (&url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(dbPath),
+		RawQuery: "mode=ro&_pragma=busy_timeout(5000)&_pragma=query_only(ON)",
+	}).String()
+	rdb, err := sql.Open("sqlite", roURI)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	rdb.SetMaxOpenConns(8)
+	rdb.SetMaxIdleConns(4)
+	if err := rdb.Ping(); err != nil {
+		rdb.Close()
+		db.Close()
+		return nil, err
+	}
+	s.rdb = rdb
+
 	if startIndexer {
 		s.bgCtx, s.bgCancel = context.WithCancel(context.Background())
 		s.bgDone = make(chan struct{})
@@ -106,10 +128,18 @@ func (s *Store) Close() error {
 		s.bgCancel()
 		<-s.bgDone
 	}
-	if s.db != nil {
-		return s.db.Close()
+	var firstErr error
+	if s.rdb != nil {
+		if err := s.rdb.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
-	return nil
+	if s.db != nil {
+		if err := s.db.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 func (s *Store) DataDir() string {
@@ -118,7 +148,7 @@ func (s *Store) DataDir() string {
 
 func (s *Store) Ping(ctx context.Context) error {
 	var v int
-	return s.db.QueryRowContext(ctx, "SELECT 1").Scan(&v)
+	return s.rdb.QueryRowContext(ctx, "SELECT 1").Scan(&v)
 }
 
 func Check(ctx context.Context, dataDir string) (map[string]any, error) {
@@ -566,7 +596,7 @@ func (s *Store) listBooksInternal(ctx context.Context, includeAll bool, scope st
 
 	// Tags lookup
 	tagMap := map[string][]string{}
-	tRows, err := s.db.QueryContext(ctx, `
+	tRows, err := s.rdb.QueryContext(ctx, `
 		SELECT bt.book_id, t.name
 		FROM book_tags bt
 		JOIN tags t ON t.id = bt.tag_id
@@ -589,7 +619,7 @@ func (s *Store) listBooksInternal(ctx context.Context, includeAll bool, scope st
 
 	// Reading seconds lookup
 	secMap := map[string]int{}
-	sRows, err := s.db.QueryContext(ctx, `
+	sRows, err := s.rdb.QueryContext(ctx, `
 		SELECT rs.book_id, COALESCE(SUM(rs.active_seconds), 0)
 		FROM reading_sessions rs
 		JOIN books b ON b.id = rs.book_id
@@ -615,7 +645,7 @@ func (s *Store) listBooksInternal(ctx context.Context, includeAll bool, scope st
 			b.id, b.sha256, b.format, b.original_filename, b.file_size,
 			b.title, b.author, b.series, b.series_index, b.publisher, b.published_date,
 			b.language, b.description, b.shelf_status, b.hidden, b.cover_source, b.cover_path,
-			b.cover_palette, b.page_count, b.word_count, b.toc_json, b.index_status,
+			b.cover_palette, b.page_count, b.word_count, COALESCE(json_array_length(b.toc_json), 0), b.index_status,
 			b.trashed_at, b.created_at, b.updated_at,
 			COALESCE(rp.locator, ''), COALESCE(rp.chapter_index, 0), COALESCE(rp.chapter_title, ''),
 			COALESCE(rp.percent, 0), COALESCE(rp.updated_at, '')
@@ -624,7 +654,7 @@ func (s *Store) listBooksInternal(ctx context.Context, includeAll bool, scope st
 		WHERE b.hidden = ?
 		ORDER BY b.created_at DESC
 	`
-	rows, err := s.db.QueryContext(ctx, query, hiddenFlag)
+	rows, err := s.rdb.QueryContext(ctx, query, hiddenFlag)
 	if err != nil {
 		return nil, err
 	}
@@ -649,28 +679,33 @@ type rowScanner interface {
 
 func (s *Store) scanBookRow(sc rowScanner, tagMap map[string][]string, secMap map[string]int, includeTOC bool) (Book, error) {
 	var (
-		b            Book
-		hiddenInt    int
-		series       sql.NullString
-		seriesIdx    sql.NullFloat64
-		publisher    sql.NullString
-		pubDate      sql.NullString
-		lang         sql.NullString
-		coverPath    sql.NullString
-		paletteJSON  string
-		tocJSON      string
-		trashedAt    sql.NullString
-		rpLocator    string
-		rpChapIdx    int
-		rpChapTitle  string
-		rpPercent    float64
-		rpUpdatedAt  string
+		b           Book
+		hiddenInt   int
+		series      sql.NullString
+		seriesIdx   sql.NullFloat64
+		publisher   sql.NullString
+		pubDate     sql.NullString
+		lang        sql.NullString
+		coverPath   sql.NullString
+		paletteJSON string
+		tocJSON     string
+		tocCount    int
+		trashedAt   sql.NullString
+		rpLocator   string
+		rpChapIdx   int
+		rpChapTitle string
+		rpPercent   float64
+		rpUpdatedAt string
 	)
+	var tocDest any = &tocCount
+	if includeTOC {
+		tocDest = &tocJSON
+	}
 	err := sc.Scan(
 		&b.ID, &b.SHA256, &b.Format, &b.OriginalFilename, &b.FileSizeBytes,
 		&b.Title, &b.Author, &series, &seriesIdx, &publisher, &pubDate,
 		&lang, &b.Description, &b.ShelfStatus, &hiddenInt, &b.CoverSource, &coverPath,
-		&paletteJSON, &b.PageCount, &b.WordCount, &tocJSON, &b.IndexStatus,
+		&paletteJSON, &b.PageCount, &b.WordCount, tocDest, &b.IndexStatus,
 		&trashedAt, &b.AddedAt, &b.UpdatedAt,
 		&rpLocator, &rpChapIdx, &rpChapTitle, &rpPercent, &rpUpdatedAt,
 	)
@@ -715,14 +750,16 @@ func (s *Store) scanBookRow(sc rowScanner, tagMap map[string][]string, secMap ma
 	if err := json.Unmarshal([]byte(paletteJSON), &b.CoverPalette); err != nil || b.CoverPalette[0] == "" {
 		b.CoverPalette = ingest.DefaultPalette(b.Title + "|" + b.Author)
 	}
-	if tocJSON != "" && tocJSON != "[]" {
-		var toc []ingest.TocItem
-		if err := json.Unmarshal([]byte(tocJSON), &toc); err == nil {
-			b.TOCCount = len(toc)
-			if includeTOC {
+	if includeTOC {
+		if tocJSON != "" && tocJSON != "[]" {
+			var toc []ingest.TocItem
+			if err := json.Unmarshal([]byte(tocJSON), &toc); err == nil {
+				b.TOCCount = len(toc)
 				b.TOC = toc
 			}
 		}
+	} else {
+		b.TOCCount = tocCount
 	}
 	if tags := tagMap[b.ID]; len(tags) > 0 {
 		b.Tags = tags
@@ -745,11 +782,11 @@ type sqlQueryer interface {
 }
 
 func (s *Store) GetBook(ctx context.Context, id string) (*Book, error) {
-	return s.getBookWith(ctx, s.db, id, "", true)
+	return s.getBookWith(ctx, s.rdb, id, "", true)
 }
 
 func (s *Store) GetBookScoped(ctx context.Context, id, scope string) (*Book, error) {
-	return s.getBookWith(ctx, s.db, id, NormalizeScope(scope), true)
+	return s.getBookWith(ctx, s.rdb, id, NormalizeScope(scope), true)
 }
 
 func (s *Store) getBookWith(ctx context.Context, q sqlQueryer, id, scope string, includeTOC bool) (*Book, error) {
@@ -777,12 +814,16 @@ func (s *Store) getBookWith(ctx context.Context, q sqlQueryer, id, scope string,
 	var secs int
 	_ = q.QueryRowContext(ctx, `SELECT COALESCE(SUM(active_seconds), 0) FROM reading_sessions WHERE book_id = ?`, id).Scan(&secs)
 
+	tocExpr := `COALESCE(json_array_length(b.toc_json), 0)`
+	if includeTOC {
+		tocExpr = `b.toc_json`
+	}
 	query := `
 		SELECT
 			b.id, b.sha256, b.format, b.original_filename, b.file_size,
 			b.title, b.author, b.series, b.series_index, b.publisher, b.published_date,
 			b.language, b.description, b.shelf_status, b.hidden, b.cover_source, b.cover_path,
-			b.cover_palette, b.page_count, b.word_count, b.toc_json, b.index_status,
+			b.cover_palette, b.page_count, b.word_count, ` + tocExpr + `, b.index_status,
 			b.trashed_at, b.created_at, b.updated_at,
 			COALESCE(rp.locator, ''), COALESCE(rp.chapter_index, 0), COALESCE(rp.chapter_title, ''),
 			COALESCE(rp.percent, 0), COALESCE(rp.updated_at, '')
@@ -807,7 +848,7 @@ func (s *Store) getBookWith(ctx context.Context, q sqlQueryer, id, scope string,
 
 func (s *Store) GetBookFileMeta(ctx context.Context, id string) (sha, format, origName, coverRel string, err error) {
 	var cp sql.NullString
-	err = s.db.QueryRowContext(ctx, `SELECT sha256, format, original_filename, cover_path FROM books WHERE id = ?`, id).
+	err = s.rdb.QueryRowContext(ctx, `SELECT sha256, format, original_filename, cover_path FROM books WHERE id = ?`, id).
 		Scan(&sha, &format, &origName, &cp)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", "", "", ErrNotFound
@@ -1069,12 +1110,12 @@ func (s *Store) PurgeBooks(ctx context.Context, ids []string, scope string) (int
 // Chapters for TXT / MD reader
 func (s *Store) ListChapters(ctx context.Context, bookID string) ([]Chapter, error) {
 	var exists int
-	if err := s.db.QueryRowContext(ctx, `SELECT 1 FROM books WHERE id = ?`, bookID).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+	if err := s.rdb.QueryRowContext(ctx, `SELECT 1 FROM books WHERE id = ?`, bookID).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	} else if err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT chapter_index, title, content FROM book_chapters
 		WHERE book_id = ? ORDER BY chapter_index ASC`, bookID)
 	if err != nil {
@@ -1095,7 +1136,7 @@ func (s *Store) ListChapters(ctx context.Context, bookID string) ([]Chapter, err
 
 func (s *Store) GetChapter(ctx context.Context, bookID string, index int) (*Chapter, error) {
 	var ch Chapter
-	err := s.db.QueryRowContext(ctx, `
+	err := s.rdb.QueryRowContext(ctx, `
 		SELECT chapter_index, title, content FROM book_chapters
 		WHERE book_id = ? AND chapter_index = ?`, bookID, index).Scan(&ch.Index, &ch.Title, &ch.Content)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1199,11 +1240,11 @@ func (s *Store) listBookmarksInternal(ctx context.Context, bookID, scope string)
 	var rows *sql.Rows
 	var err error
 	if bookID != "" {
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = s.rdb.QueryContext(ctx, `
 			SELECT id, book_id, locator, chapter_index, chapter_title, page_number, section_page, excerpt, percent, created_at
 			FROM bookmarks WHERE book_id = ? ORDER BY created_at DESC`, bookID)
 	} else {
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = s.rdb.QueryContext(ctx, `
 			SELECT bm.id, bm.book_id, bm.locator, bm.chapter_index, bm.chapter_title, bm.page_number, bm.section_page, bm.excerpt, bm.percent, bm.created_at
 			FROM bookmarks bm
 			JOIN books b ON b.id = bm.book_id
@@ -1297,11 +1338,11 @@ func (s *Store) listHighlightsInternal(ctx context.Context, bookID, scope string
 	var rows *sql.Rows
 	var err error
 	if bookID != "" {
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = s.rdb.QueryContext(ctx, `
 			SELECT id, book_id, chapter_index, cfi, chapter_title, page_number, text, note, color, created_at
 			FROM highlights WHERE book_id = ? ORDER BY created_at DESC`, bookID)
 	} else {
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = s.rdb.QueryContext(ctx, `
 			SELECT hl.id, hl.book_id, hl.chapter_index, hl.cfi, hl.chapter_title, hl.page_number, hl.text, hl.note, hl.color, hl.created_at
 			FROM highlights hl
 			JOIN books b ON b.id = hl.book_id
@@ -1436,7 +1477,7 @@ func (s *Store) SearchBook(ctx context.Context, bookID, query string) ([]SearchM
 		return []SearchMatch{}, nil
 	}
 	var indexStatus string
-	if err := s.db.QueryRowContext(ctx, `SELECT index_status FROM books WHERE id = ?`, bookID).Scan(&indexStatus); errors.Is(err, sql.ErrNoRows) {
+	if err := s.rdb.QueryRowContext(ctx, `SELECT index_status FROM books WHERE id = ?`, bookID).Scan(&indexStatus); errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	} else if err != nil {
 		return nil, err
@@ -1446,7 +1487,7 @@ func (s *Store) SearchBook(ctx context.Context, bookID, query string) ([]SearchM
 	if indexStatus == "ready" && utf8.RuneCountInString(q) >= 3 {
 		// Quote query for literal FTS5 phrase matching
 		escaped := `"` + strings.ReplaceAll(q, `"`, `""`) + `"`
-		rows, err := s.db.QueryContext(ctx, `
+		rows, err := s.rdb.QueryContext(ctx, `
 			SELECT chapter_index, title, snippet(book_fts, 3, '', '', '…', 20)
 			FROM book_fts
 			WHERE book_id = ? AND book_fts MATCH ?
@@ -1467,7 +1508,7 @@ func (s *Store) SearchBook(ctx context.Context, bookID, query string) ([]SearchM
 
 	// Short query (< 3 runes) or FTS fallback: LIKE scan on book_chapters
 	likeArg := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT chapter_index, title, content
 		FROM book_chapters
 		WHERE book_id = ? AND (content LIKE ? ESCAPE '\' OR title LIKE ? ESCAPE '\')
@@ -1596,7 +1637,7 @@ func (s *Store) DailyStats(ctx context.Context, days int, scope string) ([]Daily
 	}
 
 	sinceUTC := startDay.Add(-24 * time.Hour).UTC().Format(time.RFC3339)
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT rs.book_id, rs.ended_at, rs.active_seconds
 		FROM reading_sessions rs
 		JOIN books b ON b.id = rs.book_id
@@ -1649,7 +1690,7 @@ func (s *Store) DailyStats(ctx context.Context, days int, scope string) ([]Daily
 
 func (s *Store) AnnualGoal(ctx context.Context) int {
 	var raw string
-	if err := s.db.QueryRowContext(ctx, `SELECT value FROM kv_settings WHERE key = 'annual_goal'`).Scan(&raw); err == nil {
+	if err := s.rdb.QueryRowContext(ctx, `SELECT value FROM kv_settings WHERE key = 'annual_goal'`).Scan(&raw); err == nil {
 		var g int
 		if _, err := fmt.Sscanf(raw, "%d", &g); err == nil && g >= 1 && g <= 365 {
 			return g
@@ -1683,18 +1724,18 @@ func (s *Store) StatsSummary(ctx context.Context, rng, scope string) (map[string
 		return nil, err
 	}
 	var totalSeconds int
-	_ = s.db.QueryRowContext(ctx, `
+	_ = s.rdb.QueryRowContext(ctx, `
 		SELECT COALESCE(SUM(rs.active_seconds), 0)
 		FROM reading_sessions rs
 		JOIN books b ON b.id = rs.book_id
 		WHERE b.hidden = ?`, hiddenFlag).Scan(&totalSeconds)
 	var finishedCount int
-	_ = s.db.QueryRowContext(ctx, `
+	_ = s.rdb.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM books
 		WHERE trashed_at IS NULL AND shelf_status = 'finished' AND hidden = ?`, hiddenFlag).Scan(&finishedCount)
 
 	bookTotals := map[string]int{}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT rs.book_id, COALESCE(SUM(rs.active_seconds), 0)
 		FROM reading_sessions rs
 		JOIN books b ON b.id = rs.book_id
@@ -1722,7 +1763,7 @@ func (s *Store) StatsSummary(ctx context.Context, rng, scope string) (map[string
 
 // Resumable chunked uploads
 func (s *Store) ListUploads(ctx context.Context, scope string) ([]Upload, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT id, sha256, filename, format, total_size, uploaded_offset, status, scope, created_at, updated_at
 		FROM uploads WHERE status = 'uploading' AND scope = ? ORDER BY created_at DESC`, NormalizeScope(scope))
 	if err != nil {

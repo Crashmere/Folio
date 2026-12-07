@@ -35,6 +35,7 @@ import {
   deleteHighlightApi,
   fetchBookChapters,
   fetchLibrary,
+  LibraryPayload,
   patchBookApi,
   purgeBookApi,
   recordReadingSessionApi,
@@ -56,12 +57,17 @@ import { UploadQueue } from './components/UploadQueue';
 import { DEFAULT_LIBRARY_FILTERS, pageHref, readPage, type LibraryFilters, type Page } from './navigation';
 import { normalizeSeriesName } from './utils/series';
 import { countLibraryWorks } from './utils/libraryWorks';
+import { cancelBackgroundPrefetches } from './utils/foliateAdapter';
 import { useEscapeHandler } from './utils/useEscapeHandler';
 import { useLongPress } from './utils/useLongPress';
 
 interface CatalogState {
   books: Book[];
   uploadTasks: UploadTask[];
+}
+
+interface ScopeSnapshot extends LibraryPayload {
+  etag: string | null;
 }
 
 const UI_THEME_STORAGE_KEY = 'folio.uiTheme';
@@ -196,6 +202,12 @@ export const App: React.FC = () => {
   const [readerSettings, setReaderSettings] = useState<ReaderSettings>(loadStoredReaderSettings);
   const [annualGoal, setAnnualGoal] = useState(24);
 
+  // In-memory per-scope snapshots (never persisted to storage/URL; cleared on refresh).
+  const scopeCacheRef = useRef<Partial<Record<VisibilityScope, ScopeSnapshot>>>({});
+  const scopeLoadedRef = useRef<Record<VisibilityScope, boolean>>({ normal: false, hidden: false });
+  const liveStateRef = useRef({ books, bookmarks, highlights, dailyStats, annualGoal });
+  liveStateRef.current = { books, bookmarks, highlights, dailyStats, annualGoal };
+
   const [dragActive, setDragActive] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -236,17 +248,48 @@ export const App: React.FC = () => {
   const loadLibrary = useCallback(async (targetScope?: VisibilityScope, opts?: { silent?: boolean }) => {
     const scope = targetScope ?? currentScopeRef.current;
     const epoch = scopeEpochRef.current;
+    const cached = scopeLoadedRef.current[scope] ? scopeCacheRef.current[scope] : undefined;
+    const showSpinner = !opts?.silent && !cached;
     let ctrl: AbortController | null = null;
     if (!opts?.silent) {
       loadAbortRef.current?.abort();
       ctrl = new AbortController();
       loadAbortRef.current = ctrl;
+    }
+    if (showSpinner) {
       setLoading(true);
       setLoadError(null);
     }
     try {
-      const payload = await fetchLibrary(scope, ctrl?.signal);
+      const result = await fetchLibrary(scope, { etag: cached?.etag, signal: ctrl?.signal });
       if (epoch !== scopeEpochRef.current) return;
+      if (result.notModified) {
+        if (cached) {
+          cached.etag = result.etag;
+        }
+        scopeLoadedRef.current[scope] = true;
+        return;
+      }
+      const { payload, etag } = result;
+      const mergedBooks = payload.books.map((serverBook) => {
+        const existing = liveStateRef.current.books.find((b) => b.id === serverBook.id);
+        return mergeServerBook(existing, serverBook);
+      });
+      const nextBookmarks = payload.bookmarks ?? [];
+      const nextHighlights = payload.highlights ?? [];
+      const nextDailyStats = payload.dailyStats ?? [];
+      const nextAnnualGoal = payload.annualGoal > 0 ? payload.annualGoal : liveStateRef.current.annualGoal;
+
+      scopeCacheRef.current[scope] = {
+        books: mergedBooks,
+        bookmarks: nextBookmarks,
+        highlights: nextHighlights,
+        dailyStats: nextDailyStats,
+        annualGoal: nextAnnualGoal,
+        etag,
+      };
+      scopeLoadedRef.current[scope] = true;
+
       setCatalog((prev) => ({
         ...prev,
         books: payload.books.map((serverBook) => {
@@ -254,17 +297,17 @@ export const App: React.FC = () => {
           return mergeServerBook(existing, serverBook);
         }),
       }));
-      setBookmarks(payload.bookmarks ?? []);
-      setHighlights(payload.highlights ?? []);
-      setDailyStats(payload.dailyStats ?? []);
+      setBookmarks(nextBookmarks);
+      setHighlights(nextHighlights);
+      setDailyStats(nextDailyStats);
       if (payload.annualGoal > 0) setAnnualGoal(payload.annualGoal);
     } catch (err) {
       if (ctrl?.signal.aborted || epoch !== scopeEpochRef.current) return;
-      if (!opts?.silent) {
+      if (showSpinner) {
         setLoadError(err instanceof Error ? err.message : '加载书库失败');
       }
     } finally {
-      if (!opts?.silent && epoch === scopeEpochRef.current) {
+      if (showSpinner && epoch === scopeEpochRef.current) {
         setLoading(false);
       }
     }
@@ -432,29 +475,56 @@ export const App: React.FC = () => {
   }, []);
 
   const switchScope = (nextScope?: VisibilityScope, targetPage?: Page) => {
-    const target: VisibilityScope = nextScope ?? (currentScopeRef.current === 'hidden' ? 'normal' : 'hidden');
-    if (target === currentScopeRef.current && !targetPage) return;
+    const prevScope = currentScopeRef.current;
+    const target: VisibilityScope = nextScope ?? (prevScope === 'hidden' ? 'normal' : 'hidden');
+    if (target === prevScope && !targetPage) return;
 
-    if (readerRef.current) {
+    const hadReader = Boolean(readerRef.current);
+    if (hadReader) {
       flushPendingProgress();
       flushActiveSession(true);
       readerRequest.current++;
       setReader(null);
     }
 
+    if (scopeLoadedRef.current[prevScope]) {
+      const live = liveStateRef.current;
+      scopeCacheRef.current[prevScope] = {
+        books: live.books,
+        bookmarks: live.bookmarks,
+        highlights: live.highlights,
+        dailyStats: live.dailyStats,
+        annualGoal: live.annualGoal,
+        // Force fresh ETag check on return if reader flushed progress/session.
+        etag: hadReader ? null : (scopeCacheRef.current[prevScope]?.etag ?? null),
+      };
+    }
+
+    cancelBackgroundPrefetches();
     loadAbortRef.current?.abort();
     scopeEpochRef.current += 1;
     currentScopeRef.current = target;
     setVisibilityScope(target);
 
-    setCatalog((prev) => ({ ...prev, books: [] }));
-    setBookmarks([]);
-    setHighlights([]);
-    setDailyStats([]);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     setToastMsg(null);
-    setLoading(true);
     setLoadError(null);
+
+    const cached = scopeLoadedRef.current[target] ? scopeCacheRef.current[target] : undefined;
+    if (cached) {
+      setCatalog((prev) => ({ ...prev, books: cached.books }));
+      setBookmarks(cached.bookmarks);
+      setHighlights(cached.highlights);
+      setDailyStats(cached.dailyStats);
+      if (cached.annualGoal > 0) setAnnualGoal(cached.annualGoal);
+      setLoading(false);
+    } else {
+      setCatalog((prev) => ({ ...prev, books: [] }));
+      setBookmarks([]);
+      setHighlights([]);
+      setDailyStats([]);
+      setLoading(true);
+    }
 
     if (targetPage) {
       navigate(targetPage, pageRef.current.kind === 'book');
@@ -617,10 +687,19 @@ export const App: React.FC = () => {
       'hidden' in patch &&
       patch.hidden !== undefined &&
       patch.hidden !== (scope === 'hidden');
+    const otherScope: VisibilityScope = scope === 'hidden' ? 'normal' : 'hidden';
 
     if (leavesScope) {
       if (pageRef.current.kind === 'book' && pageRef.current.id === id) {
         backFromBook();
+      }
+      const movedBook = liveStateRef.current.books.find((b) => b.id === id);
+      const otherCache = scopeCacheRef.current[otherScope];
+      if (otherCache) {
+        otherCache.etag = null;
+        if (movedBook && !otherCache.books.some((b) => b.id === id)) {
+          otherCache.books = [applyBookPatch(movedBook, patch), ...otherCache.books];
+        }
       }
       setCatalog((prev) => ({
         ...prev,
@@ -641,6 +720,15 @@ export const App: React.FC = () => {
     }
     void patchBookApi(id, payload, scope)
       .then((serverBook) => {
+        if (leavesScope) {
+          const otherCache = scopeCacheRef.current[otherScope];
+          if (otherCache) {
+            otherCache.etag = null;
+            otherCache.books = otherCache.books.some((b) => b.id === serverBook.id)
+              ? otherCache.books.map((b) => (b.id === serverBook.id ? mergeServerBook(b, serverBook) : b))
+              : [serverBook, ...otherCache.books];
+          }
+        }
         if (epoch !== scopeEpochRef.current) return;
         if (leavesScope) {
           showToast(patch.hidden ? '已移入隐藏模式' : '已恢复到普通模式');
@@ -654,6 +742,13 @@ export const App: React.FC = () => {
         if (toast) showToast(toast);
       })
       .catch((err) => {
+        if (leavesScope) {
+          const otherCache = scopeCacheRef.current[otherScope];
+          if (otherCache) {
+            otherCache.etag = null;
+            otherCache.books = otherCache.books.filter((b) => b.id !== id);
+          }
+        }
         if (epoch !== scopeEpochRef.current) return;
         showToast(err instanceof Error ? err.message : '保存失败');
         void loadLibrary(scope, { silent: true });
@@ -780,6 +875,13 @@ export const App: React.FC = () => {
 
   const updateAnnualGoal = (goal: number) => {
     setAnnualGoal(goal);
+    for (const sc of ['normal', 'hidden'] as VisibilityScope[]) {
+      const entry = scopeCacheRef.current[sc];
+      if (entry) {
+        entry.annualGoal = goal;
+        entry.etag = null;
+      }
+    }
     void saveAnnualGoalApi(goal)
       .then((saved) => {
         setAnnualGoal(saved);
@@ -813,8 +915,18 @@ export const App: React.FC = () => {
             }
           );
           const bookHidden = existingHidden ?? book.hidden;
+          const bookScope: VisibilityScope = bookHidden ? 'hidden' : 'normal';
           const isTrashed = Boolean(trashed ?? book.trashedAt);
-          const bookInCurrentScope = bookHidden === (currentScopeRef.current === 'hidden');
+          const bookInCurrentScope = bookScope === currentScopeRef.current;
+          if (!bookInCurrentScope) {
+            const targetCache = scopeCacheRef.current[bookScope];
+            if (targetCache) {
+              targetCache.etag = null;
+              targetCache.books = targetCache.books.some((b) => b.id === book.id)
+                ? targetCache.books.map((b) => (b.id === book.id ? mergeServerBook(b, book) : b))
+                : [book, ...targetCache.books];
+            }
+          }
           setCatalog((prev) => {
             const nextTasks = prev.uploadTasks.map((item) =>
               item.id === next.taskId

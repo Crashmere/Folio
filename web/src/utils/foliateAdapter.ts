@@ -205,7 +205,13 @@ export function getCachedBookToc(book: Book): TocItem[] | null {
   return resolvedTocCache.get(tocCacheKey(book)) ?? null;
 }
 
-export async function loadBookToc(book: Book, scope: VisibilityScope = 'normal'): Promise<TocItem[]> {
+const pendingTocControllers = new Map<string, AbortController>();
+
+export async function loadBookToc(
+  book: Book,
+  scope: VisibilityScope = 'normal',
+  signal?: AbortSignal
+): Promise<TocItem[]> {
   const cached = getCachedBookToc(book);
   if (cached) return cached;
 
@@ -216,18 +222,29 @@ export async function loadBookToc(book: Book, scope: VisibilityScope = 'normal')
   const inFlight = pendingTocCache.get(key);
   if (inFlight) return inFlight;
 
+  const ctrl = new AbortController();
+  const onExternalAbort = () => ctrl.abort();
+  if (signal) {
+    if (signal.aborted) ctrl.abort();
+    else signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  pendingTocControllers.set(key, ctrl);
+
   const task = (async () => {
+    if (ctrl.signal.aborted) throw new DOMException('Aborted', 'AbortError');
     // Prefer server-indexed SQLite TOC over downloading the full book file.
     if (!book.localFile) {
       try {
-        const detailed = await fetchBook(book.id, scope);
+        const detailed = await fetchBook(book.id, scope, ctrl.signal);
         if (detailed.toc && detailed.toc.length > 0) {
           resolvedTocCache.set(key, detailed.toc);
           return detailed.toc;
         }
-      } catch {
+      } catch (err) {
+        if (ctrl.signal.aborted) throw err;
         // Fall through to remote EPUB init / makeBook fallback
       }
+      if (ctrl.signal.aborted) throw new DOMException('Aborted', 'AbortError');
       if (book.format === 'epub' && book.epubUrl) {
         const remote = await createRemoteEpubBook(book);
         try {
@@ -263,11 +280,14 @@ export async function loadBookToc(book: Book, scope: VisibilityScope = 'normal')
     return await task;
   } finally {
     pendingTocCache.delete(key);
+    if (pendingTocControllers.get(key) === ctrl) pendingTocControllers.delete(key);
+    signal?.removeEventListener('abort', onExternalAbort);
   }
 }
 
 const EPUB_INIT_CACHE_MAX = 4;
 const epubInitCache = new Map<string, Promise<EpubInitPayload>>();
+const epubInitPrefetchControllers = new Map<string, AbortController>();
 let readerModulesPromise: Promise<unknown> | null = null;
 
 function epubVersion(book: Pick<Book, 'sha256'>): string | undefined {
@@ -298,7 +318,8 @@ export function preloadReaderModules(): Promise<unknown> {
 
 function getEpubInitCached(
   book: Pick<Book, 'id' | 'sha256'>,
-  chapter?: number
+  chapter?: number,
+  prefetch = false
 ): Promise<EpubInitPayload> {
   const ver = epubVersion(book);
   const chKey = typeof chapter === 'number' && Number.isFinite(chapter) && chapter >= 0
@@ -308,21 +329,40 @@ function getEpubInitCached(
 
   const existing = epubInitCache.get(key);
   if (existing) {
+    if (!prefetch) {
+      // Promote to non-cancellable active reader request.
+      epubInitPrefetchControllers.delete(key);
+    }
     // Refresh LRU order
     epubInitCache.delete(key);
     epubInitCache.set(key, existing);
     return existing;
   }
 
-  const req = fetchEpubInit(book.id, ver, chapter).catch((err) => {
-    epubInitCache.delete(key);
-    throw err;
-  });
+  const ctrl = prefetch ? new AbortController() : null;
+  if (ctrl) epubInitPrefetchControllers.set(key, ctrl);
+
+  const req = fetchEpubInit(book.id, ver, chapter, ctrl?.signal)
+    .then((res) => {
+      if (ctrl && epubInitPrefetchControllers.get(key) === ctrl) {
+        epubInitPrefetchControllers.delete(key);
+      }
+      return res;
+    })
+    .catch((err) => {
+      if (ctrl && epubInitPrefetchControllers.get(key) === ctrl) {
+        epubInitPrefetchControllers.delete(key);
+      }
+      epubInitCache.delete(key);
+      throw err;
+    });
   epubInitCache.set(key, req);
   while (epubInitCache.size > EPUB_INIT_CACHE_MAX) {
     const oldest = epubInitCache.keys().next().value;
-    if (oldest !== undefined) epubInitCache.delete(oldest);
-    else break;
+    if (oldest !== undefined) {
+      epubInitCache.delete(oldest);
+      epubInitPrefetchControllers.delete(oldest);
+    } else break;
   }
   return req;
 }
@@ -333,8 +373,20 @@ export function prefetchEpubInit(
 ): void {
   if (book.format !== 'epub' || book.localFile || !book.epubUrl) return;
   const targetChapter = chapter !== undefined ? chapter : resolvePrefetchChapter(book);
-  void getEpubInitCached(book, targetChapter).catch(() => {});
+  void getEpubInitCached(book, targetChapter, true).catch(() => {});
   void preloadReaderModules().catch(() => {});
+}
+
+export function cancelBackgroundPrefetches(): void {
+  for (const [key, ctrl] of epubInitPrefetchControllers.entries()) {
+    ctrl.abort();
+    epubInitCache.delete(key);
+  }
+  epubInitPrefetchControllers.clear();
+  for (const ctrl of pendingTocControllers.values()) {
+    ctrl.abort();
+  }
+  pendingTocControllers.clear();
 }
 
 async function digestSha1(str: string): Promise<Uint8Array> {

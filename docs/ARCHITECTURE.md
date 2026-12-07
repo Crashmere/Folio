@@ -61,7 +61,7 @@ Folio 采用 **Go 1.24 + 嵌入式 React 19 前端**编译为单个静态 Linux 
 
 - **`book_chapters`**：`id INTEGER PK`, `book_id TEXT NOT NULL`, `chapter_index INTEGER NOT NULL`, `title TEXT NOT NULL`, `content TEXT NOT NULL`。保存按章节切分后的纯文本，供 TXT/MD 阅读器按章拉取与短词兜底检索。
 - **`book_fts`**：`CREATE VIRTUAL TABLE book_fts USING fts5(book_id UNINDEXED, chapter_index UNINDEXED, title, content, tokenize='trigram')`。
-  - 章节文本总量 `<= 512 KiB` 的书籍在入库事务内同步构建 `book_fts` 并置 `index_status = 'ready'`；超出阈值的大体积书籍先同步提交 `book_chapters` 并置 `index_status = 'indexing'`，由后台单协程按小事务分批写入 `book_fts` 并在完成后切换为 `ready`（进程重启时自动恢复未完成条目）。
+  - 章节文本总量 `<= 512 KiB` 的书籍在入库事务内同步构建 `book_fts` 并置 `index_status = 'ready'`；超出阈值的大体积书籍先同步提交 `book_chapters` 并置 `index_status = 'indexing'`，由后台单协程按小事务分批写入 `book_fts` 并在完成后切换为 `ready`（进程重启时自动恢复未完成条目）。SQLite WAL 采用单写连接 + 并发只读连接池分离，大书替换、后台 FTS5 构建与 WAL 检查点不阻塞书库与阅读只读请求。
   - 查询词长度 `>= 3` 字符且 `index_status = 'ready'` 时走 `book_fts` 倒排检索。
   - 查询词为 `1～2` 个字符（如短中文词）或后台索引尚未就绪时，服务端自动对该书的 `book_chapters` 退化为 `LIKE '%词%'` 扫描并截取上下文片段。
 
@@ -77,7 +77,7 @@ Folio 采用 **Go 1.24 + 嵌入式 React 19 前端**编译为单个静态 Linux 
 3. **页面连续性**：切换书籍、翻章、增删书签、编辑元数据与同步进度均在单页内原地更新状态，避免整页重载或骨架屏闪烁。
 4. **导航隔离**：应用内不提供任何返回 ServerPortal 的按钮或链接。
 5. **页面 URL**：书房为 `/folio/`，全部藏书、阅读统计和回收站分别为 `/folio/library`、`/folio/stats` 和 `/folio/trash`，书籍详情为 `/folio/books/<书籍 ID>`。系列合集已并入 `/folio/library`，支持 `grid`（函套叠册 × 行间书槽）/ `shelf`（实体书脊 × 封面展台）/ `list`（折叠分组 / 单册平铺）三视图及 `scope`、`series`、`q`、`tag`、`status`、`format`、`sort` 查询参数恢复；旧链接 `/folio/series` 与 `/folio/series?name=...` 自动归并到 `/folio/library` 并定位展开对应合集。阅读器沿用全屏覆盖层，打开和关闭时保留底层页面 URL。
-6. **隐藏模式**：前端仅在内存维护 `normal` / `hidden` 可见性作用域（不写入 URL 与 `localStorage`，刷新固定回归普通模式）。可通过全局 1.5 秒内双击 `q`（兼容阅读器 `foliate-js` iframe）、桌面端长按侧栏 `Folio` 品牌 800ms（展开与收起态均可用）或移动端长按底部导航「书房」800ms 切换；进入后顶部展示「隐藏模式」横幅并完全隔离书库列表、搜索、计数、书签、划线、回收站、阅读统计与未完成上传。单书隐藏在书籍详情页操作；上传沿用全局 SHA-256 去重且不改写既有书籍的 `hidden` 或回收站状态。
+6. **隐藏模式**：前端仅在内存维护 `normal` / `hidden` 可见性作用域及其已访问作用域的快照与 `ETag`（不写入 URL、`localStorage` 或浏览器磁盘缓存，未进入前不预拉取 `hidden`，刷新固定回归普通模式）。可通过全局 1.5 秒内双击 `q`（兼容阅读器 `foliate-js` iframe）、桌面端长按侧栏 `Folio` 品牌 800ms（展开与收起态均可用）或移动端长按底部导航「书房」800ms 切换；切换回已加载作用域时零等待切回界面并静默条件校验（`304`），同时中止旧详情页未消费的预取请求；进入后顶部展示「隐藏模式」横幅并完全隔离书库列表、搜索、计数、书签、划线、回收站、阅读统计与未完成上传。单书隐藏在书籍详情页操作；上传沿用全局 SHA-256 去重且不改写既有书籍的 `hidden` 或回收站状态。
 
 ---
 

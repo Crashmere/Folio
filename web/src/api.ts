@@ -32,6 +32,10 @@ export interface LibraryPayload {
   annualGoal: number;
 }
 
+export type LibraryFetchResult =
+  | { notModified: true; etag: string | null }
+  | { notModified: false; payload: LibraryPayload; etag: string | null };
+
 async function requestJSON<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
     credentials: 'same-origin',
@@ -56,12 +60,43 @@ async function requestJSON<T>(path: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
-export function fetchLibrary(scope: VisibilityScope = 'normal', signal?: AbortSignal): Promise<LibraryPayload> {
-  return requestJSON<LibraryPayload>(scoped('/library', scope), { signal });
+export async function fetchLibrary(
+  scope: VisibilityScope = 'normal',
+  opts?: { etag?: string | null; signal?: AbortSignal }
+): Promise<LibraryFetchResult> {
+  const headers: Record<string, string> = {};
+  if (opts?.etag) headers['If-None-Match'] = opts.etag;
+  const res = await fetch(`${API_BASE}${scoped('/library', scope)}`, {
+    credentials: 'same-origin',
+    signal: opts?.signal,
+    headers,
+  });
+  if (res.status === 304) {
+    return { notModified: true, etag: res.headers.get('ETag') ?? opts?.etag ?? null };
+  }
+  if (!res.ok) {
+    let message = `请求失败 (${res.status})`;
+    try {
+      const data = (await res.json()) as { error?: string };
+      if (data?.error) message = data.error;
+    } catch {
+      // Ignore non-JSON error bodies
+    }
+    throw new ApiError(message, res.status);
+  }
+  return {
+    notModified: false,
+    payload: (await res.json()) as LibraryPayload,
+    etag: res.headers.get('ETag'),
+  };
 }
 
-export async function fetchBook(bookId: string, scope: VisibilityScope = 'normal'): Promise<Book> {
-  const data = await requestJSON<{ book: Book }>(scoped(`/books/${encodeURIComponent(bookId)}`, scope));
+export async function fetchBook(
+  bookId: string,
+  scope: VisibilityScope = 'normal',
+  signal?: AbortSignal
+): Promise<Book> {
+  const data = await requestJSON<{ book: Book }>(scoped(`/books/${encodeURIComponent(bookId)}`, scope), { signal });
   return data.book;
 }
 

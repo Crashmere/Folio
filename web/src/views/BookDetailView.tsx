@@ -132,23 +132,25 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
     }
 
     let cancelled = false;
+    const ctrl = new AbortController();
     setTocItems([]);
     setTocLoading(true);
     setTocError(false);
-    void loadBookToc(book, scope)
+    void loadBookToc(book, scope, ctrl.signal)
       .then((items) => {
         if (cancelled) return;
         setTocItems(items);
         setTocLoading(false);
       })
       .catch((err) => {
-        if (cancelled) return;
+        if (cancelled || ctrl.signal.aborted) return;
         console.warn('Could not load book TOC for detail view', err);
         setTocError(true);
         setTocLoading(false);
       });
     return () => {
       cancelled = true;
+      ctrl.abort();
     };
   }, [book.id, book.sha256, book.epubUrl, book.localFile, book.format, book.chapters, book.toc, scope]);
 
