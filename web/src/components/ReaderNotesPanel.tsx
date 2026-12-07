@@ -1,9 +1,10 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   ArrowUpDown,
   BookText,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Copy,
   Download,
   Edit3,
@@ -101,6 +102,7 @@ export const ReaderNotesPanel: React.FC<ReaderNotesPanelProps> = ({
   const [editingHighlightId, setEditingHighlightId] = useState<string | null>(null);
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [expandedQuotes, setExpandedQuotes] = useState<Set<string>>(() => new Set());
+  const scrollRef = useRef<HTMLDivElement | null>(null);
 
   const bookSummaryNote = useMemo(
     () => bookNotes.find((n) => n.kind === 'book') ?? null,
@@ -112,6 +114,7 @@ export const ReaderNotesPanel: React.FC<ReaderNotesPanelProps> = ({
   );
 
   const totalCount = highlights.length + bookNotes.length;
+  const listTotalCount = highlights.length + chapterNotes.length;
 
   const filteredHighlights = useMemo(() => {
     if (filterKind === 'free') return [];
@@ -450,7 +453,15 @@ export const ReaderNotesPanel: React.FC<ReaderNotesPanelProps> = ({
             className={`ab-toc-icon-btn ${creatingChapterNote ? 'is-active' : ''}`}
             title="写本章随笔"
             aria-label="写本章随笔"
-            onClick={() => setCreatingChapterNote((v) => !v)}
+            onClick={() => {
+              setCreatingChapterNote((v) => {
+                const next = !v;
+                if (next) {
+                  scrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+                }
+                return next;
+              });
+            }}
           >
             <FilePlus2 size={13} />
           </button>
@@ -490,121 +501,6 @@ export const ReaderNotesPanel: React.FC<ReaderNotesPanelProps> = ({
         </div>
       </div>
 
-      {/* Collapsible Book Summary strip */}
-      <div className="ab-book-summary-strip">
-        <button
-          type="button"
-          className="ab-book-summary-toggle"
-          onClick={() => {
-            if (!bookSummaryNote && !summaryExpanded) {
-              setSummaryExpanded(true);
-              setEditingSummary(true);
-            } else {
-              setSummaryExpanded((v) => !v);
-            }
-          }}
-        >
-          <span className="ab-book-summary-toggle-left">
-            {summaryExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-            <BookText size={13} />
-            <span>整书总结 / 读后感</span>
-          </span>
-          <span className="ab-book-summary-hint">
-            {bookSummaryNote ? '查看' : '+ 撰写'}
-          </span>
-        </button>
-
-        {summaryExpanded && (
-          <div className="ab-book-summary-body">
-            {editingSummary ? (
-              <NoteEditorForm
-                mode="book-note"
-                compact
-                initialTitle={bookSummaryNote?.title ?? ''}
-                initialContent={bookSummaryNote?.content ?? ''}
-                initialTags={bookSummaryNote?.tags ?? []}
-                initialPinned={Boolean(bookSummaryNote?.pinned)}
-                titlePlaceholder="总结标题（可选，如 读后感）"
-                placeholder="记录全书脉络、核心观点或完读感想（支持 Markdown）…"
-                suggestedTags={suggestedTags}
-                onSubmit={(vals) => {
-                  if (bookSummaryNote) {
-                    onUpdateBookNote(bookSummaryNote.id, {
-                      title: vals.title ?? '',
-                      content: vals.content,
-                      tags: vals.tags,
-                      pinned: vals.pinned,
-                    });
-                  } else {
-                    onCreateBookNote({
-                      kind: 'book',
-                      title: vals.title,
-                      content: vals.content,
-                      tags: vals.tags,
-                      pinned: vals.pinned,
-                    });
-                  }
-                  setEditingSummary(false);
-                }}
-                onCancel={() => setEditingSummary(false)}
-              />
-            ) : bookSummaryNote ? (
-              <div>
-                {bookSummaryNote.title && (
-                  <div className="ab-free-note-title">{bookSummaryNote.title}</div>
-                )}
-                <NoteMarkdown text={bookSummaryNote.content} className="ab-note-body" />
-                <div className="ab-note-actions">
-                  <span>{formatNoteRelativeDate(bookSummaryNote.updatedAt)}</span>
-                  <div className="ab-note-action-btns">
-                    <button type="button" onClick={() => setEditingSummary(true)} title="编辑">
-                      <Edit3 size={12} />
-                    </button>
-                    <button
-                      type="button"
-                      className="danger"
-                      onClick={() => onDeleteBookNote(bookSummaryNote.id)}
-                      title="删除"
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  </div>
-                </div>
-              </div>
-            ) : null}
-          </div>
-        )}
-      </div>
-
-      {/* Inline Chapter Note Composer */}
-      {creatingChapterNote && (
-        <div className="ab-notes-composer-box">
-          <div className="ab-notes-composer-label">
-            写本章随笔 · {currentChapterTitle || `第 ${currentChapterIndex + 1} 节`}
-          </div>
-          <NoteEditorForm
-            mode="book-note"
-            compact
-            titlePlaceholder="随笔标题（可选）"
-            placeholder="记下当前章节的想法、疑问或人物关系…"
-            suggestedTags={suggestedTags}
-            onSubmit={(vals) => {
-              onCreateBookNote({
-                kind: 'chapter',
-                chapterIndex: currentChapterIndex,
-                chapterTitle: currentChapterTitle || `第 ${currentChapterIndex + 1} 节`,
-                title: vals.title,
-                content: vals.content,
-                tags: vals.tags,
-                pinned: vals.pinned,
-              });
-              setCreatingChapterNote(false);
-            }}
-            onCancel={() => setCreatingChapterNote(false)}
-          />
-        </div>
-      )}
-
       {/* Search bar */}
       {(searchOpen || searchQuery) && (
         <div className="ab-toc-filter-wrap">
@@ -629,7 +525,7 @@ export const ReaderNotesPanel: React.FC<ReaderNotesPanelProps> = ({
       )}
 
       {/* Filter & Sort toolbar */}
-      {totalCount > 0 && (
+      {listTotalCount > 0 && (
         <div className="ab-notes-toolbar">
           <div className="ab-notes-filter-row">
             {tocTree.hasVolumes && activeVolume && (
@@ -714,19 +610,192 @@ export const ReaderNotesPanel: React.FC<ReaderNotesPanelProps> = ({
         </div>
       )}
 
-      {/* Notes list */}
-      <div className="ab-popover-scroll ab-notes-scroll">
-        {!hasResults ? (
-          <div className="ab-empty-popover">
-            <div className="ab-empty-title">
-              {totalCount === 0 ? '尚无划线或笔记' : '当前筛选无匹配项'}
+      {/* Unified scrollable body: Book Summary + Chapter Composer + Notes list */}
+      <div className="ab-popover-scroll ab-notes-scroll" ref={scrollRef}>
+        {/* Collapsible Book Summary strip */}
+        <div className={`ab-book-summary-strip ${summaryExpanded ? 'is-expanded' : ''}`}>
+          <button
+            type="button"
+            className="ab-book-summary-toggle"
+            onClick={() => {
+              if (!bookSummaryNote && !summaryExpanded) {
+                setSummaryExpanded(true);
+                setEditingSummary(true);
+              } else {
+                setSummaryExpanded((v) => !v);
+              }
+            }}
+          >
+            <span className="ab-book-summary-toggle-left">
+              {summaryExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              <BookText size={13} />
+              <span>整书总结 / 读后感</span>
+            </span>
+            <span className="ab-book-summary-hint">
+              {bookSummaryNote ? (summaryExpanded ? '收起' : '查看') : '+ 撰写'}
+            </span>
+          </button>
+
+          {summaryExpanded && (
+            <div className="ab-book-summary-body">
+              {editingSummary ? (
+                <NoteEditorForm
+                  mode="book-note"
+                  compact
+                  rows={6}
+                  initialTitle={bookSummaryNote?.title ?? ''}
+                  initialContent={bookSummaryNote?.content ?? ''}
+                  initialTags={bookSummaryNote?.tags ?? []}
+                  initialPinned={Boolean(bookSummaryNote?.pinned)}
+                  titlePlaceholder="总结标题（可选，如 读后感）"
+                  placeholder="记录全书脉络、核心观点或完读感想（支持 Markdown）…"
+                  suggestedTags={suggestedTags}
+                  onSubmit={(vals) => {
+                    if (bookSummaryNote) {
+                      onUpdateBookNote(bookSummaryNote.id, {
+                        title: vals.title ?? '',
+                        content: vals.content,
+                        tags: vals.tags,
+                        pinned: vals.pinned,
+                      });
+                    } else {
+                      onCreateBookNote({
+                        kind: 'book',
+                        title: vals.title,
+                        content: vals.content,
+                        tags: vals.tags,
+                        pinned: vals.pinned,
+                      });
+                    }
+                    setEditingSummary(false);
+                  }}
+                  onCancel={() => {
+                    setEditingSummary(false);
+                    if (!bookSummaryNote) setSummaryExpanded(false);
+                  }}
+                />
+              ) : bookSummaryNote ? (
+                <div>
+                  {bookSummaryNote.title && (
+                    <div className="ab-free-note-title">{bookSummaryNote.title}</div>
+                  )}
+                  <NoteMarkdown text={bookSummaryNote.content} className="ab-note-body" />
+                  {bookSummaryNote.tags.length > 0 && (
+                    <div className="ab-note-tags">
+                      {bookSummaryNote.tags.map((tag) => (
+                        <button
+                          key={tag}
+                          type="button"
+                          className={`note-tag-chip ${filterTag === tag ? 'active' : ''}`}
+                          onClick={() => setFilterTag((cur) => (cur === tag ? null : tag))}
+                        >
+                          #{tag}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <div className="ab-note-actions">
+                    <span className="ab-note-meta-left">
+                      {formatNoteRelativeDate(bookSummaryNote.updatedAt)}
+                    </span>
+                    <div className="ab-note-action-btns">
+                      <button
+                        type="button"
+                        className={bookSummaryNote.pinned ? 'is-pinned' : ''}
+                        title={bookSummaryNote.pinned ? '取消精选' : '星标精选'}
+                        onClick={() =>
+                          onUpdateBookNote(bookSummaryNote.id, { pinned: !bookSummaryNote.pinned })
+                        }
+                      >
+                        <Star size={12} fill={bookSummaryNote.pinned ? 'currentColor' : 'none'} />
+                      </button>
+                      <button
+                        type="button"
+                        title="复制总结内容"
+                        onClick={() => {
+                          const md = bookSummaryNote.title
+                            ? `### ${bookSummaryNote.title}\n\n${bookSummaryNote.content}`
+                            : bookSummaryNote.content;
+                          void copyTextToClipboard(md).then((ok) => {
+                            if (ok) onNotify?.('已复制整书总结');
+                          });
+                        }}
+                      >
+                        <Copy size={12} />
+                      </button>
+                      <button type="button" onClick={() => setEditingSummary(true)} title="编辑">
+                        <Edit3 size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="danger"
+                        onClick={() => onDeleteBookNote(bookSummaryNote.id)}
+                        title="删除"
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSummaryExpanded(false)}
+                        title="收起整书总结"
+                      >
+                        <ChevronUp size={13} />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
             </div>
-            <div className="ab-empty-sub">
-              {totalCount === 0
-                ? '在正文中选中任意文字即可高亮或记笔记，也可点上方「+」直接写本章随笔。'
-                : '尝试切换筛选条件或清空搜索关键词。'}
+          )}
+        </div>
+
+        {/* Inline Chapter Note Composer */}
+        {creatingChapterNote && (
+          <div className="ab-notes-composer-box">
+            <div className="ab-notes-composer-label">
+              写本章随笔 · {currentChapterTitle || `第 ${currentChapterIndex + 1} 节`}
             </div>
+            <NoteEditorForm
+              mode="book-note"
+              compact
+              rows={5}
+              titlePlaceholder="随笔标题（可选）"
+              placeholder="记下当前章节的想法、疑问或人物关系…"
+              suggestedTags={suggestedTags}
+              onSubmit={(vals) => {
+                onCreateBookNote({
+                  kind: 'chapter',
+                  chapterIndex: currentChapterIndex,
+                  chapterTitle: currentChapterTitle || `第 ${currentChapterIndex + 1} 节`,
+                  title: vals.title,
+                  content: vals.content,
+                  tags: vals.tags,
+                  pinned: vals.pinned,
+                });
+                setCreatingChapterNote(false);
+              }}
+              onCancel={() => setCreatingChapterNote(false)}
+            />
           </div>
+        )}
+
+        {!hasResults ? (
+          listTotalCount === 0 && bookSummaryNote ? (
+            <div className="ab-notes-subtle-hint">
+              尚无正文划线或章节随笔，选中文字即可高亮批注，或点上方「+」写本章随笔。
+            </div>
+          ) : (
+            <div className="ab-empty-popover">
+              <div className="ab-empty-title">
+                {listTotalCount === 0 ? '尚无划线或笔记' : '当前筛选无匹配项'}
+              </div>
+              <div className="ab-empty-sub">
+                {listTotalCount === 0
+                  ? '在正文中选中任意文字即可高亮或记笔记，也可点上方「+」直接写本章随笔。'
+                  : '尝试切换筛选条件或清空搜索关键词。'}
+              </div>
+            </div>
+          )
         ) : sortMode === 'location' ? (
           <div className="ab-notes-grouped">
             {chapterGroups.map((grp) => (

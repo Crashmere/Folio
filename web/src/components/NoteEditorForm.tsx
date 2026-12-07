@@ -26,6 +26,7 @@ interface NoteEditorFormProps {
   suggestedTags?: string[];
   allowEmptyContent?: boolean;
   compact?: boolean;
+  rows?: number;
   submitLabel?: string;
   onSubmit: (values: NoteEditorValues) => void;
   onCancel: () => void;
@@ -45,6 +46,7 @@ export const NoteEditorForm: React.FC<NoteEditorFormProps> = ({
   suggestedTags = [],
   allowEmptyContent = false,
   compact = false,
+  rows,
   submitLabel = '保存',
   onSubmit,
   onCancel,
@@ -188,7 +190,7 @@ export const NoteEditorForm: React.FC<NoteEditorFormProps> = ({
 
       <textarea
         className="note-editor-textarea"
-        rows={compact ? 3 : 4}
+        rows={rows ?? (compact ? 3 : 4)}
         value={content}
         autoFocus
         onChange={(e) => setContent(e.target.value)}
