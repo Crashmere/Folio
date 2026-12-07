@@ -6928,11 +6928,16 @@ button.stat-card:active {
 }
 
 /* Reader Upgraded Selection Popover & In-Place Annotation Bubble */
-.ab-selection-bar.is-note-mode,
-.ab-annotation-bubble {
+.ab-selection-bar.is-note-mode {
   border-radius: 16px;
   padding: 10px 12px;
   width: min(344px, calc(100vw - 24px));
+}
+
+.ab-annotation-bubble {
+  border-radius: 16px;
+  padding: 10px 12px;
+  width: min(376px, calc(100vw - 24px));
 }
 
 .ab-sel-colors,
@@ -6991,8 +6996,9 @@ button.stat-card:active {
 }
 
 .ab-style-glyph.is-sq {
-  text-decoration: underline wavy;
-  text-underline-offset: 2px;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1;
 }
 
 .ab-sel-note-editor {
@@ -7012,8 +7018,30 @@ button.stat-card:active {
 .ab-bubble-toolbar {
   display: flex;
   align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
+  gap: 5px;
+  flex-wrap: nowrap;
+}
+
+.ab-bubble-toolbar .ab-sel-colors {
+  gap: 5px;
+}
+
+.ab-bubble-toolbar .ab-sel-styles {
+  gap: 2px;
+}
+
+.ab-bubble-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+@media (max-width: 390px) {
+  .ab-bubble-toolbar {
+    flex-wrap: wrap;
+  }
 }
 
 .ab-bubble-ico-btn {

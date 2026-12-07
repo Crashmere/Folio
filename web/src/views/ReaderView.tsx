@@ -4905,41 +4905,43 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   ))}
                 </div>
                 <span className="ab-sel-sep" />
-                <button
-                  type="button"
-                  className={`ab-bubble-ico-btn ${activeHighlightObj.pinned ? 'is-pinned' : ''}`}
-                  title={activeHighlightObj.pinned ? '取消精选' : '星标精选'}
-                  onClick={() =>
-                    onUpdateHighlight(activeHighlightObj.id, { pinned: !activeHighlightObj.pinned })
-                  }
-                >
-                  <Star size={13} fill={activeHighlightObj.pinned ? 'currentColor' : 'none'} />
-                </button>
-                <button
-                  type="button"
-                  className="ab-bubble-ico-btn"
-                  title="复制摘录与笔记"
-                  onClick={() => {
-                    void copyTextToClipboard(
-                      formatSingleHighlightMarkdown(activeHighlightObj, book)
-                    ).then((ok) => {
-                      if (ok) onNotify?.('已复制划线与笔记');
-                    });
-                  }}
-                >
-                  <Copy size={13} />
-                </button>
-                <button
-                  type="button"
-                  className="ab-bubble-ico-btn is-danger"
-                  title="删除划线"
-                  onClick={() => {
-                    onDeleteHighlight(activeHighlightObj.id);
-                    setActiveAnnotation(null);
-                  }}
-                >
-                  <Trash2 size={13} />
-                </button>
+                <div className="ab-bubble-actions">
+                  <button
+                    type="button"
+                    className={`ab-bubble-ico-btn ${activeHighlightObj.pinned ? 'is-pinned' : ''}`}
+                    title={activeHighlightObj.pinned ? '取消精选' : '星标精选'}
+                    onClick={() =>
+                      onUpdateHighlight(activeHighlightObj.id, { pinned: !activeHighlightObj.pinned })
+                    }
+                  >
+                    <Star size={13} fill={activeHighlightObj.pinned ? 'currentColor' : 'none'} />
+                  </button>
+                  <button
+                    type="button"
+                    className="ab-bubble-ico-btn"
+                    title="复制摘录与笔记"
+                    onClick={() => {
+                      void copyTextToClipboard(
+                        formatSingleHighlightMarkdown(activeHighlightObj, book)
+                      ).then((ok) => {
+                        if (ok) onNotify?.('已复制划线与笔记');
+                      });
+                    }}
+                  >
+                    <Copy size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="ab-bubble-ico-btn is-danger"
+                    title="删除划线"
+                    onClick={() => {
+                      onDeleteHighlight(activeHighlightObj.id);
+                      setActiveAnnotation(null);
+                    }}
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
               </div>
 
               {activeHighlightObj.note ? (
