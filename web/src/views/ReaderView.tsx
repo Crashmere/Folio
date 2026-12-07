@@ -1310,13 +1310,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             (target as HTMLInputElement).type !== 'range'))
       );
 
-      // Allow non-editing Backquote (· / `) even if Chinese IME reports keyCode 229
+      // Allow non-editing Backquote (· / `) and Space even if Chinese IME reports keyCode 229
       const isBackquoteKey =
         !hasModifier &&
         !e.shiftKey &&
         (e.key === '·' || e.key === '`' || e.code === 'Backquote');
+      const isSpaceKey =
+        !hasModifier &&
+        (e.key === ' ' || e.key === 'Spacebar' || e.code === 'Space');
 
-      if (!isBackquoteKey && (e.isComposing || e.keyCode === 229)) return;
+      if (!isBackquoteKey && !(!isEditing && isSpaceKey) && (e.isComposing || e.keyCode === 229)) return;
 
       // Global Tab blocking rule
       if (e.key === 'Tab' && !hasModifier) {
@@ -1399,7 +1402,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         return;
       }
 
-      if (h.customizeOpen) return;
+      if (h.customizeOpen || h.lightboxOpen || h.footnoteLightbox) return;
 
       // `·` / `` ` `` (Backquote) opens/closes Table of Contents popover
       if (isBackquoteKey) {
@@ -1418,7 +1421,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         return;
       }
 
-      if (hasModifier || (e.key === ' ' && target?.tagName === 'BUTTON')) return;
+      if (hasModifier) return;
 
       if (e.key === '/') {
         e.preventDefault();
@@ -1452,10 +1455,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         return;
       }
 
-      if (e.key === 'ArrowRight' || e.key === 'PageDown' || (e.key === ' ' && !e.shiftKey)) {
+      if (e.key === 'ArrowRight' || e.key === 'PageDown' || (isSpaceKey && !e.shiftKey)) {
         e.preventDefault();
         h.next();
-      } else if (e.key === 'ArrowLeft' || e.key === 'PageUp' || (e.key === ' ' && e.shiftKey)) {
+      } else if (e.key === 'ArrowLeft' || e.key === 'PageUp' || (isSpaceKey && e.shiftKey)) {
         e.preventDefault();
         h.prev();
       } else if (e.key === 'Home') {
@@ -1471,10 +1474,33 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     [isPdf]
   );
 
+  const handleSharedKeyUp = useCallback((e: KeyboardEvent) => {
+    const h = handlersRef.current;
+    if (h.customizeOpen || h.lightboxOpen || h.footnoteLightbox) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key !== ' ' && e.key !== 'Spacebar' && e.code !== 'Space') return;
+    const target = e.target as HTMLElement | null;
+    if (
+      target &&
+      (target.isContentEditable ||
+        (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) &&
+          (target as HTMLInputElement).type !== 'range'))
+    ) {
+      return;
+    }
+    if (target?.closest?.('button')) {
+      e.preventDefault();
+    }
+  }, []);
+
   useEffect(() => {
     window.addEventListener('keydown', handleSharedKeyDown);
-    return () => window.removeEventListener('keydown', handleSharedKeyDown);
-  }, [handleSharedKeyDown]);
+    window.addEventListener('keyup', handleSharedKeyUp);
+    return () => {
+      window.removeEventListener('keydown', handleSharedKeyDown);
+      window.removeEventListener('keyup', handleSharedKeyUp);
+    };
+  }, [handleSharedKeyDown, handleSharedKeyUp]);
 
   // Helper: compute foliate-paginator attributes matching Apple Books geometry
   const applyFoliateLayout = useCallback((r: FoliateView['renderer'], cfg: ReaderSettings, width: number) => {
@@ -1682,6 +1708,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         { capture: true, signal }
       );
       doc.addEventListener('keydown', handleSharedKeyDown, { signal });
+      doc.addEventListener('keyup', handleSharedKeyUp, { signal });
 
       // Reveal Apple Books floating pills when cursor moves near top/bottom/edges inside iframe
       doc.addEventListener('mousemove', (ev: MouseEvent) => {
@@ -1977,7 +2004,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       view.remove();
       foliateViewRef.current = null;
     };
-  }, [book.id, book.epubUrl, book.localFile, isPdf, usesFileSource, openAttempt, handleSharedKeyDown, applyFoliateLayout, syncAnnotations]);
+  }, [book.id, book.epubUrl, book.localFile, isPdf, usesFileSource, openAttempt, handleSharedKeyDown, handleSharedKeyUp, applyFoliateLayout, syncAnnotations]);
 
   // Live-update FoliateView layout & typography without reloading book
   useEffect(() => {
@@ -2587,7 +2614,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               e.stopPropagation();
               turnPrevPage();
             }}
-            title="上一页 (←)"
+            title="上一页 (← / Shift+空格)"
             aria-label="上一页"
           >
             <IconPageChevron dir="left" />
@@ -2602,7 +2629,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               e.stopPropagation();
               turnNextPage();
             }}
-            title="下一页 (→)"
+            title="下一页 (→ / 空格)"
             aria-label="下一页"
           >
             <IconPageChevron dir="right" />
