@@ -5,17 +5,20 @@ interface NoteMarkdownProps {
   className?: string;
 }
 
-const INLINE_TOKEN_RE =
-  /(`[^`]+`|\*\*[^*]+?\*\*|~~[^~]+?~~|\*[^*]+?\*|\[[^\]]+\]\(https?:\/\/[^\s)]+\))/g;
+const INLINE_TOKEN_PATTERN =
+  '(`[^`]+`|\\*\\*[^*]+?\\*\\*|~~[^~]+?~~|\\*[^*]+?\\*|\\[[^\\]]+\\]\\(https?:\\/\\/[^\\s)]+\\))';
 
-function renderInline(line: string, keyPrefix: string): React.ReactNode[] {
+function renderInline(line: string, keyPrefix: string, depth = 0): React.ReactNode[] {
+  if (depth > 8) {
+    return [line];
+  }
+  const re = new RegExp(INLINE_TOKEN_PATTERN, 'g');
   const nodes: React.ReactNode[] = [];
   let lastIndex = 0;
   let match: RegExpExecArray | null;
-  INLINE_TOKEN_RE.lastIndex = 0;
   let idx = 0;
 
-  while ((match = INLINE_TOKEN_RE.exec(line)) !== null) {
+  while ((match = re.exec(line)) !== null) {
     if (match.index > lastIndex) {
       nodes.push(line.slice(lastIndex, match.index));
     }
@@ -25,11 +28,11 @@ function renderInline(line: string, keyPrefix: string): React.ReactNode[] {
     if (token.startsWith('`') && token.endsWith('`')) {
       nodes.push(<code key={key}>{token.slice(1, -1)}</code>);
     } else if (token.startsWith('**') && token.endsWith('**')) {
-      nodes.push(<strong key={key}>{renderInline(token.slice(2, -2), `${key}-b`)}</strong>);
+      nodes.push(<strong key={key}>{renderInline(token.slice(2, -2), `${key}-b`, depth + 1)}</strong>);
     } else if (token.startsWith('~~') && token.endsWith('~~')) {
-      nodes.push(<del key={key}>{renderInline(token.slice(2, -2), `${key}-d`)}</del>);
+      nodes.push(<del key={key}>{renderInline(token.slice(2, -2), `${key}-d`, depth + 1)}</del>);
     } else if (token.startsWith('*') && token.endsWith('*')) {
-      nodes.push(<em key={key}>{renderInline(token.slice(1, -1), `${key}-i`)}</em>);
+      nodes.push(<em key={key}>{renderInline(token.slice(1, -1), `${key}-i`, depth + 1)}</em>);
     } else if (token.startsWith('[')) {
       const linkMatch = /^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/.exec(token);
       if (linkMatch) {
@@ -51,7 +54,7 @@ function renderInline(line: string, keyPrefix: string): React.ReactNode[] {
       nodes.push(token);
     }
 
-    lastIndex = INLINE_TOKEN_RE.lastIndex;
+    lastIndex = re.lastIndex;
   }
 
   if (lastIndex < line.length) {
