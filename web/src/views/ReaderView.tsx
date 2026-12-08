@@ -953,6 +953,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [sectionPage, setSectionPage] = useState(1);
   const [sectionTotalPages, setSectionTotalPages] = useState(1);
   const [locationCfi, setLocationCfi] = useState<string>();
+  const [locationCfiPos, setLocationCfiPos] = useState<{ chapterIndex: number; sectionPage: number } | null>(null);
   const [openAttempt, setOpenAttempt] = useState(0);
   const [openState, setOpenState] = useState<'loading' | 'ready' | 'error'>(isPdf ? 'ready' : 'loading');
   const [bookPercent, setBookPercent] = useState(
@@ -1100,34 +1101,101 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const chapter = book.chapters[chapterIndex] ?? book.chapters[0];
   const highlightsRef = useRef(highlights);
   highlightsRef.current = highlights;
-  const drawnAnnotationsRef = useRef(new Map<string, string>());
+  const drawnAnnotationsBySectionRef = useRef(new Map<number, Map<string, string>>());
+  const cfiSectionCacheRef = useRef(new Map<string, number>());
+
+  const resolveHighlightSection = useCallback((view: FoliateView, highlight: Highlight): number => {
+    const cfi = highlight.cfi;
+    if (!cfi) return highlight.chapterIndex;
+    const cached = cfiSectionCacheRef.current.get(cfi);
+    if (cached !== undefined) return cached;
+    try {
+      const resolved = view.resolveNavigation?.(cfi) as { index?: number; then?: unknown } | undefined;
+      if (resolved && typeof resolved.then !== 'function' && typeof resolved.index === 'number' && resolved.index >= 0) {
+        cfiSectionCacheRef.current.set(cfi, resolved.index);
+        return resolved.index;
+      }
+    } catch {
+      // Fall back to stored chapterIndex
+    }
+    return highlight.chapterIndex;
+  }, []);
 
   const syncAnnotations = useCallback((view: FoliateView, reloadedSection?: number) => {
-    const isDark = resolveAppleTheme(settingsRef.current.theme, settingsRef.current.darkAppearance).isDark;
-    const current = new Map<string, string>();
-    for (const highlight of highlightsRef.current) {
-      if (!highlight.cfi) continue;
-      const hasNote = Boolean(highlight.note?.trim());
-      const flash = flashingCfiRef.current === highlight.cfi;
-      const sig = `${highlight.color}|${highlight.style ?? 'highlight'}|${hasNote ? '1' : '0'}|${isDark ? '1' : '0'}|${flash ? '1' : '0'}`;
-      current.set(highlight.cfi, sig);
-      if (highlight.chapterIndex === reloadedSection || drawnAnnotationsRef.current.get(highlight.cfi) !== sig) {
-        void view
-          .addAnnotation({
-            value: highlight.cfi,
-            color: highlight.color,
-            style: highlight.style ?? 'highlight',
-            hasNote,
-            flash,
-          })
-          .catch(console.error);
+    const themePal = resolveAppleTheme(settingsRef.current.theme, settingsRef.current.darkAppearance);
+    const isDark = themePal.isDark;
+    const bg = themePal.bg;
+
+    const loadedContents = view.renderer?.getContents?.() ?? [];
+    const loadedSections = new Set<number>();
+    for (const entry of loadedContents) {
+      if (typeof entry.index === 'number' && entry.overlayer) {
+        loadedSections.add(entry.index);
       }
     }
-    for (const value of drawnAnnotationsRef.current.keys()) {
-      if (!current.has(value)) void view.deleteAnnotation({ value }).catch(console.error);
+
+    const drawnBySection = drawnAnnotationsBySectionRef.current;
+    for (const secIdx of Array.from(drawnBySection.keys())) {
+      if (!loadedSections.has(secIdx)) drawnBySection.delete(secIdx);
     }
-    drawnAnnotationsRef.current = current;
-  }, []);
+    if (reloadedSection !== undefined) {
+      drawnBySection.delete(reloadedSection);
+    }
+
+    const targetSections =
+      reloadedSection !== undefined
+        ? loadedSections.has(reloadedSection)
+          ? new Set<number>([reloadedSection])
+          : new Set<number>()
+        : loadedSections;
+
+    if (targetSections.size === 0) return;
+
+    const desiredBySection = new Map<
+      number,
+      Array<{ highlight: Highlight; hasNote: boolean; flash: boolean; sig: string }>
+    >();
+    for (const secIdx of targetSections) {
+      desiredBySection.set(secIdx, []);
+    }
+
+    for (const highlight of highlightsRef.current) {
+      if (!highlight.cfi) continue;
+      const secIdx = resolveHighlightSection(view, highlight);
+      const bucket = desiredBySection.get(secIdx);
+      if (!bucket) continue;
+      const hasNote = Boolean(highlight.note?.trim());
+      const flash = flashingCfiRef.current === highlight.cfi;
+      const sig = `${highlight.color}|${highlight.style ?? 'highlight'}|${hasNote ? '1' : '0'}|${isDark ? '1' : '0'}|${bg}|${flash ? '1' : '0'}`;
+      bucket.push({ highlight, hasNote, flash, sig });
+    }
+
+    for (const [secIdx, items] of desiredBySection) {
+      const prevMap = drawnBySection.get(secIdx) ?? new Map<string, string>();
+      const nextMap = new Map<string, string>();
+      for (const { highlight, hasNote, flash, sig } of items) {
+        const cfi = highlight.cfi!;
+        nextMap.set(cfi, sig);
+        if (prevMap.get(cfi) !== sig) {
+          void view
+            .addAnnotation({
+              value: cfi,
+              color: highlight.color,
+              style: highlight.style ?? 'highlight',
+              hasNote,
+              flash,
+            })
+            .catch(console.error);
+        }
+      }
+      for (const value of prevMap.keys()) {
+        if (!nextMap.has(value)) {
+          void view.deleteAnnotation({ value }).catch(console.error);
+        }
+      }
+      drawnBySection.set(secIdx, nextMap);
+    }
+  }, [resolveHighlightSection]);
 
   const effectiveToc = useMemo<TocItem[]>(() => {
     if (realToc.length > 0) return realToc;
@@ -1421,7 +1489,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   useEffect(() => {
     const view = foliateViewRef.current;
     if (view && openState === 'ready') syncAnnotations(view);
-  }, [highlights, palette.isDark, flashingCfi, openState, syncAnnotations]);
+  }, [highlights, palette.isDark, palette.bg, flashingCfi, openState, syncAnnotations]);
 
   const triggerHighlightFlash = useCallback((cfi?: string) => {
     if (!cfi) return;
@@ -1547,15 +1615,20 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     onAddBookmark,
   ]);
 
-  const isBookmarkedHere = useMemo(
-    () =>
-      bookmarks.some(
-        (b) =>
-          b.chapterIndex === chapterIndex &&
-          (b.cfi && locationCfi ? b.cfi === locationCfi : b.sectionPage == null || b.sectionPage === sectionPage)
-      ),
-    [bookmarks, chapterIndex, sectionPage, locationCfi]
-  );
+  const isBookmarkedHere = useMemo(() => {
+    const freshCfi =
+      locationCfi &&
+      locationCfiPos &&
+      locationCfiPos.chapterIndex === chapterIndex &&
+      locationCfiPos.sectionPage === sectionPage
+        ? locationCfi
+        : undefined;
+    return bookmarks.some(
+      (b) =>
+        b.chapterIndex === chapterIndex &&
+        (b.cfi && freshCfi ? b.cfi === freshCfi : b.sectionPage == null || b.sectionPage === sectionPage)
+    );
+  }, [bookmarks, chapterIndex, sectionPage, locationCfi, locationCfiPos]);
 
   const handleExit = useCallback(() => {
     setIsExiting(true);
@@ -1936,7 +2009,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       }
     };
     setOpenState('loading');
-    drawnAnnotationsRef.current.clear();
+    drawnAnnotationsBySectionRef.current.clear();
+    cfiSectionCacheRef.current.clear();
+    setLocationCfiPos(null);
     view.style.display = 'block';
     view.style.width = '100%';
     view.style.height = '100%';
@@ -1974,7 +2049,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     wheelCtrl.observe(host);
 
     const onUnload = (e: Event) => {
-      const { doc } = (e as CustomEvent<{ doc?: Document; index: number }>).detail ?? {};
+      const { doc, index } = (e as CustomEvent<{ doc?: Document; index?: number }>).detail ?? {};
+      if (typeof index === 'number') {
+        drawnAnnotationsBySectionRef.current.delete(index);
+      }
       if (!doc) return;
       docCleanups.get(doc)?.();
       docCleanups.delete(doc);
@@ -2002,14 +2080,22 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       if (cachedExcerpt) setLiveExcerpt(cachedExcerpt);
 
       const renderer = view.renderer;
+      let resolvedSecPage: number | null = null;
       if (renderer?.scrolled && renderer.size && renderer.viewSize) {
         const total = Math.max(1, Math.ceil(renderer.viewSize / renderer.size));
         const page = (renderer.end ?? 0) >= renderer.viewSize - 2
           ? total
           : Math.min(total, Math.floor((renderer.start ?? 0) / renderer.size) + 1);
+        resolvedSecPage = page;
         setSectionTotalPages(total);
         setSectionPage(page);
+      } else if (renderer && typeof renderer.pages === 'number' && renderer.pages > 0) {
+        const total = Math.max(1, renderer.pages - 2);
+        resolvedSecPage = Math.max(1, Math.min(total, renderer.page ?? 1));
       }
+      setLocationCfiPos(
+        cfi && resolvedSecPage != null ? { chapterIndex: secIdx, sectionPage: resolvedSecPage } : null
+      );
 
       const curTree = tocTreeRef.current;
       let volTitle: string | undefined;

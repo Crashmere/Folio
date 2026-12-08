@@ -213,6 +213,7 @@ class View {
     #iframe = document.createElement('iframe')
     #contentRange = document.createRange()
     #overlayer
+    #overlayerLayout = null
     #vertical = false
     #rtl = false
     #column = true
@@ -391,11 +392,15 @@ class View {
             documentElement.style.setProperty(side, `${this.#size}px`, 'important')
             const win = this.#iframe.contentWindow
             if (win && (win.scrollX !== 0 || win.scrollY !== 0)) win.scrollTo(0, 0)
+            this.#overlayerLayout = {
+                margin: '0',
+                left: this.#vertical ? '0' : `${this.#size}px`,
+                top: this.#vertical ? `${this.#size}px` : '0',
+                width: this.#vertical ? '100%' : `${expandedSize}px`,
+                height: this.#vertical ? `${expandedSize}px` : '100%',
+            }
             if (this.#overlayer) {
-                this.#overlayer.element.style.margin = '0'
-                this.#overlayer.element.style.left = this.#vertical ? '0' : `${this.#size}px`
-                this.#overlayer.element.style.top = this.#vertical ? `${this.#size}px` : '0'
-                this.#overlayer.element.style[side] = `${expandedSize}px`
+                this.#applyOverlayerLayout()
                 this.#overlayer.redraw()
             }
         } else {
@@ -410,19 +415,34 @@ class View {
             this.#element.style[side] = `${expandedSize}px`
             this.#iframe.style[otherSide] = '100%'
             this.#element.style[otherSide] = '100%'
+            this.#overlayerLayout = {
+                margin: padding,
+                left: '0',
+                top: '0',
+                width: this.#vertical ? `${expandedSize}px` : '100%',
+                height: this.#vertical ? '100%' : `${expandedSize}px`,
+            }
             if (this.#overlayer) {
-                this.#overlayer.element.style.margin = padding
-                this.#overlayer.element.style.left = '0'
-                this.#overlayer.element.style.top = '0'
-                this.#overlayer.element.style[side] = `${expandedSize}px`
+                this.#applyOverlayerLayout()
                 this.#overlayer.redraw()
             }
         }
         this.onExpand()
     }
+    #applyOverlayerLayout() {
+        if (!this.#overlayer || !this.#overlayerLayout) return
+        const { margin, left, top, width, height } = this.#overlayerLayout
+        const { style } = this.#overlayer.element
+        style.margin = margin
+        style.left = left
+        style.top = top
+        style.width = width
+        style.height = height
+    }
     set overlayer(overlayer) {
         this.#overlayer = overlayer
         this.#element.append(overlayer.element)
+        this.#applyOverlayerLayout()
     }
     get overlayer() {
         return this.#overlayer
@@ -2097,6 +2117,30 @@ export class Paginator extends HTMLElement {
         snapHtml.append(snapBody)
         shadow.append(snapHtml)
         sheet.append(clip)
+
+        const overlayerEl = this.#view?.overlayer?.element
+        if (overlayerEl && overlayerEl.childNodes.length > 0) {
+            const overlayClip = document.createElement('div')
+            Object.assign(overlayClip.style, {
+                position: 'absolute',
+                left: `${cRect.left - topRect.left}px`,
+                top: `${cRect.top - topRect.top}px`,
+                width: `${cRect.width}px`,
+                height: `${cRect.height}px`,
+                overflow: 'hidden',
+                pointerEvents: 'none',
+            })
+            const svgClone = overlayerEl.cloneNode(true)
+            svgClone.style.margin = '0'
+            svgClone.style.left = '0'
+            svgClone.style.top = '0'
+            if (!svgClone.style.width || svgClone.style.width === '100%') {
+                svgClone.style.overflow = 'visible'
+            }
+            svgClone.style.transform = `translateX(${-offset}px)`
+            overlayClip.append(svgClone)
+            sheet.append(overlayClip)
+        }
         return sheet
     }
     #getSheetBg() {

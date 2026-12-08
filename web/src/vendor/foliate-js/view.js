@@ -262,7 +262,7 @@ export class View extends HTMLElement {
         this.renderer.addEventListener('load', e => this.#onLoad(e.detail))
         this.renderer.addEventListener('relocate', e => this.#onRelocate(e.detail))
         this.renderer.addEventListener('create-overlayer', e =>
-            e.detail.attach(this.#createOverlayer(e.detail)))
+            this.#createOverlayer(e.detail))
         this.renderer.open(book)
         this.#root.append(this.renderer)
 
@@ -365,24 +365,24 @@ export class View extends HTMLElement {
                 .catch(e => console.error(e))
         })
     }
-    async addAnnotation(annotation, remove) {
-        const { value } = annotation
-        if (value.startsWith(SEARCH_PREFIX)) {
-            const cfi = value.replace(SEARCH_PREFIX, '')
-            const { index, anchor } = await this.resolveNavigation(cfi)
-            const obj = this.#getOverlayer(index)
-            if (obj) {
-                const { overlayer, doc } = obj
-                if (remove) {
-                    overlayer.remove(value)
-                    return
-                }
-                const range = doc ? anchor(doc) : anchor
-                overlayer.add(value, range, this.#searchDraw, this.#searchDrawOptions)
+    #applySearchAnnotation(value, remove, resolved) {
+        if (!resolved) return
+        const { index, anchor } = resolved
+        const obj = this.#getOverlayer(index)
+        if (obj) {
+            const { overlayer, doc } = obj
+            if (remove) {
+                overlayer.remove(value)
+                return
             }
-            return
+            const range = doc ? anchor(doc) : anchor
+            overlayer.add(value, range, this.#searchDraw, this.#searchDrawOptions)
         }
-        const { index, anchor } = await this.resolveNavigation(value)
+    }
+    #applyAnnotation(annotation, remove, resolved) {
+        if (!resolved) return
+        const { value } = annotation
+        const { index, anchor } = resolved
         const obj = this.#getOverlayer(index)
         if (obj) {
             const { overlayer, doc } = obj
@@ -393,8 +393,30 @@ export class View extends HTMLElement {
                 this.#emit('draw-annotation', { draw, annotation, doc, range })
             }
         }
-        const label = this.#tocProgress.getProgress(index)?.label ?? ''
+        const label = this.#tocProgress?.getProgress(index)?.label ?? ''
         return { index, label }
+    }
+    addAnnotation(annotation, remove) {
+        const { value } = annotation
+        if (value.startsWith(SEARCH_PREFIX)) {
+            const cfi = value.replace(SEARCH_PREFIX, '')
+            const resolved = this.resolveNavigation(cfi)
+            if (resolved && typeof resolved.then === 'function')
+                return resolved.then(res => this.#applySearchAnnotation(value, remove, res))
+            try {
+                return Promise.resolve(this.#applySearchAnnotation(value, remove, resolved))
+            } catch (e) {
+                return Promise.reject(e)
+            }
+        }
+        const resolved = this.resolveNavigation(value)
+        if (resolved && typeof resolved.then === 'function')
+            return resolved.then(res => this.#applyAnnotation(annotation, remove, res))
+        try {
+            return Promise.resolve(this.#applyAnnotation(annotation, remove, resolved))
+        } catch (e) {
+            return Promise.reject(e)
+        }
     }
     deleteAnnotation(annotation) {
         return this.addAnnotation(annotation, true)
@@ -403,7 +425,7 @@ export class View extends HTMLElement {
         return this.renderer.getContents()
             .find(x => x.index === index && x.overlayer)
     }
-    #createOverlayer({ doc, index }) {
+    #createOverlayer({ doc, index, attach }) {
         const overlayer = new Overlayer()
         doc.addEventListener('click', e => {
             const [value, range] = overlayer.hitTest(e)
@@ -411,6 +433,8 @@ export class View extends HTMLElement {
                 this.#emit('show-annotation', { value, index, range })
             }
         }, false)
+
+        attach?.(overlayer)
 
         const list = this.#searchResults.get(index)
         if (list) for (const item of list) this.addAnnotation(item)

@@ -1360,6 +1360,19 @@ export const App: React.FC = () => {
   );
 
   const readerBook = reader ? books.find((b) => b.id === reader.bookId) : null;
+  const readerBookId = readerBook?.id ?? null;
+  const readerBookmarks = useMemo(
+    () => (readerBookId ? bookmarks.filter((bm) => bm.bookId === readerBookId) : []),
+    [bookmarks, readerBookId]
+  );
+  const readerHighlights = useMemo(
+    () => (readerBookId ? highlights.filter((hl) => hl.bookId === readerBookId) : []),
+    [highlights, readerBookId]
+  );
+  const readerBookNotes = useMemo(
+    () => (readerBookId ? bookNotes.filter((n) => n.bookId === readerBookId) : []),
+    [bookNotes, readerBookId]
+  );
   const detailBook = page.kind === 'book' ? activeBooks.find((b) => b.id === page.id) : null;
   const detailBackLabel = bookBack ?? '返回书库';
 
@@ -1809,9 +1822,9 @@ export const App: React.FC = () => {
             flushActiveSession(true);
             openBookReader(nextId);
           }}
-          bookmarks={bookmarks.filter((bm) => bm.bookId === readerBook.id)}
-          highlights={highlights.filter((hl) => hl.bookId === readerBook.id)}
-          bookNotes={bookNotes.filter((n) => n.bookId === readerBook.id)}
+          bookmarks={readerBookmarks}
+          highlights={readerHighlights}
+          bookNotes={readerBookNotes}
           allNoteTags={allNoteTags}
           settings={readerSettings}
           onIframeKeyDown={handleSecretKeyDown}
