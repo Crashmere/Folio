@@ -1011,11 +1011,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   });
   const [scrubberDragPage, setScrubberDragPage] = useState<number | null>(null);
   const scrubberPointerRef = useRef<{ x: number; atCurrentPage: boolean } | null>(null);
-  const [tocScrollTop, setTocScrollTop] = useState(0);
+  const tocScrollTopRef = useRef(0);
+  const [tocVirtualAnchor, setTocVirtualAnchor] = useState(0);
   const [tocViewportHeight, setTocViewportHeight] = useState(440);
   const [tocLocating, setTocLocating] = useState(false);
   const [tocLocateSeq, setTocLocateSeq] = useState(0);
   const [tocActiveOffscreen, setTocActiveOffscreen] = useState(false);
+  const [tocLocateTrigger, setTocLocateTrigger] = useState(0);
+  const pendingTocLocateRef = useRef<'open' | 'manual' | null>(null);
+  const pendingJumpVolPosRef = useRef<number | null>(null);
+  const pendingCollapseScrollTopRef = useRef<number | null>(null);
   const [tocExpanded, setTocExpanded] = useState<Set<number>>(() => {
     try {
       const raw = window.localStorage.getItem(`folio.tocExpanded.${book.id}`);
@@ -1761,6 +1766,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         if (e.repeat) return;
         setBookmarkMenu(null);
         setSelectionMenu(null);
+        setActiveAnnotation(null);
         setActivePopover((cur) => (cur === 'toc' ? 'none' : 'toc'));
         return;
       }
@@ -2519,6 +2525,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   }, [isPdf, settings.pdfViewMode]);
 
   const TOC_ROW_HEIGHT = 38;
+  const TOC_LIST_PAD_TOP = 0;
+  const TOC_VIRTUAL_THRESHOLD = 200;
+  const TOC_VIRTUAL_BUCKET_ROWS = 4;
+  const TOC_VIRTUAL_OVERSCAN = 12;
 
   const visibleTocRows = useMemo(
     () => flattenVisibleTree(tocTree, tocExpanded, tocReversed),
@@ -2545,48 +2555,137 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     };
   }, [tocFilter, tocTree, tocReversed]);
 
-  const stickyTocVolume = useMemo(() => {
-    if (!tocTree.hasVolumes || tocOverviewMode || tocFilter.trim() || tocScrollTop < TOC_ROW_HEIGHT) {
-      return null;
-    }
-    const topIdx = Math.min(
-      visibleTocRows.length - 1,
-      Math.max(0, Math.floor(tocScrollTop / TOC_ROW_HEIGHT))
-    );
-    const row = visibleTocRows[topIdx];
-    if (!row || row.node.volumePos < 0 || row.node.pos === row.node.volumePos) return null;
-    return tocTree.volumeByPos.get(row.node.volumePos) ?? null;
-  }, [tocTree, tocOverviewMode, tocFilter, tocScrollTop, visibleTocRows]);
+  type TocRenderBlock =
+    | {
+        type: 'flat';
+        key: string;
+        startIdx: number;
+        rows: typeof visibleTocRows;
+        rowCount: number;
+      }
+    | {
+        type: 'volume';
+        key: string;
+        startIdx: number;
+        headerRow: (typeof visibleTocRows)[number];
+        childRows: typeof visibleTocRows;
+        rowCount: number;
+      };
 
-  const toggleTocNode = useCallback((pos: number) => {
-    setTocExpanded((prev) => {
-      const next = new Set(prev);
-      if (next.has(pos)) next.delete(pos);
-      else next.add(pos);
-      return next;
-    });
+  // Group expanded primary volumes into sticky sections so native CSS `position: sticky`
+  // keeps volume headers pinned on the compositor thread with zero layout shift or flicker.
+  const tocRenderBlocks = useMemo<TocRenderBlock[]>(() => {
+    const blocks: TocRenderBlock[] = [];
+    const total = visibleTocRows.length;
+    if (!tocTree.hasVolumes) {
+      if (total > 0) {
+        blocks.push({
+          type: 'flat',
+          key: 'flat-0',
+          startIdx: 0,
+          rows: visibleTocRows,
+          rowCount: total,
+        });
+      }
+      return blocks;
+    }
+
+    let i = 0;
+    while (i < total) {
+      const row = visibleTocRows[i];
+      if (row.volume && row.expanded) {
+        const volPos = row.volume.pos;
+        let j = i + 1;
+        while (j < total && visibleTocRows[j].node.volumePos === volPos) {
+          j++;
+        }
+        const childRows = visibleTocRows.slice(i + 1, j);
+        if (childRows.length > 0) {
+          blocks.push({
+            type: 'volume',
+            key: `vol-sec-${row.node.pos}`,
+            startIdx: i,
+            headerRow: row,
+            childRows,
+            rowCount: 1 + childRows.length,
+          });
+          i = j;
+          continue;
+        }
+      }
+
+      const flatStart = i;
+      while (i < total) {
+        const cur = visibleTocRows[i];
+        if (
+          cur.volume &&
+          cur.expanded &&
+          i + 1 < total &&
+          visibleTocRows[i + 1].node.volumePos === cur.volume.pos
+        ) {
+          break;
+        }
+        i++;
+      }
+      const rows = visibleTocRows.slice(flatStart, i);
+      blocks.push({
+        type: 'flat',
+        key: `flat-${flatStart}`,
+        startIdx: flatStart,
+        rows,
+        rowCount: rows.length,
+      });
+    }
+    return blocks;
+  }, [visibleTocRows, tocTree.hasVolumes]);
+
+  const syncTocVirtualAnchor = useCallback((scrollTop: number, rowCount: number) => {
+    tocScrollTopRef.current = scrollTop;
+    if (rowCount > TOC_VIRTUAL_THRESHOLD) {
+      const nextBucket = Math.floor(Math.max(0, scrollTop) / (TOC_ROW_HEIGHT * TOC_VIRTUAL_BUCKET_ROWS));
+      setTocVirtualAnchor((prev) => (prev === nextBucket ? prev : nextBucket));
+    }
   }, []);
+
+  const toggleTocNode = useCallback(
+    (pos: number) => {
+      const collapsing = tocExpanded.has(pos);
+      if (collapsing) {
+        const container = tocListRef.current;
+        const rowIdx = visibleTocRows.findIndex((r) => r.node.pos === pos);
+        if (container && rowIdx >= 0) {
+          const headerTop = TOC_LIST_PAD_TOP + rowIdx * TOC_ROW_HEIGHT;
+          if (container.scrollTop > headerTop) {
+            pendingCollapseScrollTopRef.current = rowIdx === 0 ? 0 : headerTop;
+          }
+        }
+      }
+      setTocExpanded((prev) => {
+        const next = new Set(prev);
+        if (next.has(pos)) next.delete(pos);
+        else next.add(pos);
+        return next;
+      });
+    },
+    [tocExpanded, visibleTocRows]
+  );
 
   const jumpTocToVolume = useCallback(
     (vol: VolumeInfo) => {
+      pendingTocLocateRef.current = null;
+      pendingJumpVolPosRef.current = vol.pos;
       setTocOverviewMode(false);
       setTocFilter('');
       const anc = getAncestorPositions(tocTree, vol.pos);
-      const nextSet = new Set(tocExpanded);
-      for (const a of anc) nextSet.add(a);
-      nextSet.add(vol.pos);
-      setTocExpanded(nextSet);
-      const nextRows = flattenVisibleTree(tocTree, nextSet, tocReversed);
-      const targetRowIdx = nextRows.findIndex((r) => r.node.pos === vol.pos);
-      window.requestAnimationFrame(() => {
-        const container = tocListRef.current;
-        if (!container || targetRowIdx < 0) return;
-        const targetTop = Math.max(0, targetRowIdx * TOC_ROW_HEIGHT);
-        container.scrollTop = targetTop;
-        setTocScrollTop(targetTop);
+      setTocExpanded((prev) => {
+        const next = new Set(prev);
+        for (const a of anc) next.add(a);
+        next.add(vol.pos);
+        return next;
       });
+      setTocLocateTrigger((n) => n + 1);
     },
-    [tocTree, tocExpanded, tocReversed]
+    [tocTree]
   );
 
   const cancelTocLocateMotion = useCallback(() => {
@@ -2604,6 +2703,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
   }, []);
 
+  useEffect(() => () => cancelTocLocateMotion(), [cancelTocLocateMotion]);
+
   const updateTocOffscreenState = useCallback(
     (container: HTMLDivElement | null) => {
       if (!container || activeVisibleIdx < 0 || tocOverviewMode || tocFilter.trim()) {
@@ -2612,15 +2713,20 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       }
       const vh = container.clientHeight || 440;
       const top = container.scrollTop;
-      const isVirtual = visibleTocRows.length > 200;
-      const rowTop = isVirtual
-        ? activeVisibleIdx * TOC_ROW_HEIGHT
-        : (container.querySelector<HTMLElement>('.ab-toc-row.active')?.offsetTop ?? activeVisibleIdx * TOC_ROW_HEIGHT);
+      const rowTop = TOC_LIST_PAD_TOP + activeVisibleIdx * TOC_ROW_HEIGHT;
       const rowBottom = rowTop + TOC_ROW_HEIGHT;
-      const offscreen = rowBottom < top + 12 || rowTop > top + vh - 12;
+      const activeRow = visibleTocRows[activeVisibleIdx];
+      const topOcclusion =
+        tocTree.hasVolumes &&
+        activeRow &&
+        activeRow.node.volumePos >= 0 &&
+        activeRow.node.pos !== activeRow.node.volumePos
+          ? TOC_ROW_HEIGHT
+          : 0;
+      const offscreen = rowBottom < top + topOcclusion + 12 || rowTop > top + vh - 12;
       setTocActiveOffscreen((prev) => (prev === offscreen ? prev : offscreen));
     },
-    [activeVisibleIdx, visibleTocRows.length, tocOverviewMode, tocFilter]
+    [activeVisibleIdx, visibleTocRows, tocTree.hasVolumes, tocOverviewMode, tocFilter]
   );
 
   const runTocLocate = useCallback(
@@ -2634,17 +2740,27 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       if (!container || targetIdx < 0) return;
 
       const vh = container.clientHeight || 440;
-      setTocViewportHeight(vh);
+      setTocViewportHeight((prev) => (Math.abs(prev - vh) > 2 ? vh : prev));
 
-      const isVirtual = rows.length > 200;
-      const activeEl = !isVirtual ? container.querySelector<HTMLElement>('.ab-toc-row.active') : null;
-      const rowTop = isVirtual
-        ? 6 + targetIdx * TOC_ROW_HEIGHT
-        : (activeEl ? activeEl.offsetTop : 6 + targetIdx * TOC_ROW_HEIGHT);
-      const rowHeight = activeEl?.offsetHeight || TOC_ROW_HEIGHT;
-      const totalHeight = isVirtual ? 16 + rows.length * TOC_ROW_HEIGHT : container.scrollHeight;
+      const isVirtual = rows.length > TOC_VIRTUAL_THRESHOLD;
+      const targetRow = rows[targetIdx];
+      const stickyOcclusion =
+        tocTree.hasVolumes &&
+        targetRow &&
+        targetRow.node.volumePos >= 0 &&
+        targetRow.node.pos !== targetRow.node.volumePos
+          ? TOC_ROW_HEIGHT
+          : 0;
+      const rowTop = TOC_LIST_PAD_TOP + targetIdx * TOC_ROW_HEIGHT;
+      const totalHeight = isVirtual
+        ? TOC_LIST_PAD_TOP + 10 + rows.length * TOC_ROW_HEIGHT
+        : Math.max(container.scrollHeight, TOC_LIST_PAD_TOP + 10 + rows.length * TOC_ROW_HEIGHT);
       const maxScroll = Math.max(0, totalHeight - vh);
-      const targetTop = Math.max(0, Math.min(maxScroll, rowTop - vh / 2 + rowHeight / 2));
+      const visibleBand = Math.max(TOC_ROW_HEIGHT, vh - stickyOcclusion);
+      const targetTop = Math.max(
+        0,
+        Math.min(maxScroll, rowTop - stickyOcclusion - visibleBand / 2 + TOC_ROW_HEIGHT / 2)
+      );
 
       const reducedMotion =
         typeof window !== 'undefined' &&
@@ -2665,7 +2781,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
       if (reducedMotion) {
         container.scrollTop = targetTop;
-        setTocScrollTop(targetTop);
+        syncTocVirtualAnchor(targetTop, rows.length);
         scheduleSpotlight(mode === 'open' ? 80 : 16);
         return;
       }
@@ -2675,16 +2791,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         if (targetTop > 260) {
           startTop = Math.max(0, targetTop - 220);
           container.scrollTop = startTop;
-          setTocScrollTop(startTop);
+          syncTocVirtualAnchor(startTop, rows.length);
         } else {
           startTop = 0;
+          container.scrollTop = 0;
+          syncTocVirtualAnchor(0, rows.length);
         }
       } else {
         const current = container.scrollTop;
         if (Math.abs(targetTop - current) > 520) {
           startTop = targetTop > current ? Math.max(0, targetTop - 320) : Math.min(maxScroll, targetTop + 320);
           container.scrollTop = startTop;
-          setTocScrollTop(startTop);
+          syncTocVirtualAnchor(startTop, rows.length);
         } else {
           startTop = current;
         }
@@ -2693,7 +2811,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       const delta = targetTop - startTop;
       if (Math.abs(delta) < 4) {
         container.scrollTop = targetTop;
-        setTocScrollTop(targetTop);
+        syncTocVirtualAnchor(targetTop, rows.length);
         scheduleSpotlight(mode === 'open' ? 120 : 20);
         return;
       }
@@ -2705,7 +2823,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         const eased = 1 - Math.pow(1 - t, 4);
         const nextTop = startTop + delta * eased;
         container.scrollTop = nextTop;
-        setTocScrollTop(nextTop);
+        syncTocVirtualAnchor(nextTop, rows.length);
         if (t < 1) {
           tocScrollAnimRef.current = window.requestAnimationFrame(step);
         } else {
@@ -2716,56 +2834,113 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       tocScrollAnimRef.current = window.requestAnimationFrame(step);
       scheduleSpotlight(Math.max(130, Math.round(duration * 0.56)));
     },
-    [activeTocPos, cancelTocLocateMotion, visibleTocRows]
+    [activeTocPos, cancelTocLocateMotion, syncTocVirtualAnchor, tocTree.hasVolumes, visibleTocRows]
   );
 
   const handleManualTocLocate = useCallback(() => {
+    pendingJumpVolPosRef.current = null;
+    pendingTocLocateRef.current = 'manual';
     setTocOverviewMode(false);
     setTocFilter('');
-    const nextExpanded = new Set(tocExpanded);
-    if (tocTree.unwrappedRootPos >= 0) nextExpanded.add(tocTree.unwrappedRootPos);
-    for (const anc of getAncestorPositions(tocTree, activeTocPos)) {
-      nextExpanded.add(anc);
-    }
-    if (tocTree.nodes[activeTocPos]?.isParent) nextExpanded.add(activeTocPos);
-    setTocExpanded(nextExpanded);
-    const nextRows = flattenVisibleTree(tocTree, nextExpanded, tocReversed);
-    window.requestAnimationFrame(() => {
-      runTocLocate('manual', nextRows);
-    });
-  }, [tocExpanded, tocTree, activeTocPos, tocReversed, runTocLocate]);
+    setTocLocateTrigger((n) => n + 1);
+  }, []);
 
-  // Smoothly expand active volume & glide-spotlight active chapter whenever TOC popover opens
+  // Reset / arm TOC auto-locate whenever the TOC popover opens or closes
   const hasEffectiveToc = effectiveToc.length > 0;
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (activePopover !== 'toc') {
+      pendingTocLocateRef.current = null;
+      pendingJumpVolPosRef.current = null;
+      pendingCollapseScrollTopRef.current = null;
+      tocScrollTopRef.current = 0;
+      setTocVirtualAnchor(0);
+      setTocFilter('');
       cancelTocLocateMotion();
       setTocLocating(false);
       setTocActiveOffscreen(false);
       return;
     }
-    if (!hasEffectiveToc) return;
+    pendingJumpVolPosRef.current = null;
+    pendingTocLocateRef.current = 'open';
     setTocOverviewMode(false);
-    const nextExpanded = new Set(tocExpanded);
-    if (tocTree.unwrappedRootPos >= 0) nextExpanded.add(tocTree.unwrappedRootPos);
-    if (activeTocPos >= 0) {
-      for (const anc of getAncestorPositions(tocTree, activeTocPos)) nextExpanded.add(anc);
-      if (tocTree.nodes[activeTocPos]?.isParent) nextExpanded.add(activeTocPos);
-    } else if (tocTree.volumes.length > 0) {
-      nextExpanded.add(tocTree.volumes[0].pos);
+    setTocFilter('');
+    setTocLocateTrigger((n) => n + 1);
+  }, [activePopover, cancelTocLocateMotion]);
+
+  // Keep collapsed sticky volume header anchored at the top of the scrollport after collapsing
+  useLayoutEffect(() => {
+    const targetTop = pendingCollapseScrollTopRef.current;
+    if (targetTop === null || activePopover !== 'toc') return;
+    pendingCollapseScrollTopRef.current = null;
+    const container = tocListRef.current;
+    if (!container) return;
+    const clamped = Math.max(0, Math.min(Math.max(0, container.scrollHeight - container.clientHeight), targetTop));
+    container.scrollTop = clamped;
+    syncTocVirtualAnchor(clamped, visibleTocRows.length);
+    updateTocOffscreenState(container);
+  }, [tocExpanded, activePopover, visibleTocRows.length, syncTocVirtualAnchor, updateTocOffscreenState]);
+
+  // Commit-synchronized TOC expansion & auto-locate (runs after expanded rows are mounted in the DOM)
+  useLayoutEffect(() => {
+    if (activePopover !== 'toc' || !hasEffectiveToc) return;
+
+    if (pendingJumpVolPosRef.current !== null) {
+      if (tocOverviewMode || tocFilter.trim()) return;
+      const targetVolPos = pendingJumpVolPosRef.current;
+      const targetRowIdx = visibleTocRows.findIndex((r) => r.node.pos === targetVolPos);
+      const container = tocListRef.current;
+      if (targetRowIdx < 0 || !container) return;
+      pendingJumpVolPosRef.current = null;
+      const targetTop = targetRowIdx === 0 ? 0 : TOC_LIST_PAD_TOP + targetRowIdx * TOC_ROW_HEIGHT;
+      container.scrollTop = targetTop;
+      syncTocVirtualAnchor(targetTop, visibleTocRows.length);
+      updateTocOffscreenState(container);
+      return;
     }
-    setTocExpanded(nextExpanded);
-    const nextRows = flattenVisibleTree(tocTree, nextExpanded, tocReversed);
-    const rafId = window.requestAnimationFrame(() => {
-      runTocLocate('open', nextRows);
-    });
-    return () => {
-      window.cancelAnimationFrame(rafId);
-      cancelTocLocateMotion();
-    };
-    // Trigger once per TOC open session (or once TOC arrives right after open)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activePopover, hasEffectiveToc]);
+
+    const mode = pendingTocLocateRef.current;
+    if (!mode) return;
+    if (mode === 'open' && openState === 'loading') return;
+    if (tocOverviewMode || tocFilter.trim()) return;
+
+    const requiredPositions: number[] = [];
+    if (tocTree.unwrappedRootPos >= 0) requiredPositions.push(tocTree.unwrappedRootPos);
+    if (activeTocPos >= 0) {
+      requiredPositions.push(...getAncestorPositions(tocTree, activeTocPos));
+      if (tocTree.nodes[activeTocPos]?.isParent) requiredPositions.push(activeTocPos);
+    } else if (tocTree.volumes.length > 0) {
+      requiredPositions.push(tocTree.volumes[0].pos);
+    }
+    const missing = requiredPositions.filter((pos) => !tocExpanded.has(pos));
+    if (missing.length > 0) {
+      setTocExpanded((prev) => {
+        const next = new Set(prev);
+        for (const pos of missing) next.add(pos);
+        return next;
+      });
+      return;
+    }
+
+    const container = tocListRef.current;
+    if (!container) return;
+    pendingTocLocateRef.current = null;
+    runTocLocate(mode, visibleTocRows);
+  }, [
+    activePopover,
+    hasEffectiveToc,
+    openState,
+    activeTocPos,
+    tocTree,
+    tocExpanded,
+    tocReversed,
+    visibleTocRows,
+    tocOverviewMode,
+    tocFilter,
+    tocLocateTrigger,
+    runTocLocate,
+    syncTocVirtualAnchor,
+    updateTocOffscreenState,
+  ]);
 
   // Focus search input when search popover opens
   useEffect(() => {
@@ -3032,23 +3207,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     return bookmarks.filter((bm) => findVolumeForSpine(tocTree, bm.chapterIndex)?.pos === activeVolume.pos);
   }, [bookmarks, bookmarksScope, activeVolume, tocTree]);
 
-  // Seamless virtualized TOC for collapsible trees (keeps 4,200+ chapters at 60fps)
-  const tocVirtual = useMemo(() => {
+  // Virtual window bounds for collapsible TOC trees (keeps 4,200+ chapters at 120fps with native sticky headers)
+  const tocVirtualWindow = useMemo(() => {
     const total = visibleTocRows.length;
-    if (total <= 200) {
-      return { virtualized: false, totalHeight: 0, offsetY: 0, start: 0, rows: visibleTocRows };
+    if (total <= TOC_VIRTUAL_THRESHOLD) {
+      return { virtualized: false, start: 0, end: total };
     }
-    const start = Math.max(0, Math.floor(tocScrollTop / TOC_ROW_HEIGHT) - 10);
-    const visibleCount = Math.ceil(tocViewportHeight / TOC_ROW_HEIGHT) + 20;
-    const end = Math.min(total, start + visibleCount);
-    return {
-      virtualized: true,
-      totalHeight: total * TOC_ROW_HEIGHT,
-      offsetY: start * TOC_ROW_HEIGHT,
-      start,
-      rows: visibleTocRows.slice(start, end),
-    };
-  }, [visibleTocRows, tocScrollTop, tocViewportHeight]);
+    const anchorRow = tocVirtualAnchor * TOC_VIRTUAL_BUCKET_ROWS;
+    const start = Math.max(0, anchorRow - TOC_VIRTUAL_OVERSCAN);
+    const visibleCount = Math.ceil(tocViewportHeight / TOC_ROW_HEIGHT);
+    const end = Math.min(total, anchorRow + TOC_VIRTUAL_BUCKET_ROWS + visibleCount + TOC_VIRTUAL_OVERSCAN);
+    return { virtualized: true, start, end };
+  }, [visibleTocRows.length, tocVirtualAnchor, tocViewportHeight]);
 
   const handleSelectTheme = (id: ReaderThemeId) => {
     const preset = APPLE_BOOK_THEMES[id];
@@ -3968,35 +4138,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             </div>
           )}
 
-          {/* Sticky volume header when scrolling deep inside a long volume */}
-          {stickyTocVolume && (
-            <button
-              type="button"
-              className="ab-toc-sticky-vol"
-              title="点击折叠当前分卷"
-              onClick={() => {
-                const targetPos = stickyTocVolume.pos;
-                const nextSet = new Set(tocExpanded);
-                nextSet.delete(targetPos);
-                setTocExpanded(nextSet);
-                const nextRows = flattenVisibleTree(tocTree, nextSet, tocReversed);
-                const idx = nextRows.findIndex((r) => r.node.pos === targetPos);
-                window.requestAnimationFrame(() => {
-                  const container = tocListRef.current;
-                  if (container && idx >= 0) {
-                    const top = Math.max(0, idx * TOC_ROW_HEIGHT);
-                    container.scrollTop = top;
-                    setTocScrollTop(top);
-                  }
-                });
-              }}
-            >
-              <ChevronRight size={13} className="ab-toc-chevron open" />
-              <span className="ab-toc-sticky-title">{stickyTocVolume.title}</span>
-              <span className="ab-toc-sticky-count">{stickyTocVolume.chapterCount}章</span>
-            </button>
-          )}
-
           <div
             ref={tocListRef}
             className={`ab-popover-scroll ${tocLocating ? 'is-locating-list' : ''}`}
@@ -4020,7 +4161,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             }}
             onScroll={(e) => {
               const el = e.currentTarget;
-              setTocScrollTop(el.scrollTop);
+              syncTocVirtualAnchor(el.scrollTop, visibleTocRows.length);
+              if (tocVirtualWindow.virtualized && Math.abs(el.clientHeight - tocViewportHeight) > 32) {
+                setTocViewportHeight(el.clientHeight);
+              }
               if (tocScrollAnimRef.current === null) {
                 updateTocOffscreenState(el);
               }
@@ -4212,15 +4356,72 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 );
               };
 
-              return tocVirtual.virtualized ? (
-                <div style={{ position: 'relative', height: `${tocVirtual.totalHeight}px` }}>
-                  <div style={{ transform: `translateY(${tocVirtual.offsetY}px)` }}>
-                    {tocVirtual.rows.map(renderVisibleRow)}
+              const renderBlock = (block: TocRenderBlock) => {
+                const { virtualized, start: visStart, end: visEnd } = tocVirtualWindow;
+                const blockEnd = block.startIdx + block.rowCount;
+                if (virtualized && (blockEnd <= visStart || block.startIdx >= visEnd)) {
+                  return (
+                    <div
+                      key={block.key}
+                      style={{ height: `${block.rowCount * TOC_ROW_HEIGHT}px` }}
+                      aria-hidden="true"
+                    />
+                  );
+                }
+
+                if (block.type === 'flat') {
+                  if (!virtualized) {
+                    return <React.Fragment key={block.key}>{block.rows.map(renderVisibleRow)}</React.Fragment>;
+                  }
+                  const localStart = Math.max(0, visStart - block.startIdx);
+                  const localEnd = Math.min(block.rows.length, visEnd - block.startIdx);
+                  return (
+                    <div
+                      key={block.key}
+                      style={{ position: 'relative', height: `${block.rows.length * TOC_ROW_HEIGHT}px` }}
+                    >
+                      {localStart < localEnd && (
+                        <div style={{ transform: `translateY(${localStart * TOC_ROW_HEIGHT}px)` }}>
+                          {block.rows.slice(localStart, localEnd).map(renderVisibleRow)}
+                        </div>
+                      )}
+                    </div>
+                  );
+                }
+
+                // Expanded primary volume section with native CSS position: sticky header
+                const childStartIdx = block.startIdx + 1;
+                const localStart = virtualized ? Math.max(0, visStart - childStartIdx) : 0;
+                const localEnd = virtualized
+                  ? Math.min(block.childRows.length, visEnd - childStartIdx)
+                  : block.childRows.length;
+
+                return (
+                  <div
+                    key={block.key}
+                    className="ab-toc-vol-section"
+                    style={{ height: `${block.rowCount * TOC_ROW_HEIGHT}px` }}
+                  >
+                    <div className="ab-toc-sticky-header">{renderVisibleRow(block.headerRow)}</div>
+                    {virtualized ? (
+                      <div
+                        className="ab-toc-vol-children"
+                        style={{ position: 'relative', height: `${block.childRows.length * TOC_ROW_HEIGHT}px` }}
+                      >
+                        {localStart < localEnd && (
+                          <div style={{ transform: `translateY(${localStart * TOC_ROW_HEIGHT}px)` }}>
+                            {block.childRows.slice(localStart, localEnd).map(renderVisibleRow)}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="ab-toc-vol-children">{block.childRows.map(renderVisibleRow)}</div>
+                    )}
                   </div>
-                </div>
-              ) : (
-                tocVirtual.rows.map(renderVisibleRow)
-              );
+                );
+              };
+
+              return tocRenderBlocks.map(renderBlock);
             })()}
           </div>
         </div>

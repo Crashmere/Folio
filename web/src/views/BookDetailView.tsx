@@ -515,18 +515,27 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
     const section = detailSectionRef.current;
     const tabsBar = tabsBarRef.current;
     if (!section || !tabsBar) return;
+    const topbar = document.querySelector<HTMLElement>('.topbar');
     const updateOffset = () => {
       const topbarH =
-        parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--topbar-height')) || 60;
+        topbar?.getBoundingClientRect().height ||
+        parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--topbar-height')) ||
+        60;
       const isTabsSticky = getComputedStyle(tabsBar).position === 'sticky';
-      const tabsH = isTabsSticky ? Math.round(tabsBar.getBoundingClientRect().height) : 0;
-      section.style.setProperty('--detail-vol-sticky-top', `${Math.round(topbarH) + tabsH}px`);
+      const tabsH = isTabsSticky ? tabsBar.getBoundingClientRect().height : 0;
+      section.style.setProperty('--detail-vol-sticky-top', `${Math.floor(topbarH + tabsH)}px`);
     };
     updateOffset();
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateOffset) : null;
     ro?.observe(tabsBar);
+    if (topbar) ro?.observe(topbar);
     window.addEventListener('resize', updateOffset);
+    let cancelled = false;
+    void document.fonts?.ready?.then(() => {
+      if (!cancelled) updateOffset();
+    });
     return () => {
+      cancelled = true;
       ro?.disconnect();
       window.removeEventListener('resize', updateOffset);
     };
