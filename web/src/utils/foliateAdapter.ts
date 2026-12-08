@@ -141,8 +141,15 @@ export async function extractFoliateMetadata(file: File): Promise<ExtractedBookM
   }
 }
 
-const resolvedTocCache = new Map<string, TocItem[]>();
+interface CachedBookToc {
+  items: TocItem[];
+  enriched: boolean;
+}
+
+const resolvedTocCache = new Map<string, CachedBookToc>();
 const pendingTocCache = new Map<string, Promise<TocItem[]>>();
+const pendingTocControllers = new Map<string, AbortController>();
+const pendingTocSubscribers = new Map<string, number>();
 
 function tocCacheKey(book: Pick<Book, 'id' | 'sha256' | 'epubUrl'>): string {
   return `${book.id}:${book.sha256 || book.epubUrl || ''}`;
@@ -242,10 +249,21 @@ export function mergeTocEnrichment(liveToc: TocItem[], serverToc?: TocItem[]): T
   });
 }
 
-export function cacheBookToc(book: Pick<Book, 'id' | 'sha256' | 'epubUrl'>, toc: TocItem[]): void {
-  if (toc.length > 0) {
-    resolvedTocCache.set(tocCacheKey(book), toc);
+export function cacheBookToc(
+  book: Pick<Book, 'id' | 'sha256' | 'epubUrl'>,
+  toc: TocItem[],
+  options?: { enriched?: boolean }
+): void {
+  if (toc.length === 0) return;
+  const key = tocCacheKey(book);
+  const existing = resolvedTocCache.get(key);
+  if (options?.enriched) {
+    resolvedTocCache.set(key, { items: toc, enriched: true });
+    return;
   }
+  // Never overwrite a server-enriched TOC (with wordCount / kind / coverEntry) with a bare client-parsed TOC.
+  if (existing?.enriched) return;
+  resolvedTocCache.set(key, { items: toc, enriched: false });
 }
 
 export function invalidateBookTocCache(book: Pick<Book, 'id' | 'sha256' | 'epubUrl'>): void {
@@ -257,8 +275,8 @@ export function getCachedBookToc(book: Book): TocItem[] | null {
     return book.toc;
   }
   const cached = resolvedTocCache.get(tocCacheKey(book));
-  if (cached && cached.length > 0) {
-    return cached;
+  if (cached && cached.items.length > 0) {
+    return cached.items;
   }
   if (book.chapters.length > 0) {
     return book.chapters.map((ch) => ({ index: ch.index, title: ch.title, depth: 0 }));
@@ -266,39 +284,102 @@ export function getCachedBookToc(book: Book): TocItem[] | null {
   return null;
 }
 
-const pendingTocControllers = new Map<string, AbortController>();
+export function hasEnrichedBookToc(book: Book): boolean {
+  if (book.toc && book.toc.length > 0) {
+    return true;
+  }
+  const cached = resolvedTocCache.get(tocCacheKey(book));
+  if (cached?.enriched) {
+    return true;
+  }
+  if (book.localFile) {
+    return Boolean((cached && cached.items.length > 0) || book.chapters.length > 0);
+  }
+  return false;
+}
 
 export async function loadBookToc(
   book: Book,
   scope: VisibilityScope = 'normal',
   signal?: AbortSignal
 ): Promise<TocItem[]> {
-  const cached = getCachedBookToc(book);
-  if (cached) return cached;
+  if (hasEnrichedBookToc(book)) {
+    const cached = getCachedBookToc(book);
+    if (cached) return cached;
+  }
 
   const source = book.localFile ?? book.epubUrl;
   if (!source || book.format === 'pdf') return [];
 
   const key = tocCacheKey(book);
-  const inFlight = pendingTocCache.get(key);
-  if (inFlight) return inFlight;
+  const pendingKey = `${scope}:${key}`;
+  const inFlight = pendingTocCache.get(pendingKey);
+  if (inFlight) {
+    const sharedCtrl = pendingTocControllers.get(pendingKey);
+    pendingTocSubscribers.set(pendingKey, (pendingTocSubscribers.get(pendingKey) ?? 1) + 1);
+    let cleaned = false;
+    const detach = () => {
+      if (cleaned) return;
+      cleaned = true;
+      signal?.removeEventListener('abort', onJoinAbort);
+      const next = (pendingTocSubscribers.get(pendingKey) ?? 1) - 1;
+      if (next <= 0) {
+        pendingTocSubscribers.delete(pendingKey);
+      } else {
+        pendingTocSubscribers.set(pendingKey, next);
+      }
+    };
+    const onJoinAbort = () => {
+      const next = (pendingTocSubscribers.get(pendingKey) ?? 1) - 1;
+      cleaned = true;
+      if (next <= 0) {
+        pendingTocSubscribers.delete(pendingKey);
+        sharedCtrl?.abort();
+      } else {
+        pendingTocSubscribers.set(pendingKey, next);
+      }
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onJoinAbort();
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      signal.addEventListener('abort', onJoinAbort, { once: true });
+    }
+    try {
+      return await inFlight;
+    } finally {
+      detach();
+    }
+  }
 
   const ctrl = new AbortController();
-  const onExternalAbort = () => ctrl.abort();
+  pendingTocControllers.set(pendingKey, ctrl);
+  pendingTocSubscribers.set(pendingKey, 1);
+  const onExternalAbort = () => {
+    const next = (pendingTocSubscribers.get(pendingKey) ?? 1) - 1;
+    if (next <= 0) {
+      pendingTocSubscribers.delete(pendingKey);
+      ctrl.abort();
+    } else {
+      pendingTocSubscribers.set(pendingKey, next);
+    }
+  };
   if (signal) {
-    if (signal.aborted) ctrl.abort();
+    if (signal.aborted) onExternalAbort();
     else signal.addEventListener('abort', onExternalAbort, { once: true });
   }
-  pendingTocControllers.set(key, ctrl);
 
   const task = (async () => {
     if (ctrl.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+    let serverChecked = false;
     // Prefer server-indexed SQLite TOC over downloading the full book file.
     if (!book.localFile) {
       try {
         const detailed = await fetchBook(book.id, scope, ctrl.signal);
+        serverChecked = true;
         if (detailed.toc && detailed.toc.length > 0) {
-          resolvedTocCache.set(key, detailed.toc);
+          resolvedTocCache.set(key, { items: detailed.toc, enriched: true });
           return detailed.toc;
         }
       } catch (err) {
@@ -306,11 +387,20 @@ export async function loadBookToc(
         // Fall through to remote EPUB init / makeBook fallback
       }
       if (ctrl.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+      if ((book.format === 'txt' || book.format === 'md') && book.chapters.length > 0) {
+        const fallback = book.chapters.map((ch) => ({ index: ch.index, title: ch.title, depth: 0 }));
+        if (!resolvedTocCache.get(key)?.enriched) {
+          resolvedTocCache.set(key, { items: fallback, enriched: serverChecked });
+        }
+        return fallback;
+      }
       if (book.format === 'epub' && book.epubUrl) {
         const remote = await createRemoteEpubBook(book);
         try {
           const toc = flattenFoliateToc(remote);
-          if (toc.length > 0) resolvedTocCache.set(key, toc);
+          if (toc.length > 0 && !resolvedTocCache.get(key)?.enriched) {
+            resolvedTocCache.set(key, { items: toc, enriched: serverChecked });
+          }
           return toc;
         } finally {
           try {
@@ -325,7 +415,9 @@ export async function loadBookToc(
     const parsed = await makeBook(source);
     try {
       const toc = flattenFoliateToc(parsed);
-      resolvedTocCache.set(key, toc);
+      if (toc.length > 0 && !resolvedTocCache.get(key)?.enriched) {
+        resolvedTocCache.set(key, { items: toc, enriched: Boolean(book.localFile) || serverChecked });
+      }
       return toc;
     } finally {
       try {
@@ -336,12 +428,13 @@ export async function loadBookToc(
     }
   })();
 
-  pendingTocCache.set(key, task);
+  pendingTocCache.set(pendingKey, task);
   try {
     return await task;
   } finally {
-    pendingTocCache.delete(key);
-    if (pendingTocControllers.get(key) === ctrl) pendingTocControllers.delete(key);
+    pendingTocCache.delete(pendingKey);
+    pendingTocSubscribers.delete(pendingKey);
+    if (pendingTocControllers.get(pendingKey) === ctrl) pendingTocControllers.delete(pendingKey);
     signal?.removeEventListener('abort', onExternalAbort);
   }
 }

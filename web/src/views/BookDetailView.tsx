@@ -45,7 +45,13 @@ import { BookCover } from '../components/BookCover';
 import { NoteEditorForm } from '../components/NoteEditorForm';
 import { getBookDownloadUrl, getEpubEntryUrl } from '../api';
 import { formatBytes, formatDuration, formatWordCount, shelfStatusLabel } from '../utils/format';
-import { getCachedBookToc, loadBookToc, prefetchEpubInit } from '../utils/foliateAdapter';
+import {
+  cacheBookToc,
+  getCachedBookToc,
+  hasEnrichedBookToc,
+  loadBookToc,
+  prefetchEpubInit,
+} from '../utils/foliateAdapter';
 import {
   formatNoteRelativeDate,
   formatSingleHighlightMarkdown,
@@ -237,10 +243,12 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
       setTocItems(cached);
       setTocLoading(false);
       setTocError(false);
-      return;
+      if (hasEnrichedBookToc(book)) {
+        return;
+      }
     }
     if (book.format === 'pdf' || !(book.localFile ?? book.epubUrl)) {
-      setTocItems([]);
+      if (!cached) setTocItems([]);
       setTocLoading(false);
       setTocError(false);
       return;
@@ -248,8 +256,10 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
 
     let cancelled = false;
     const ctrl = new AbortController();
-    setTocItems([]);
-    setTocLoading(true);
+    if (!cached) {
+      setTocItems([]);
+      setTocLoading(true);
+    }
     setTocError(false);
     void loadBookToc(book, scope, ctrl.signal)
       .then((items) => {
@@ -260,14 +270,14 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
       .catch((err) => {
         if (cancelled || ctrl.signal.aborted) return;
         console.warn('Could not load book TOC for detail view', err);
-        setTocError(true);
+        if (!cached) setTocError(true);
         setTocLoading(false);
       });
     return () => {
       cancelled = true;
       ctrl.abort();
     };
-  }, [book.id, book.sha256, book.epubUrl, book.localFile, book.format, book.chapters, book.toc, scope]);
+  }, [book.id, book.sha256, book.epubUrl, book.localFile, book.format, book.chapters.length, book.toc, scope]);
 
   // Warm the EPUB init bundle and reader engine chunks once per book while inspecting the detail page.
   useEffect(() => {
@@ -676,6 +686,7 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
     try {
       const updated = await onReindexToc(book.id);
       if (updated?.toc) {
+        cacheBookToc(updated, updated.toc, { enriched: true });
         setTocItems(updated.toc);
         setTocError(false);
       }

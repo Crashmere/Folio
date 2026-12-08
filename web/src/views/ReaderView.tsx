@@ -42,6 +42,7 @@ import {
   createRemoteEpubBook,
   decorateQuotedDialogue,
   flattenFoliateToc,
+  getCachedBookToc,
   mergeTocEnrichment,
   preloadReaderModules,
   resolvePrefetchChapter,
@@ -1131,8 +1132,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const effectiveToc = useMemo<TocItem[]>(() => {
     if (realToc.length > 0) return realToc;
     if (book.toc && book.toc.length > 0) return book.toc;
+    const cached = getCachedBookToc(book);
+    if (cached && cached.length > 0) return cached;
     return book.chapters.map((ch) => ({ index: ch.index, title: ch.title, depth: 0 }));
-  }, [realToc, book.toc, book.chapters]);
+  }, [realToc, book, book.toc, book.chapters]);
 
   const tocTree = useMemo(() => buildTocTree(effectiveToc), [effectiveToc]);
   const tocTreeRef = useRef(tocTree);
@@ -2438,7 +2441,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         );
         setSectionSizes(sizes);
 
-        const parsedToc = mergeTocEnrichment(flattenFoliateToc(view.book), book.toc);
+        const serverToc = (book.toc && book.toc.length > 0 ? book.toc : getCachedBookToc(book)) ?? undefined;
+        const parsedToc = mergeTocEnrichment(flattenFoliateToc(view.book), serverToc);
         cacheBookToc(book, parsedToc);
         setRealToc(parsedToc);
       } else {
