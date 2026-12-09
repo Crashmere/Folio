@@ -28,6 +28,12 @@ const (
 	maxPDFOutlineItem = 4000
 )
 
+func init() {
+	// Keep pdfcpu purely in-memory so read-only service sandboxes (ProtectSystem=strict)
+	// never trigger os.Exit(1) while trying to create ~/.config/pdfcpu.
+	api.DisableConfigDir()
+}
+
 var (
 	rePDFDate         = regexp.MustCompile(`^(?:D:)?(\d{4})(\d{2})?(\d{2})?`)
 	rePDFInfoLine     = regexp.MustCompile(`^([A-Za-z ]+):\s*(.*)$`)
