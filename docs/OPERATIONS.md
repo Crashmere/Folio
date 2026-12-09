@@ -5,6 +5,7 @@
 ## 1. 主机角色与网络入口
 
 - **运行主机**：`nas`，监听 `127.0.0.1:18090`（实施前通过 `ss -ltnp` 确认端口未占用）。
+- **系统依赖**：`nas` 需安装 `poppler-utils` 与 `poppler-data`（供 `folio` 服务调用 `pdftoppm`、`pdftotext`、`pdfinfo` 提取 PDF 首页封面与逐页文本层索引；缺失时仅回退纯 Go `pdfcpu` 基础元数据解析）。
 - **独立身份**：运行用户 `folio`，受限发布用户 `folio-deploy`，systemd 单体服务 `folio.service`。
 - **公网网关**：`ali`（HTTPS 443）与 `vps`（HTTPS 8443）分别通过独立反向隧道转发 `18090`，不与现有的 `18080–18089` 隧道混用或触发其重启。
   - 新增 `reverse-tunnel@folio-ali.service` 与 `reverse-tunnel@folio-vps.service`（基于 `assets/nas/application-tunnel.conf.template`）。

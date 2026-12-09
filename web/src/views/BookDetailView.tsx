@@ -198,7 +198,7 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
 
   const [tocItems, setTocItems] = useState<TocItem[]>(() => getCachedBookToc(book) ?? []);
   const [tocLoading, setTocLoading] = useState(
-    () => getCachedBookToc(book) === null && book.format !== 'pdf' && Boolean(book.localFile ?? book.epubUrl)
+    () => getCachedBookToc(book) === null && Boolean(book.localFile ?? book.epubUrl)
   );
   const [tocError, setTocError] = useState(false);
 
@@ -247,7 +247,7 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
         return;
       }
     }
-    if (book.format === 'pdf' || !(book.localFile ?? book.epubUrl)) {
+    if (!(book.localFile ?? book.epubUrl)) {
       if (!cached) setTocItems([]);
       setTocLoading(false);
       setTocError(false);
@@ -1203,11 +1203,9 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
             <button className={activeTab === 'toc' ? 'active' : ''} onClick={() => handleSelectTab('toc')}>
               目录大纲{structureLabel ? ` (${structureLabel})` : ''}
             </button>
-            {book.format !== 'pdf' && (
-              <button className={activeTab === 'notes' ? 'active' : ''} onClick={() => handleSelectTab('notes')}>
-                笔记与划线 ({totalNotesCount})
-              </button>
-            )}
+            <button className={activeTab === 'notes' ? 'active' : ''} onClick={() => handleSelectTab('notes')}>
+              笔记与划线 ({totalNotesCount})
+            </button>
             <button className={activeTab === 'bookmarks' ? 'active' : ''} onClick={() => handleSelectTab('bookmarks')}>
               书签 ({bookmarks.length})
             </button>
@@ -1512,12 +1510,7 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
 
           {activeTab === 'notes' && (
             <div className="detail-notes-wrap">
-              {book.format === 'pdf' ? (
-                <div style={{ color: 'var(--ui-text-secondary)', fontSize: 13 }}>
-                  PDF 暂未开启划线与笔记功能，目前支持 EPUB、MOBI、AZW3、TXT 与 Markdown 书籍。
-                </div>
-              ) : (
-                <>
+              <>
                   {/* Book Summary / Review Card */}
                   <div className="detail-summary-card">
                     <div className="detail-summary-head">
@@ -2045,8 +2038,7 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
                       </div>
                     );
                   })()}
-                </>
-              )}
+              </>
             </div>
           )}
 
@@ -2159,7 +2151,11 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
                   onClick={() => void handleReindexClick()}
                 >
                   <RefreshCw size={14} className={reindexing ? 'spin' : ''} />
-                  {reindexing ? '正在重解析目录…' : '重新解析目录与分卷统计'}
+                  {reindexing
+                    ? '正在重新索引…'
+                    : book.format === 'pdf'
+                      ? '重新解析目录、封面与全文索引'
+                      : '重新解析目录与分卷统计'}
                 </button>
               </div>
             </div>

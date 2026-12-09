@@ -91,7 +91,7 @@
     {"method": "GET", "path": "/folio/api/books", "description": "按可见性模式、关键词、状态、格式、标签、系列或回收站查询书籍"},
     {"method": "GET", "path": "/folio/api/books/{id}", "description": "读取单本书详情、书签、划线批注、自由读书笔记与章节目录（受当前可见性模式校验）"},
     {"method": "PATCH", "path": "/folio/api/books/{id}", "description": "修改书名、作者、系列、卷号、出版信息、简介、标签、阅读状态与隐藏状态，不改写原件"},
-    {"method": "POST", "path": "/folio/api/books/{id}/reindex-toc", "description": "从不可变原件只读重刷分卷目录树、扉页插图与分卷/章节统计，保留原件、封面、元数据、进度与批注"},
+    {"method": "POST", "path": "/folio/api/books/{id}/reindex-toc", "description": "从不可变原件只读重刷目录树、分卷扉页插图与统计（PDF 同步刷新页数、非自定义封面与全文索引），保留原件、自定义封面、元数据、进度与批注"},
     {"method": "POST", "path": "/folio/api/books/{id}/cover", "description": "上传自定义封面图片，规范化生成安全展示 JPEG 并刷新调色板"},
     {"method": "DELETE", "path": "/folio/api/books/{id}", "description": "将书籍移入可恢复回收站，保留原件"},
     {"method": "POST", "path": "/folio/api/books/{id}/restore", "description": "从回收站恢复书籍"},

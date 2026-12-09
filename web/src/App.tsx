@@ -1878,7 +1878,11 @@ export const App: React.FC = () => {
               (b) =>
                 b.bookId === readerBook.id &&
                 b.chapterIndex === chIdx &&
-                (b.cfi && cfi ? b.cfi === cfi : b.sectionPage == null || b.sectionPage === sectionPage)
+                (readerBook.format === 'pdf'
+                  ? true
+                  : b.cfi && cfi
+                    ? b.cfi === cfi
+                    : b.sectionPage == null || b.sectionPage === sectionPage)
             );
             if (existing) {
               setBookmarks((prev) => prev.filter((b) => b.id !== existing.id));

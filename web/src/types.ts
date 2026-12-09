@@ -8,7 +8,8 @@ export type AppleFontId = 'pingfang' | 'songti' | 'kaiti' | 'heiti' | 'yuanti' |
 export type CustomFontScope = 'body' | 'all';
 export type ColumnSetting = 'auto' | 1 | 2;
 export type PageTurnAnimation = 'slide' | 'none';
-export type PdfViewMode = 'fit-width' | 'fit-page' | 'dual';
+export type PdfViewMode = 'scroll' | 'fit-width' | 'fit-page' | 'dual';
+export type PdfColorMode = 'original' | 'tint' | 'dark-invert';
 export type HighlightColor = 'yellow' | 'green' | 'blue' | 'pink' | 'purple' | 'red';
 export type HighlightStyle = 'highlight' | 'underline' | 'squiggly';
 export type BookNoteKind = 'book' | 'chapter';
@@ -184,6 +185,9 @@ export interface ReaderSettings extends ThemeTypographyConfig {
   pdfZoom: number;
   pdfSeparateCover: boolean;
   pdfInvertDark: boolean;
+  pdfColorMode?: PdfColorMode;
+  pdfRotation?: number;
+  pdfShowThumbnails?: boolean;
 }
 
 export interface UploadTask {

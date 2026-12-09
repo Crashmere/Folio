@@ -38,7 +38,10 @@ type Server struct {
 	epubCache  *epubArchiveCache
 }
 
-var fingerprintedAsset = regexp.MustCompile(`^assets/.+-[A-Za-z0-9_-]{8,}\.[a-z0-9]+$`)
+var (
+	fingerprintedAsset  = regexp.MustCompile(`^assets/.+-[A-Za-z0-9_-]{8,}\.[a-z0-9]+$`)
+	versionedPdfjsAsset = regexp.MustCompile(`^pdfjs/[0-9]+\.[0-9]+\.[0-9]+/.+$`)
+)
 
 func NormalizePrefix(prefix string) (string, error) {
 	if prefix == "" {
@@ -946,7 +949,7 @@ func (s *Server) static(w http.ResponseWriter, r *http.Request) {
 		name = "index.html"
 	}
 	if info, err := fs.Stat(s.cfg.Assets, name); err != nil || info.IsDir() {
-		if path.Ext(name) != "" || strings.HasPrefix(name, "assets/") {
+		if path.Ext(name) != "" || strings.HasPrefix(name, "assets/") || strings.HasPrefix(name, "pdfjs/") {
 			http.NotFound(w, r)
 			return
 		}
@@ -980,9 +983,21 @@ func (s *Server) static(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/png")
 	case ".webmanifest":
 		w.Header().Set("Content-Type", "application/manifest+json")
+	case ".mjs", ".js":
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	case ".wasm":
+		w.Header().Set("Content-Type", "application/wasm")
+	case ".css":
+		w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	case ".bcmap", ".pfb", ".icc":
+		w.Header().Set("Content-Type", "application/octet-stream")
+	case ".ttf":
+		w.Header().Set("Content-Type", "font/ttf")
+	case ".otf":
+		w.Header().Set("Content-Type", "font/otf")
 	}
 	w.Header().Set("Cache-Control", "private, no-cache")
-	if fingerprintedAsset.MatchString(name) {
+	if fingerprintedAsset.MatchString(name) || versionedPdfjsAsset.MatchString(name) {
 		w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
 	} else if name == "favicon.svg" || name == "favicon.ico" || name == "apple-touch-icon.png" {
 		w.Header().Set("Cache-Control", "public, no-cache")

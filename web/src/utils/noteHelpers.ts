@@ -1,5 +1,6 @@
 import { compare as compareCfi } from '../vendor/foliate-js/epubcfi.js';
 import type { Book, BookNote, Highlight, HighlightColor, HighlightStyle } from '../types';
+import { comparePdfLocators } from './pdfLocator';
 import { findVolumeForSpine, type TocTreeModel, type VolumeInfo } from './tocTree';
 
 export interface HighlightColorSpec {
@@ -141,11 +142,16 @@ export function compareHighlightsByLocation(a: Highlight, b: Highlight): number 
     return a.chapterIndex - b.chapterIndex;
   }
   if (a.cfi && b.cfi && a.cfi !== b.cfi) {
-    try {
-      const cmp = compareCfi(a.cfi, b.cfi);
-      if (cmp !== 0) return cmp;
-    } catch {
-      // Fallback to page/timestamp below
+    const pdfCmp = comparePdfLocators(a.cfi, b.cfi);
+    if (pdfCmp !== null) {
+      if (pdfCmp !== 0) return pdfCmp;
+    } else {
+      try {
+        const cmp = compareCfi(a.cfi, b.cfi);
+        if (cmp !== 0) return cmp;
+      } catch {
+        // Fallback to page/timestamp below
+      }
     }
   }
   if (a.pageNumber !== b.pageNumber) {

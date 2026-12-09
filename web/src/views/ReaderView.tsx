@@ -8,6 +8,8 @@ import {
   Edit3,
   FileText,
   Layers,
+  PanelBottom,
+  RotateCw,
   Search,
   Star,
   Trash2,
@@ -23,6 +25,7 @@ import {
   HighlightColor,
   HighlightPatchPayload,
   HighlightStyle,
+  PdfColorMode,
   PdfViewMode,
   ReadingLocation,
   ReaderSettings,
@@ -43,6 +46,7 @@ import {
   decorateQuotedDialogue,
   flattenFoliateToc,
   getCachedBookToc,
+  loadBookToc,
   mergeTocEnrichment,
   preloadReaderModules,
   resolvePrefetchChapter,
@@ -63,6 +67,18 @@ import { searchBookApi, type BookSearchScope } from '../api';
 import { createPaginatedWheelController } from '../utils/wheelController';
 import { FoliateView } from '../vendor/foliate-js/view.js';
 import { Overlayer } from '../vendor/foliate-js/overlayer.js';
+import {
+  PdfReaderStage,
+  type PdfReaderStageHandle,
+} from '../components/PdfReaderStage';
+import {
+  formatPdfLocator,
+  loadBookPdfPrefs,
+  parsePdfLocator,
+  resolvePdfColorMode,
+  saveBookPdfPrefs,
+  type BookPdfPrefs,
+} from '../utils/pdfLocator';
 import '../vendor/foliate-js/view.js';
 import {
   IconAppearanceToggle,
@@ -939,7 +955,56 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 }) => {
   const palette = resolveAppleTheme(settings.theme, settings.darkAppearance);
   const isPdf = book.format === 'pdf';
-  const isScrollMode = !isPdf && settings.scrollMode;
+  const [bookPdfPrefs, setBookPdfPrefs] = useState<BookPdfPrefs>(() =>
+    isPdf ? loadBookPdfPrefs(book.id) : {}
+  );
+  useEffect(() => {
+    setBookPdfPrefs(isPdf ? loadBookPdfPrefs(book.id) : {});
+  }, [book.id, isPdf]);
+
+  const effectivePdfViewMode: PdfViewMode =
+    bookPdfPrefs.viewMode ?? settings.pdfViewMode ?? 'scroll';
+  const effectivePdfZoom = bookPdfPrefs.zoom ?? settings.pdfZoom ?? 100;
+  const effectivePdfMarginCrop = bookPdfPrefs.marginCrop ?? settings.pdfMarginCrop ?? 'off';
+  const effectivePdfCropPercent = bookPdfPrefs.cropPercent ?? settings.pdfCropPercent ?? 8;
+  const effectivePdfSeparateCover = bookPdfPrefs.separateCover ?? settings.pdfSeparateCover ?? true;
+  const effectivePdfRotation = bookPdfPrefs.rotation ?? settings.pdfRotation ?? 0;
+  const effectivePdfColorMode: PdfColorMode =
+    bookPdfPrefs.colorMode !== undefined
+      ? bookPdfPrefs.colorMode === 'dark-invert' && !palette.isDark
+        ? 'original'
+        : bookPdfPrefs.colorMode
+      : resolvePdfColorMode(settings, palette.isDark);
+  const effectivePdfShowThumbnails =
+    bookPdfPrefs.showThumbnails ?? settings.pdfShowThumbnails ?? false;
+
+  const updatePdfPref = useCallback(
+    (patch: BookPdfPrefs) => {
+      setBookPdfPrefs((prev) => {
+        const next = { ...prev, ...patch };
+        saveBookPdfPrefs(book.id, patch);
+        return next;
+      });
+      const settingsPatch: Partial<ReaderSettings> = {};
+      if (patch.viewMode !== undefined) settingsPatch.pdfViewMode = patch.viewMode;
+      if (patch.zoom !== undefined) settingsPatch.pdfZoom = patch.zoom;
+      if (patch.marginCrop !== undefined) settingsPatch.pdfMarginCrop = patch.marginCrop;
+      if (patch.cropPercent !== undefined) settingsPatch.pdfCropPercent = patch.cropPercent;
+      if (patch.separateCover !== undefined) settingsPatch.pdfSeparateCover = patch.separateCover;
+      if (patch.rotation !== undefined) settingsPatch.pdfRotation = patch.rotation;
+      if (patch.colorMode !== undefined) {
+        settingsPatch.pdfColorMode = patch.colorMode;
+        settingsPatch.pdfInvertDark = patch.colorMode === 'dark-invert';
+      }
+      if (patch.showThumbnails !== undefined) settingsPatch.pdfShowThumbnails = patch.showThumbnails;
+      if (Object.keys(settingsPatch).length > 0) {
+        onUpdateSettings(settingsPatch);
+      }
+    },
+    [book.id, onUpdateSettings]
+  );
+
+  const isScrollMode = isPdf ? effectivePdfViewMode === 'scroll' : settings.scrollMode;
   const usesFileSource = !isPdf && book.format !== 'txt' && book.format !== 'md' && Boolean(book.localFile || book.epubUrl);
   const initialLocationRef = useRef(initialLocation);
   const settingsRef = useRef(settings);
@@ -947,17 +1012,51 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const onIframeKeyDownRef = useRef(onIframeKeyDown);
   onIframeKeyDownRef.current = onIframeKeyDown;
 
+  const initialPdfLoc = useMemo(() => {
+    if (!isPdf) return null;
+    const fromLoc =
+      parsePdfLocator(initialLocation?.cfi) ??
+      parsePdfLocator(initialLocation?.href) ??
+      parsePdfLocator(book.lastCfi);
+    const maxPages = Math.max(1, book.pageCount || book.chapters.length || 1);
+    const pageIndex = clampSection(
+      fromLoc?.pageIndex ?? initialLocation?.chapterIndex ?? book.currentChapterIndex,
+      maxPages
+    );
+    return { pageIndex, yRatio: fromLoc?.yRatio ?? 0 };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [book.id, isPdf]);
+
+  const [pdfPageCount, setPdfPageCount] = useState<number>(() =>
+    Math.max(1, book.pageCount || book.chapters.length || 1)
+  );
+  const [pdfPageLabels, setPdfPageLabels] = useState<string[] | null>(null);
+  const [pdfScannedLikely, setPdfScannedLikely] = useState(false);
+  const [pdfErrorMessage, setPdfErrorMessage] = useState<string | null>(null);
+  const pdfYRatioRef = useRef<number>(initialPdfLoc?.yRatio ?? 0);
+  const pdfProgressTimerRef = useRef<number | null>(null);
+
   const [chapterIndex, setChapterIndex] = useState(
-    () => isPdf ? clampSection(initialLocation?.chapterIndex ?? book.currentChapterIndex, book.chapters.length) : book.currentChapterIndex
+    () => (isPdf ? (initialPdfLoc?.pageIndex ?? 0) : book.currentChapterIndex)
   );
   const [sectionPage, setSectionPage] = useState(1);
   const [sectionTotalPages, setSectionTotalPages] = useState(1);
-  const [locationCfi, setLocationCfi] = useState<string>();
+  const [locationCfi, setLocationCfi] = useState<string | undefined>(() =>
+    isPdf && initialPdfLoc ? formatPdfLocator(initialPdfLoc.pageIndex, initialPdfLoc.yRatio) : undefined
+  );
   const [locationCfiPos, setLocationCfiPos] = useState<{ chapterIndex: number; sectionPage: number } | null>(null);
   const [openAttempt, setOpenAttempt] = useState(0);
-  const [openState, setOpenState] = useState<'loading' | 'ready' | 'error'>(isPdf ? 'ready' : 'loading');
+  const [openState, setOpenState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [bookPercent, setBookPercent] = useState(
-    Math.max(1, book.progressPercent || Math.round(((book.currentChapterIndex + 1) / Math.max(1, book.chapters.length)) * 100))
+    Math.max(
+      1,
+      book.progressPercent ||
+        Math.round(
+          (((isPdf ? initialPdfLoc?.pageIndex ?? 0 : book.currentChapterIndex) + 1) /
+            Math.max(1, isPdf ? book.pageCount || book.chapters.length : book.chapters.length)) *
+            100
+        )
+    )
   );
   const [bookExactPercent, setBookExactPercent] = useState<number>(
     book.progressExact ?? book.progressPercent ?? 0
@@ -1077,12 +1176,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const stageWidthRef = useRef(stageWidth);
   stageWidthRef.current = stageWidth;
 
-  const canDockNotes = !isPdf && viewportWidth >= 1120;
+  const canDockNotes = viewportWidth >= 1120;
   const isNotesDockOpen = canDockNotes && notesDocked && notesDockVisible;
 
   const foliateHostRef = useRef<HTMLDivElement | null>(null);
   const foliateViewRef = useRef<FoliateView | null>(null);
-  const pdfScrollRef = useRef<HTMLDivElement | null>(null);
+  const pdfStageRef = useRef<PdfReaderStageHandle | null>(null);
   const tocListRef = useRef<HTMLDivElement | null>(null);
   const tocScrollAnimRef = useRef<number | null>(null);
   const tocLocateStartTimerRef = useRef<number | null>(null);
@@ -1270,7 +1369,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     []
   );
 
-  const totalSections = Math.max(1, usesFileSource ? sectionCount : book.chapters.length);
+  const totalSections = Math.max(
+    1,
+    isPdf ? pdfPageCount : usesFileSource ? sectionCount : book.chapters.length
+  );
 
   // Reset cached per-chapter page counts & density when layout/typography/stage changes
   const layoutKey = `${book.id}|${settings.fontSize}|${settings.columns}|${settings.marginPercent}|${settings.customLayoutEnabled}|${settings.lineHeight}|${settings.followBookFont}|${settings.customFontScope}|${settings.fontFamily}|${settings.quoteFontEnabled}|${settings.quoteFontFamily}|${Math.round(stageWidth / 8)}`;
@@ -1298,10 +1400,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const pageMetrics = useMemo(() => {
     const chapters = book.chapters;
     if (isPdf) {
+      const total = Math.max(1, pdfPageCount);
+      const chapterStarts = new Array<number>(total);
+      const chapterLens = new Array<number>(total);
+      for (let i = 0; i < total; i++) {
+        chapterStarts[i] = i + 1;
+        chapterLens[i] = 1;
+      }
       return {
-        chapterStarts: chapters.map((_, i) => i + 1),
-        chapterLens: chapters.map(() => 1),
-        totalPages: Math.max(1, chapters.length),
+        chapterStarts,
+        chapterLens,
+        totalPages: total,
       };
     }
 
@@ -1373,7 +1482,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       chapterLens,
       totalPages: Math.max(cursor - 1, chapters.length),
     };
-  }, [book.chapters, book.pageCount, isPdf, usesFileSource, sectionCount, sectionSizes, calibratedBpp, knownSectionPages, chapterIndex, sectionTotalPages]);
+  }, [book.chapters, book.pageCount, isPdf, pdfPageCount, usesFileSource, sectionCount, sectionSizes, calibratedBpp, knownSectionPages, chapterIndex, sectionTotalPages]);
 
   const currentBookPage = useMemo(() => {
     if (isPdf) return chapterIndex + 1;
@@ -1501,20 +1610,51 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }, 1150);
   }, []);
 
-  // PDF spread indices
-  const pdfSpreadIndices = useMemo(() => {
-    if (!isPdf) return [chapterIndex];
-    if (settings.pdfViewMode !== 'dual' || viewportWidth < 960) return [chapterIndex];
-    if (settings.pdfSeparateCover && chapterIndex === 0) return [0];
-    const start = settings.pdfSeparateCover
-      ? chapterIndex % 2 === 1
-        ? chapterIndex
-        : chapterIndex - 1
-      : chapterIndex - (chapterIndex % 2);
-    const pair = [Math.max(0, start)];
-    if (start + 1 < book.chapters.length) pair.push(start + 1);
-    return pair;
-  }, [isPdf, settings.pdfViewMode, settings.pdfSeparateCover, chapterIndex, viewportWidth, book.chapters.length]);
+  const resolvePdfPageTitle = useCallback(
+    (pageIdx: number): string => {
+      if (effectiveToc.length > 0) {
+        let best: TocItem | null = null;
+        for (const t of effectiveToc) {
+          if (t.index <= pageIdx && (!best || t.index >= best.index)) {
+            best = t;
+          }
+        }
+        if (best?.title) return best.title;
+      }
+      const lbl = pdfPageLabels?.[pageIdx];
+      return lbl ? `第 ${lbl} 页` : `第 ${pageIdx + 1} 页`;
+    },
+    [effectiveToc, pdfPageLabels]
+  );
+
+  // Clean up pending debounced PDF progress timer on unmount
+  useEffect(() => {
+    return () => {
+      if (pdfProgressTimerRef.current) {
+        window.clearTimeout(pdfProgressTimerRef.current);
+        pdfProgressTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Load server-indexed TOC for PDFs when opened directly from library list
+  useEffect(() => {
+    if (!isPdf || book.localFile) return;
+    const cached = getCachedBookToc(book);
+    if (cached && cached.length > 0) {
+      setRealToc(cached);
+      return;
+    }
+    const ctrl = new AbortController();
+    void loadBookToc(book, book.hidden ? 'hidden' : 'normal', ctrl.signal)
+      .then((items) => {
+        if (!ctrl.signal.aborted && items.length > 0) {
+          setRealToc(items);
+        }
+      })
+      .catch(() => {});
+    return () => ctrl.abort();
+  }, [isPdf, book]);
 
   const jumpToLocation = useCallback(
     (target: JumpTarget, recordJump = false) => {
@@ -1539,16 +1679,40 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       }
 
       if (isPdf) {
-        setChapterIndex(clamped);
-        const pct = Math.round(((clamped + 1) / totalSections) * 100);
+        const parsed = parsePdfLocator(target.cfi) ?? parsePdfLocator(target.href);
+        const yRatio = parsed ? parsed.yRatio : 0;
+        const targetPage = parsed ? clampSection(parsed.pageIndex, totalSections) : clamped;
+        const locStr = formatPdfLocator(targetPage, yRatio);
+        pdfYRatioRef.current = yRatio;
+        setChapterIndex(targetPage);
+        setLocationCfi(locStr);
+        const exactPct = Math.min(100, Math.max(0, ((targetPage + 1) / totalSections) * 100));
+        const pct = Math.max(1, Math.round(exactPct));
         setBookPercent(pct);
-        onUpdateProgress(clamped, pct);
-        if (pdfScrollRef.current) pdfScrollRef.current.scrollTop = 0;
+        setBookExactPercent(exactPct);
+        pdfStageRef.current?.goToPage(targetPage, yRatio, 'auto');
+        if (pdfProgressTimerRef.current) {
+          window.clearTimeout(pdfProgressTimerRef.current);
+          pdfProgressTimerRef.current = null;
+        }
+        onUpdateProgress(targetPage, pct, locStr, resolvePdfPageTitle(targetPage), {
+          progressExact: exactPct,
+        });
       } else if (view) {
         void moveToLocation(view, destination).catch(console.error);
       }
     },
-    [totalSections, chapterIndex, sectionPage, locationCfi, currentBookPage, isPdf, openState, onUpdateProgress]
+    [
+      totalSections,
+      chapterIndex,
+      sectionPage,
+      locationCfi,
+      currentBookPage,
+      isPdf,
+      openState,
+      onUpdateProgress,
+      resolvePdfPageTitle,
+    ]
   );
 
   const jumpToChapter = useCallback(
@@ -1567,26 +1731,40 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     setSelectionMenu(null);
     setActiveAnnotation(null);
     if (isPdf) {
-      const nextIdx = pdfSpreadIndices[pdfSpreadIndices.length - 1] + 1;
-      if (nextIdx < book.chapters.length) jumpToChapter(nextIdx, false);
+      if (openState === 'ready') pdfStageRef.current?.nextPage();
       return;
     }
     if (openState === 'ready') void foliateViewRef.current?.next();
-  }, [isPdf, pdfSpreadIndices, book.chapters.length, jumpToChapter, openState]);
+  }, [isPdf, openState]);
 
   const turnPrevPage = useCallback(() => {
     setSelectionMenu(null);
     setActiveAnnotation(null);
     if (isPdf) {
-      const prevIdx = pdfSpreadIndices[0] - 1;
-      if (prevIdx >= 0) jumpToChapter(prevIdx, false);
+      if (openState === 'ready') pdfStageRef.current?.prevPage();
       return;
     }
     if (openState === 'ready') void foliateViewRef.current?.prev();
-  }, [isPdf, pdfSpreadIndices, jumpToChapter, openState]);
+  }, [isPdf, openState]);
 
   const toggleCurrentBookmark = useCallback(() => {
     if (openState !== 'ready') return;
+    if (isPdf) {
+      const targetPage = chapterIndex;
+      const locStr = formatPdfLocator(targetPage, pdfYRatioRef.current);
+      const resolvedTitle = resolvePdfPageTitle(targetPage);
+      const pageLbl = pdfPageLabels?.[targetPage]
+        ? `第 ${pdfPageLabels[targetPage]} 页`
+        : `第 ${targetPage + 1} 页`;
+      const pct = bookPercent;
+      setBookmarkPopAnim(true);
+      window.setTimeout(() => setBookmarkPopAnim(false), 320);
+      void (pdfStageRef.current?.getPageExcerpt(targetPage) ?? Promise.resolve('')).then((snippet) => {
+        const excerpt = snippet || `${pageLbl} · ${resolvedTitle}`;
+        onAddBookmark(targetPage, excerpt, pct, targetPage + 1, 1, resolvedTitle, locStr);
+      });
+      return;
+    }
     const ch = book.chapters[chapterIndex];
     const resolvedTitle =
       currentTocTitle ||
@@ -1601,6 +1779,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     setBookmarkPopAnim(true);
     window.setTimeout(() => setBookmarkPopAnim(false), 320);
   }, [
+    isPdf,
     book.chapters,
     book.title,
     chapterIndex,
@@ -1613,9 +1792,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     locationCfi,
     openState,
     onAddBookmark,
+    pdfPageLabels,
+    resolvePdfPageTitle,
   ]);
 
   const isBookmarkedHere = useMemo(() => {
+    if (isPdf) {
+      return bookmarks.some((b) => b.chapterIndex === chapterIndex);
+    }
     const freshCfi =
       locationCfi &&
       locationCfiPos &&
@@ -1628,7 +1812,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         b.chapterIndex === chapterIndex &&
         (b.cfi && freshCfi ? b.cfi === freshCfi : b.sectionPage == null || b.sectionPage === sectionPage)
     );
-  }, [bookmarks, chapterIndex, sectionPage, locationCfi, locationCfiPos]);
+  }, [isPdf, bookmarks, chapterIndex, sectionPage, locationCfi, locationCfiPos]);
 
   const handleExit = useCallback(() => {
     setIsExiting(true);
@@ -1660,6 +1844,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     bookExactPercent,
     totalSections,
     bookChapters: book.chapters,
+    pdfZoom: effectivePdfZoom,
+    pdfRotation: effectivePdfRotation,
+    pdfViewMode: effectivePdfViewMode,
+    updatePdfPref,
   });
 
   useEffect(() => {
@@ -1687,6 +1875,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       bookExactPercent,
       totalSections,
       bookChapters: book.chapters,
+      pdfZoom: effectivePdfZoom,
+      pdfRotation: effectivePdfRotation,
+      pdfViewMode: effectivePdfViewMode,
+      updatePdfPref,
     };
   }, [
     turnNextPage,
@@ -1712,15 +1904,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     bookExactPercent,
     totalSections,
     book.chapters,
+    effectivePdfZoom,
+    effectivePdfRotation,
+    effectivePdfViewMode,
+    updatePdfPref,
   ]);
-
-  useEffect(() => {
-    if (!isPdf || !initialLocationRef.current) return;
-    const h = handlersRef.current;
-    const percent = Math.round(((h.chapterIndex + 1) / h.totalSections) * 100);
-    setBookPercent(percent);
-    h.onUpdateProgress(h.chapterIndex, percent);
-  }, [isPdf, book.id]);
 
   // Shared keyboard handler (window + foliate iframe)
   const handleSharedKeyDown = useCallback(
@@ -1874,6 +2062,37 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         return;
       }
 
+      if (isPdf) {
+        if (e.key === '+' || e.key === '=') {
+          e.preventDefault();
+          h.updatePdfPref({ zoom: Math.min(300, h.pdfZoom + 15) });
+          return;
+        }
+        if (e.key === '-' || e.key === '_') {
+          e.preventDefault();
+          h.updatePdfPref({ zoom: Math.max(50, h.pdfZoom - 15) });
+          return;
+        }
+        if (e.key === '0') {
+          e.preventDefault();
+          h.updatePdfPref({ zoom: 100 });
+          return;
+        }
+        if (e.key.toLowerCase() === 'r' || e.code === 'KeyR') {
+          e.preventDefault();
+          h.updatePdfPref({ rotation: (h.pdfRotation + 90) % 360 });
+          return;
+        }
+        if (
+          (h.pdfViewMode === 'scroll' || h.pdfViewMode === 'fit-width') &&
+          (e.key === 'ArrowDown' || e.key === 'ArrowUp')
+        ) {
+          e.preventDefault();
+          pdfStageRef.current?.scrollByDelta(e.key === 'ArrowDown' ? 148 : -148);
+          return;
+        }
+      }
+
       const renderer = foliateViewRef.current?.renderer;
       if (renderer?.scrolled && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) {
         e.preventDefault();
@@ -1900,7 +2119,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         else foliateViewRef.current?.goTo(h.chapterIndex);
       } else if (e.key === 'End') {
         e.preventDefault();
-        if (isPdf) h.jumpToChapter(h.bookChapters.length - 1, true);
+        if (isPdf) h.jumpToChapter(Math.max(0, h.totalSections - 1), true);
         else foliateViewRef.current?.renderer?.goTo?.({ index: h.chapterIndex, anchor: 1 });
       }
     },
@@ -2591,29 +2810,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     applyFoliateLayout,
   ]);
 
-  // Wheel gestures on PDF stage
-  useEffect(() => {
-    const el = pdfScrollRef.current;
-    if (!isPdf || !el) return;
-    const ctrl = createPaginatedWheelController({
-      onNext: () => handlersRef.current.next(),
-      onPrev: () => handlersRef.current.prev(),
-      shouldIgnore: (e) => {
-        if (handlersRef.current.activePopover !== 'none' || handlersRef.current.customizeOpen) return true;
-        if (settings.pdfViewMode === 'fit-width' && Math.abs(e.deltaY) >= Math.abs(e.deltaX)) {
-          const canScrollDown = el.scrollTop + el.clientHeight < el.scrollHeight - 4;
-          const canScrollUp = el.scrollTop > 4;
-          if ((e.deltaY > 0 && canScrollDown) || (e.deltaY < 0 && canScrollUp)) {
-            return true;
-          }
-        }
-        return false;
-      },
-    });
-    ctrl.observe(el);
-    return () => ctrl.disconnect();
-  }, [isPdf, settings.pdfViewMode]);
-
   const TOC_ROW_HEIGHT = 38;
   const TOC_LIST_PAD_TOP = 0;
   const TOC_VIRTUAL_THRESHOLD = 200;
@@ -3073,13 +3269,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   }, [searchScope, searchPickVolPos, chapterIndex, activeVolume, tocTree]);
 
   // Full-book search: use backend SQLite FTS5 for server-hosted books (instant, zero chapter downloads),
-  // and foliate-js view.search() only for unsaved local files.
+  // with PDF.js client-side streaming search fallback for local or not-yet-indexed PDFs,
+  // and foliate-js view.search() only for unsaved local EPUB/MOBI files.
   useEffect(() => {
     const q = searchTerm.trim();
-    if (!q || !usesFileSource || openState !== 'ready' || activePopover !== 'search') {
+    if (!q || (!usesFileSource && !isPdf) || openState !== 'ready' || activePopover !== 'search') {
       setEpubSearchResults([]);
       setIsSearchingEpub(false);
-      if (!q) foliateViewRef.current?.clearSearch?.();
+      if (!q) {
+        foliateViewRef.current?.clearSearch?.();
+        pdfStageRef.current?.clearSearchHighlight();
+      }
       return;
     }
 
@@ -3087,6 +3287,51 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     const abortCtrl = new AbortController();
     setIsSearchingEpub(true);
     setEpubSearchResults([]);
+
+    if (isPdf) {
+      const timer = window.setTimeout(async () => {
+        try {
+          let hits: Array<{ chapterIndex: number; title: string; pageNumber: number; snippet: string; cfi?: string }> = [];
+          if (!book.localFile) {
+            try {
+              const matches = await searchBookApi(book.id, q, abortCtrl.signal, effectiveSearchRange);
+              if (cancelled) return;
+              hits = matches.map((m) => ({
+                chapterIndex: m.chapterIndex,
+                title: m.chapterTitle?.trim() || resolvePdfPageTitle(m.chapterIndex),
+                pageNumber: m.chapterIndex + 1,
+                snippet: m.snippet.trim(),
+              }));
+            } catch {
+              // fall through to client search if backend fails or unindexed
+            }
+          }
+          // Fall back to streaming PDF.js text search when local or backend index hasn't been populated yet
+          if (!cancelled && hits.length === 0 && (book.localFile || book.wordCount === 0)) {
+            const clientHits = await (pdfStageRef.current?.searchDocument(
+              q,
+              effectiveSearchRange,
+              abortCtrl.signal,
+              (partial) => {
+                if (!cancelled) setEpubSearchResults(partial);
+              }
+            ) ?? Promise.resolve([]));
+            if (!cancelled) hits = clientHits;
+          }
+          if (!cancelled) {
+            setEpubSearchResults(hits);
+            setIsSearchingEpub(false);
+          }
+        } catch {
+          if (!cancelled) setIsSearchingEpub(false);
+        }
+      }, 180);
+      return () => {
+        cancelled = true;
+        abortCtrl.abort();
+        window.clearTimeout(timer);
+      };
+    }
 
     if (!book.localFile) {
       const timer = window.setTimeout(async () => {
@@ -3191,13 +3436,20 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [book.id, book.localFile, searchTerm, effectiveSearchRange, usesFileSource, openState, activePopover, effectiveToc, pageMetrics.chapterStarts]);
+  }, [book.id, book.localFile, book.wordCount, isPdf, searchTerm, effectiveSearchRange, usesFileSource, openState, activePopover, effectiveToc, pageMetrics.chapterStarts, resolvePdfPageTitle]);
 
   const jumpToSearchHit = useCallback(
     async (
       res: { chapterIndex: number; title: string; pageNumber: number; snippet: string; cfi?: string },
       query: string
     ) => {
+      if (isPdf) {
+        jumpToLocation({ chapterIndex: res.chapterIndex }, true);
+        if (query) {
+          pdfStageRef.current?.highlightSearchTerm(res.chapterIndex, query);
+        }
+        return;
+      }
       if (res.cfi || !usesFileSource) {
         jumpToLocation(res, true);
         return;
@@ -3241,12 +3493,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         jumpToLocation({ chapterIndex: res.chapterIndex }, true);
       }
     },
-    [jumpToLocation, usesFileSource]
+    [isPdf, jumpToLocation, usesFileSource]
   );
 
-  // Search matches across book chapters (fallback for non-EPUB / TXT / MD / PDF)
+  // Search matches across book chapters (fallback for TXT / MD)
   const searchResults = useMemo(() => {
-    if (usesFileSource) return epubSearchResults;
+    if (usesFileSource || isPdf) return epubSearchResults;
     const q = searchTerm.trim().toLowerCase();
     if (!q) return [];
     const out: Array<{ chapterIndex: number; title: string; pageNumber: number; snippet: string; cfi?: string }> = [];
@@ -3270,7 +3522,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       if (out.length >= 60) break;
     }
     return out;
-  }, [usesFileSource, epubSearchResults, book.chapters, searchTerm, effectiveSearchRange, pageMetrics.chapterStarts]);
+  }, [usesFileSource, isPdf, epubSearchResults, book.chapters, searchTerm, effectiveSearchRange, pageMetrics.chapterStarts]);
 
   const groupedSearchResults = useMemo(() => {
     if (!tocTree.hasVolumes) {
@@ -3430,11 +3682,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     options?: { style?: HighlightStyle; note?: string; tags?: string[]; pinned?: boolean }
   ) => {
     if (!selectionMenu) return;
-    const chTitle =
-      currentTocTitle ||
-      effectiveToc.find((t) => t.index === selectionMenu.chapterIndex)?.title ||
-      book.chapters[selectionMenu.chapterIndex]?.title ||
-      book.title;
+    const chTitle = isPdf
+      ? resolvePdfPageTitle(selectionMenu.chapterIndex)
+      : currentTocTitle ||
+        effectiveToc.find((t) => t.index === selectionMenu.chapterIndex)?.title ||
+        book.chapters[selectionMenu.chapterIndex]?.title ||
+        book.title;
     onAddHighlight(
       selectionMenu.chapterIndex,
       selectionMenu.pageNumber,
@@ -3450,6 +3703,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     );
     const contents = foliateViewRef.current?.renderer?.getContents?.() ?? [];
     contents.forEach((c) => c.doc?.getSelection?.()?.removeAllRanges());
+    window.getSelection()?.removeAllRanges();
     setSelectionMenu(null);
   };
 
@@ -3497,9 +3751,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onUp);
   };
-
-  const pdfCropPx =
-    settings.pdfMarginCrop === 'off' ? 36 : settings.pdfMarginCrop === 'auto' ? 18 : Math.max(8, 38 - settings.pdfCropPercent);
 
   const effectiveScrubberScope: 'volume' | 'book' =
     tocTree.hasVolumes && activeVolume && !isPdf ? scrubberScope : 'book';
@@ -3713,17 +3964,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             >
               <IconBookmarksList size={18} />
             </button>
-            {!isPdf && (
-              <button
-                type="button"
-                className={`ab-pill-btn ${activePopover === 'notes' || isNotesDockOpen ? 'active' : ''}`}
-                onClick={() => togglePopover('notes')}
-                title="高亮标记和笔记"
-                aria-label="高亮标记和笔记"
-              >
-                <IconHighlightsNotes size={18} />
-              </button>
-            )}
+            <button
+              type="button"
+              className={`ab-pill-btn ${activePopover === 'notes' || isNotesDockOpen ? 'active' : ''}`}
+              onClick={() => togglePopover('notes')}
+              title="高亮标记和笔记"
+              aria-label="高亮标记和笔记"
+            >
+              <IconHighlightsNotes size={18} />
+            </button>
           </div>
         </div>
 
@@ -3816,123 +4065,125 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         )}
 
         {isPdf ? (
-          /* Dedicated PDF Reader Stage inside Apple Books chrome */
-          <div
-            ref={pdfScrollRef}
-            className="pdf-scroll-stage"
-            onClick={(e) => {
-              const sel = window.getSelection()?.toString() ?? '';
-              if (sel.trim().length > 0) return;
+          /* Dedicated PDF.js Reader Stage inside Apple Books chrome */
+          <PdfReaderStage
+            ref={pdfStageRef}
+            book={book}
+            palette={palette}
+            viewMode={effectivePdfViewMode}
+            zoom={effectivePdfZoom}
+            marginCrop={effectivePdfMarginCrop}
+            cropPercent={effectivePdfCropPercent}
+            separateCover={effectivePdfSeparateCover}
+            rotation={effectivePdfRotation}
+            colorMode={effectivePdfColorMode}
+            showThumbnails={effectivePdfShowThumbnails}
+            viewportWidth={stageWidth}
+            highlights={highlights}
+            flashingCfi={flashingCfi}
+            initialPageIndex={initialPdfLoc?.pageIndex ?? 0}
+            initialYRatio={initialPdfLoc?.yRatio ?? 0}
+            openAttempt={openAttempt}
+            onDocumentReady={({ pageCount: count, outline, pageLabels, scannedLikely }) => {
+              setPdfPageCount(Math.max(1, count));
+              setPdfPageLabels(pageLabels);
+              setPdfScannedLikely(scannedLikely);
+              if (outline.length > 0 && (!book.toc || book.toc.length === 0)) {
+                setRealToc(outline);
+                cacheBookToc(book, outline, { enriched: false });
+              }
+            }}
+            onDocumentStateChange={(state, errMsg) => {
+              setOpenState(state);
+              setPdfErrorMessage(errMsg ?? null);
+            }}
+            onLocationChange={({ pageIndex, yRatio, percent }) => {
+              const locStr = formatPdfLocator(pageIndex, yRatio);
+              pdfYRatioRef.current = yRatio;
+              setChapterIndex(pageIndex);
+              setLocationCfi(locStr);
+              setBookPercent(Math.max(1, percent));
+              const exactPct = Math.min(
+                100,
+                Math.max(0, ((pageIndex + Math.min(0.99, yRatio)) / Math.max(1, pdfPageCount)) * 100)
+              );
+              setBookExactPercent(exactPct);
+              const title = resolvePdfPageTitle(pageIndex);
+              setCurrentTocTitle(title);
+
+              if (pdfProgressTimerRef.current) {
+                window.clearTimeout(pdfProgressTimerRef.current);
+              }
+              pdfProgressTimerRef.current = window.setTimeout(() => {
+                pdfProgressTimerRef.current = null;
+                onUpdateProgress(pageIndex, Math.max(1, percent), locStr, title, {
+                  progressExact: exactPct,
+                });
+              }, 550);
+            }}
+            onSelectText={(sel) => {
+              setActiveAnnotation(null);
+              setSelectionMenu({
+                anchorX: sel.anchorX,
+                aboveAnchorX: sel.aboveAnchorX,
+                belowAnchorX: sel.belowAnchorX,
+                selTop: sel.selTop,
+                selBottom: sel.selBottom,
+                pointerY: sel.pointerY,
+                text: sel.text,
+                chapterIndex: sel.pageIndex,
+                pageNumber: sel.pageIndex + 1,
+                cfi: sel.cfi,
+                showNoteInput: false,
+                draftColor: 'yellow',
+                draftStyle: 'highlight',
+              });
+            }}
+            onClickHighlight={(hit) => {
+              setSelectionMenu(null);
+              setActiveAnnotation({
+                highlightId: hit.highlightId,
+                anchorX: hit.anchorX,
+                aboveAnchorX: hit.aboveAnchorX,
+                belowAnchorX: hit.belowAnchorX,
+                selTop: hit.selTop,
+                selBottom: hit.selBottom,
+                pointerY: hit.pointerY,
+                editing: false,
+              });
+            }}
+            onInternalLink={({ pageIndex, yRatio }) => {
+              jumpToLocation(
+                { chapterIndex: pageIndex, cfi: formatPdfLocator(pageIndex, yRatio) },
+                true
+              );
+            }}
+            onStageTap={(relX) => {
               if (activePopover !== 'none') {
                 setActivePopover('none');
                 return;
               }
-              const rect = e.currentTarget.getBoundingClientRect();
-              const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
-              if (relX < 0.22) turnPrevPage();
-              else if (relX > 0.78) turnNextPage();
-              else setChromeVisible((v) => !v);
+              if (effectivePdfViewMode !== 'scroll') {
+                if (relX < 0.2) {
+                  turnPrevPage();
+                  return;
+                }
+                if (relX > 0.8) {
+                  turnNextPage();
+                  return;
+                }
+              }
+              setChromeVisible((v) => !v);
             }}
-          >
-            <div
-              className="pdf-spread-row"
-              style={{
-                width:
-                  book.chapters.length === 0 && book.epubUrl
-                    ? 'min(1120px, 100%)'
-                    : settings.pdfViewMode === 'dual'
-                    ? `${Math.min(1180, Math.round(920 * (settings.pdfZoom / 100)))}px`
-                    : settings.pdfViewMode === 'fit-page'
-                      ? `${Math.min(720, Math.round(560 * (settings.pdfZoom / 100)))}px`
-                      : `${Math.min(960, Math.round(740 * (settings.pdfZoom / 100)))}px`,
-              }}
-            >
-              {book.chapters.length === 0 && book.epubUrl ? (
-                <iframe
-                  src={book.epubUrl}
-                  title={book.title}
-                  style={{
-                    width: '100%',
-                    height: 'calc(100vh - 120px)',
-                    border: 'none',
-                    borderRadius: 8,
-                    background: '#ffffff',
-                    filter: palette.isDark && settings.pdfInvertDark ? 'invert(0.88) hue-rotate(180deg)' : 'none',
-                  }}
-                />
-              ) : (
-              pdfSpreadIndices.map((idx) => {
-                const pg = book.chapters[idx];
-                if (!pg) return null;
-                return (
-                  <div
-                    key={idx}
-                    className="pdf-page-sheet"
-                    style={{
-                      flex: 1,
-                      minHeight: settings.pdfViewMode === 'fit-page' ? 'calc(100vh - 148px)' : '620px',
-                      padding: `${pdfCropPx}px`,
-                      filter:
-                        palette.isDark && settings.pdfInvertDark
-                          ? 'invert(0.88) hue-rotate(180deg)'
-                          : 'none',
-                    }}
-                  >
-                    <div>
-                      <div
-                        style={{
-                          display: 'flex',
-                          justifyContent: 'space-between',
-                          fontSize: 11,
-                          color: '#86868b',
-                          marginBottom: 14,
-                        }}
-                      >
-                        <span>PDF · 第 {idx + 1} / {book.chapters.length} 页</span>
-                        <span>
-                          {settings.pdfViewMode === 'fit-width'
-                            ? '适应宽度'
-                            : settings.pdfViewMode === 'fit-page'
-                              ? '适应单页'
-                              : '双页对开'} · {settings.pdfZoom}%
-                        </span>
-                      </div>
-                      <h2 style={{ fontFamily: 'Georgia, serif', fontSize: 19, margin: '0 0 14px' }}>
-                        {pg.title}
-                      </h2>
-                      {pg.paragraphs.map((p, pIdx) => (
-                        <p
-                          key={pIdx}
-                          style={{
-                            fontFamily: '"PingFang SC", -apple-system, sans-serif',
-                            fontSize: 14.5,
-                            lineHeight: 1.72,
-                            marginBottom: 12,
-                          }}
-                        >
-                          {p}
-                        </p>
-                      ))}
-                    </div>
-                    <div
-                      style={{
-                        borderTop: '1px solid #eceae4',
-                        paddingTop: 10,
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        fontSize: 11,
-                        color: '#86868b',
-                      }}
-                    >
-                      <span>{book.title}</span>
-                      <span>Page {idx + 1}</span>
-                    </div>
-                  </div>
-                );
-              })
-              )}
-            </div>
-          </div>
+            onClearFloatingUi={() => {
+              setSelectionMenu(null);
+              setActiveAnnotation(null);
+              setBookmarkMenu(null);
+            }}
+            onZoomChange={(nextZoom) => {
+              updatePdfPref({ zoom: nextZoom });
+            }}
+          />
         ) : (
           /* Reflowable Engine powered by foliate-js + Apple Books Sheet-Slide animation */
           <div
@@ -3961,13 +4212,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             {openState === 'error' ? (
               <>
                 <strong>无法打开电子书</strong>
-                <span style={{ color: palette.muted }}>请检查文件或网络，也可以返回书库后重新导入。</span>
+                <span style={{ color: palette.muted }}>
+                  {isPdf && pdfErrorMessage
+                    ? pdfErrorMessage
+                    : '请检查文件或网络，也可以返回书库后重新导入。'}
+                </span>
                 <div style={{ display: 'flex', gap: 8 }}>
                   <button type="button" className="btn btn-primary" onClick={() => setOpenAttempt((n) => n + 1)}>重试</button>
                   <button type="button" className="btn" onClick={handleExit}>返回书库</button>
                 </div>
               </>
-            ) : '正在打开电子书…'}
+            ) : isPdf ? '正在加载 PDF 页面…' : '正在打开电子书…'}
           </div>
         )}
       </div>
@@ -4059,7 +4314,24 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
           <div className="ab-footer-right" style={{ color: palette.muted }}>
             {isPdf ? (
-              `第 ${chapterIndex + 1} / ${book.chapters.length} 页`
+              <div className="ab-pdf-footer-meta">
+                <span>
+                  {pdfPageLabels?.[chapterIndex] &&
+                  pdfPageLabels[chapterIndex] !== String(chapterIndex + 1)
+                    ? `P.${pdfPageLabels[chapterIndex]} · `
+                    : ''}
+                  {effectivePdfZoom}%
+                </span>
+                <button
+                  type="button"
+                  className={`ab-pdf-thumb-toggle ${effectivePdfShowThumbnails ? 'active' : ''}`}
+                  onClick={() => updatePdfPref({ showThumbnails: !effectivePdfShowThumbnails })}
+                  title={effectivePdfShowThumbnails ? '隐藏缩略图预览条' : '显示缩略图预览条'}
+                  aria-label="切换缩略图预览条"
+                >
+                  <PanelBottom size={14} />
+                </button>
+              </div>
             ) : isScrollMode ? (
               `连续滚动 · ${preciseBookPercentLabel}`
             ) : (
@@ -4639,7 +4911,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       )}
 
       {/* 3. 高亮标记和笔记 (Highlights & Notes Popover — shared ReaderNotesPanel) */}
-      {!isPdf && activePopover === 'notes' && !isNotesDockOpen && (
+      {activePopover === 'notes' && !isNotesDockOpen && (
         <div className="ab-popover ab-popover-left ab-popover-notes" onClick={(e) => e.stopPropagation()}>
           <div className="ab-popover-caret" style={{ left: 90 }} />
           <ReaderNotesPanel
@@ -4684,9 +4956,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           <div className="ab-theme-content">
             {isPdf ? (
               <div className="ab-pdf-panel">
-                <div className="ab-pdf-seg">
+                <div className="ab-pdf-seg ab-pdf-seg-4">
                   {(
                     [
+                      ['scroll', '连续滚动'],
                       ['fit-width', '适应宽度'],
                       ['fit-page', '适应单页'],
                       ['dual', '双页对开'],
@@ -4695,8 +4968,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     <button
                       key={mode}
                       type="button"
-                      className={settings.pdfViewMode === mode ? 'active' : ''}
-                      onClick={() => onUpdateSettings({ pdfViewMode: mode })}
+                      className={effectivePdfViewMode === mode ? 'active' : ''}
+                      onClick={() => updatePdfPref({ viewMode: mode })}
                     >
                       {label}
                     </button>
@@ -4704,42 +4977,158 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 </div>
 
                 <div className="ab-pdf-zoom-row">
-                  <span>缩放</span>
-                  <div className="ab-size-capsule" style={{ width: 132, height: 34 }}>
+                  <div className="ab-size-capsule" style={{ width: 156, height: 34 }}>
                     <button
                       type="button"
-                      onClick={() => onUpdateSettings({ pdfZoom: Math.max(70, settings.pdfZoom - 10) })}
+                      disabled={effectivePdfZoom <= 50}
+                      onClick={() => updatePdfPref({ zoom: Math.max(50, effectivePdfZoom - 15) })}
+                      title="缩小 (-)"
                     >
                       −
                     </button>
                     <span className="ab-size-divider" />
                     <button
                       type="button"
-                      onClick={() => onUpdateSettings({ pdfZoom: Math.min(180, settings.pdfZoom + 10) })}
+                      className="ab-pdf-zoom-reset"
+                      onClick={() => updatePdfPref({ zoom: 100 })}
+                      title="重置为 100% (0)"
+                    >
+                      {effectivePdfZoom}%
+                    </button>
+                    <span className="ab-size-divider" />
+                    <button
+                      type="button"
+                      disabled={effectivePdfZoom >= 300}
+                      onClick={() => updatePdfPref({ zoom: Math.min(300, effectivePdfZoom + 15) })}
+                      title="放大 (+)"
                     >
                       +
                     </button>
                   </div>
-                  <span style={{ fontVariantNumeric: 'tabular-nums', fontSize: 12, opacity: 0.7 }}>
-                    {settings.pdfZoom}%
-                  </span>
+
+                  <button
+                    type="button"
+                    className={`ab-pdf-icon-btn ${effectivePdfRotation !== 0 ? 'active' : ''}`}
+                    onClick={() => updatePdfPref({ rotation: (effectivePdfRotation + 90) % 360 })}
+                    title={`顺时针旋转 90° (R) · 当前 ${effectivePdfRotation}°`}
+                    aria-label="旋转页面 90 度"
+                  >
+                    <RotateCw size={15} />
+                  </button>
+
+                  <button
+                    type="button"
+                    className={`ab-appearance-btn ${settings.darkAppearance ? 'active' : ''}`}
+                    style={{ width: 34, height: 34 }}
+                    onClick={() => onUpdateSettings({ darkAppearance: !settings.darkAppearance })}
+                    title={settings.darkAppearance ? '切换浅色外观' : '切换深色外观'}
+                    aria-label="切换深浅外观"
+                  >
+                    <IconAppearanceToggle size={17} active={settings.darkAppearance} />
+                  </button>
                 </div>
 
-                <label className="ab-pdf-check">
-                  <span>暗色主题智能反色</span>
-                  <input
-                    type="checkbox"
-                    checked={settings.pdfInvertDark}
-                    onChange={(e) => onUpdateSettings({ pdfInvertDark: e.target.checked })}
-                  />
-                </label>
+                <div className="ab-pdf-group">
+                  <div className="ab-pdf-group-label">白边裁剪</div>
+                  <div className="ab-pdf-seg">
+                    {(
+                      [
+                        ['off', '关闭'],
+                        ['auto', '自动去白边'],
+                        ['custom', '手动'],
+                      ] as ['off' | 'auto' | 'custom', string][]
+                    ).map(([mode, label]) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        className={effectivePdfMarginCrop === mode ? 'active' : ''}
+                        onClick={() => updatePdfPref({ marginCrop: mode })}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  {effectivePdfMarginCrop === 'custom' && (
+                    <div className="ab-pdf-slider-row">
+                      <input
+                        type="range"
+                        min={2}
+                        max={22}
+                        step={1}
+                        value={effectivePdfCropPercent}
+                        onChange={(e) => updatePdfPref({ cropPercent: Number(e.target.value) })}
+                        aria-label="手动裁剪比例"
+                      />
+                      <span>{effectivePdfCropPercent}%</span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="ab-pdf-group">
+                  <div className="ab-pdf-group-label">纸面色彩</div>
+                  <div className="ab-pdf-seg">
+                    {(
+                      [
+                        ['original', '原色'],
+                        ['tint', '纸面融合'],
+                        ['dark-invert', '夜间暗化'],
+                      ] as [PdfColorMode, string][]
+                    ).map(([mode, label]) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        className={effectivePdfColorMode === mode ? 'active' : ''}
+                        onClick={() => {
+                          if (mode === 'dark-invert' && !palette.isDark) {
+                            onUpdateSettings({ darkAppearance: true });
+                          }
+                          updatePdfPref({ colorMode: mode });
+                        }}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="ab-pdf-swatches">
+                  {APPLE_THEME_ORDER.map((id) => {
+                    const preset = APPLE_BOOK_THEMES[id];
+                    const selected = settings.theme === id;
+                    const tileBg = settings.darkAppearance ? preset.dark.bg : preset.swatchBg;
+                    const tileFg = settings.darkAppearance ? preset.dark.fg : preset.swatchFg;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        className={`ab-pdf-swatch ${selected ? 'selected' : ''}`}
+                        style={{ background: tileBg, color: tileFg }}
+                        onClick={() => handleSelectTheme(id)}
+                        title={preset.name}
+                      >
+                        {preset.name}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {effectivePdfViewMode === 'dual' && (
+                  <label className="ab-pdf-check">
+                    <span>封面单页独立显示</span>
+                    <input
+                      type="checkbox"
+                      checked={effectivePdfSeparateCover}
+                      onChange={(e) => updatePdfPref({ separateCover: e.target.checked })}
+                    />
+                  </label>
+                )}
 
                 <label className="ab-pdf-check">
-                  <span>封面单页独立显示</span>
+                  <span>底部缩略图预览条</span>
                   <input
                     type="checkbox"
-                    checked={settings.pdfSeparateCover}
-                    onChange={(e) => onUpdateSettings({ pdfSeparateCover: e.target.checked })}
+                    checked={effectivePdfShowThumbnails}
+                    onChange={(e) => updatePdfPref({ showThumbnails: e.target.checked })}
                   />
                 </label>
               </div>
@@ -4863,67 +5252,69 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               </button>
             )}
           </div>
-          {!isPdf && (
-            <div className="ab-search-scope-bar">
+          <div className="ab-search-scope-bar">
+            <button
+              type="button"
+              className={`ab-search-scope-pill ${searchScope === 'all' ? 'active' : ''}`}
+              onClick={() => setSearchScope('all')}
+            >
+              全部
+            </button>
+            <button
+              type="button"
+              className={`ab-search-scope-pill ${searchScope === 'read' ? 'active' : ''}`}
+              onClick={() => setSearchScope('read')}
+              title={isPdf ? '仅搜索已读页面' : '仅搜索已读章节，防止提前剧透'}
+            >
+              仅已读
+            </button>
+            {!isPdf && tocTree.hasVolumes && activeVolume && (
               <button
                 type="button"
-                className={`ab-search-scope-pill ${searchScope === 'all' ? 'active' : ''}`}
-                onClick={() => setSearchScope('all')}
+                className={`ab-search-scope-pill ${searchScope === 'current-vol' ? 'active' : ''}`}
+                onClick={() => setSearchScope('current-vol')}
               >
-                全部
+                当前卷
               </button>
-              <button
-                type="button"
-                className={`ab-search-scope-pill ${searchScope === 'read' ? 'active' : ''}`}
-                onClick={() => setSearchScope('read')}
-                title="仅搜索已读章节，防止提前剧透"
+            )}
+            {!isPdf && tocTree.hasVolumes && tocTree.volumes.length > 1 && (
+              <select
+                className={`ab-search-vol-select ${searchScope === 'pick-vol' ? 'active' : ''}`}
+                aria-label="选择搜索分卷"
+                value={searchScope === 'pick-vol' && searchPickVolPos !== null ? String(searchPickVolPos) : ''}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  if (!v) {
+                    setSearchScope('all');
+                    setSearchPickVolPos(null);
+                  } else {
+                    setSearchScope('pick-vol');
+                    setSearchPickVolPos(Number(v));
+                  }
+                }}
               >
-                仅已读
-              </button>
-              {tocTree.hasVolumes && activeVolume && (
-                <button
-                  type="button"
-                  className={`ab-search-scope-pill ${searchScope === 'current-vol' ? 'active' : ''}`}
-                  onClick={() => setSearchScope('current-vol')}
-                >
-                  当前卷
-                </button>
-              )}
-              {tocTree.hasVolumes && tocTree.volumes.length > 1 && (
-                <select
-                  className={`ab-search-vol-select ${searchScope === 'pick-vol' ? 'active' : ''}`}
-                  aria-label="选择搜索分卷"
-                  value={searchScope === 'pick-vol' && searchPickVolPos !== null ? String(searchPickVolPos) : ''}
-                  onChange={(e) => {
-                    const v = e.target.value;
-                    if (!v) {
-                      setSearchScope('all');
-                      setSearchPickVolPos(null);
-                    } else {
-                      setSearchScope('pick-vol');
-                      setSearchPickVolPos(Number(v));
-                    }
-                  }}
-                >
-                  <option value="">选卷</option>
-                  {tocTree.volumes.map((vol) => (
-                    <option key={vol.pos} value={vol.pos}>
-                      {vol.shortLabel}
-                    </option>
-                  ))}
-                </select>
-              )}
-            </div>
-          )}
+                <option value="">选卷</option>
+                {tocTree.volumes.map((vol) => (
+                  <option key={vol.pos} value={vol.pos}>
+                    {vol.shortLabel}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
           <div className="ab-popover-scroll">
             {!searchTerm.trim() ? (
               <div className="ab-empty-popover" style={{ minHeight: 150 }}>
                 <div className="ab-empty-sub">
-                  {searchScope === 'read'
-                    ? '输入关键词，仅在已读章节内检索'
-                    : searchScope === 'current-vol' && activeVolume
-                      ? `输入关键词，在「${activeVolume.shortLabel}」内检索`
-                      : '输入关键词搜索全书正文'}
+                  {isPdf && pdfScannedLikely
+                    ? '此 PDF 似乎为纯图像扫描件（无内嵌文字层），暂不支持正文检索，可使用书签与笔记记录要点。'
+                    : searchScope === 'read'
+                      ? isPdf
+                        ? '输入关键词，仅在已读页面内检索'
+                        : '输入关键词，仅在已读章节内检索'
+                      : searchScope === 'current-vol' && activeVolume
+                        ? `输入关键词，在「${activeVolume.shortLabel}」内检索`
+                        : '输入关键词搜索全书正文'}
                 </div>
               </div>
             ) : isSearchingEpub && searchResults.length === 0 ? (
@@ -4934,9 +5325,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               <div className="ab-empty-popover" style={{ minHeight: 150 }}>
                 <div className="ab-empty-title">无结果</div>
                 <div className="ab-empty-sub">
-                  {searchScope === 'all'
-                    ? `未找到“${searchTerm}”`
-                    : `当前范围内未找到“${searchTerm}”，可切换「全部」重试`}
+                  {isPdf && pdfScannedLikely
+                    ? '未检测到文字层，扫描版 PDF 暂不支持关键词检索'
+                    : searchScope === 'all'
+                      ? `未找到“${searchTerm}”`
+                      : `当前范围内未找到“${searchTerm}”，可切换「全部」重试`}
                 </div>
               </div>
             ) : (
@@ -4975,7 +5368,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       )}
 
       {/* Floating Apple Books Text-Selection Highlight Popover (6 colors × 3 styles + Markdown note + Copy + Search) */}
-      {!isPdf && selectionMenu && (
+      {selectionMenu && (
         <div
           ref={selectionBarRef}
           className={`ab-selection-bar ${selectionBarPos?.placement === 'below' ? 'is-below' : 'is-above'} ${
@@ -5107,7 +5500,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       )}
 
       {/* In-place Annotation Bubble on clicking existing highlight in text */}
-      {!isPdf && activeAnnotation && activeHighlightObj && (
+      {activeAnnotation && activeHighlightObj && (
         <div
           ref={annotationBubbleRef}
           className={`ab-selection-bar ab-annotation-bubble ${

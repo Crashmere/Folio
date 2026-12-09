@@ -309,7 +309,7 @@ export async function loadBookToc(
   }
 
   const source = book.localFile ?? book.epubUrl;
-  if (!source || book.format === 'pdf') return [];
+  if (!source) return [];
 
   const key = tocCacheKey(book);
   const pendingKey = `${scope}:${key}`;
@@ -394,6 +394,9 @@ export async function loadBookToc(
         }
         return fallback;
       }
+      if (book.format === 'pdf') {
+        return [];
+      }
       if (book.format === 'epub' && book.epubUrl) {
         const remote = await createRemoteEpubBook(book);
         try {
@@ -412,6 +415,7 @@ export async function loadBookToc(
       }
     }
 
+    if (book.format === 'pdf') return [];
     const parsed = await makeBook(source);
     try {
       const toc = flattenFoliateToc(parsed);

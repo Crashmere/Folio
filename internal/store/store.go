@@ -1225,15 +1225,20 @@ func (s *Store) ReplaceCover(ctx context.Context, id, scope string, rawImage []b
 // ReindexBookTOC re-parses the immutable original file to refresh derived TOC structure,
 // volume/chapter counts, per-volume word counts, and volume opener cover paths without
 // modifying originals, metadata edits, custom covers, progress, bookmarks, or highlights.
+// For PDFs, it also refreshes page count, embedded first-page cover (when not custom),
+// and per-page text / FTS5 search index.
 func (s *Store) ReindexBookTOC(ctx context.Context, id, scope string) (*Book, error) {
-	var sha, format, origName string
-	query := `SELECT sha256, format, original_filename FROM books WHERE id = ?`
+	var (
+		sha, format, origName, coverSource string
+		oldCoverPath                       sql.NullString
+	)
+	query := `SELECT sha256, format, original_filename, cover_source, cover_path FROM books WHERE id = ?`
 	args := []any{id}
 	if scope != "" {
 		query += ` AND hidden = ?`
 		args = append(args, scopeHiddenFlag(scope))
 	}
-	err := s.rdb.QueryRowContext(ctx, query, args...).Scan(&sha, &format, &origName)
+	err := s.rdb.QueryRowContext(ctx, query, args...).Scan(&sha, &format, &origName, &coverSource, &oldCoverPath)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -1259,23 +1264,108 @@ func (s *Store) ReindexBookTOC(ctx context.Context, id, scope string) (*Book, er
 	}
 
 	now := nowUTC()
-	if parsed.WordCount > 0 {
-		_, err = s.db.ExecContext(ctx, `
+	if format != "pdf" {
+		if parsed.WordCount > 0 {
+			_, err = s.db.ExecContext(ctx, `
+				UPDATE books
+				SET toc_json = ?, volume_count = ?, chapter_count = ?, word_count = ?, updated_at = ?
+				WHERE id = ?`,
+				tocJSON, parsed.VolumeCount, parsed.ChapterCount, parsed.WordCount, now, id)
+		} else {
+			_, err = s.db.ExecContext(ctx, `
+				UPDATE books
+				SET toc_json = ?, volume_count = ?, chapter_count = ?, updated_at = ?
+				WHERE id = ?`,
+				tocJSON, parsed.VolumeCount, parsed.ChapterCount, now, id)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return s.getBookWith(ctx, s.db, id, "", true)
+	}
+
+	// PDF reindex: refresh page_count, TOC, non-custom embedded cover, and per-page FTS chapters.
+	newCoverRel := ""
+	newCoverSource := coverSource
+	var newPaletteJSON string
+	if coverSource != "custom" && len(parsed.CoverJPEG) > 0 {
+		csum := sha256.Sum256(parsed.CoverJPEG)
+		candidate := fmt.Sprintf("%s_%s.jpg", id, hex.EncodeToString(csum[:4]))
+		if err := writeAtomic(filepath.Join(s.dataDir, "derived", candidate), parsed.CoverJPEG, 0o600); err == nil {
+			newCoverRel = candidate
+			newCoverSource = "embedded"
+			if b, err := json.Marshal(parsed.CoverPalette); err == nil {
+				newPaletteJSON = string(b)
+			}
+		}
+	}
+
+	syncFTS := shouldIndexFTSSync(parsed.Chapters)
+	indexStatus := "ready"
+	if len(parsed.Chapters) > 0 && !syncFTS {
+		indexStatus = "indexing"
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		if newCoverRel != "" {
+			if p := s.CoverFilePath(newCoverRel); p != "" {
+				_ = os.Remove(p)
+			}
+		}
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	if newCoverRel != "" && newPaletteJSON != "" {
+		_, err = tx.ExecContext(ctx, `
 			UPDATE books
-			SET toc_json = ?, volume_count = ?, chapter_count = ?, word_count = ?, updated_at = ?
+			SET toc_json = ?, volume_count = ?, chapter_count = ?, page_count = CASE WHEN ? > 0 THEN ? ELSE page_count END,
+			    word_count = ?, index_status = ?, index_error = NULL,
+			    cover_source = ?, cover_path = ?, cover_palette = ?, updated_at = ?
 			WHERE id = ?`,
-			tocJSON, parsed.VolumeCount, parsed.ChapterCount, parsed.WordCount, now, id)
+			tocJSON, parsed.VolumeCount, parsed.ChapterCount, parsed.PageCount, parsed.PageCount,
+			parsed.WordCount, indexStatus, newCoverSource, newCoverRel, newPaletteJSON, now, id)
 	} else {
-		_, err = s.db.ExecContext(ctx, `
+		_, err = tx.ExecContext(ctx, `
 			UPDATE books
-			SET toc_json = ?, volume_count = ?, chapter_count = ?, updated_at = ?
+			SET toc_json = ?, volume_count = ?, chapter_count = ?, page_count = CASE WHEN ? > 0 THEN ? ELSE page_count END,
+			    word_count = ?, index_status = ?, index_error = NULL, updated_at = ?
 			WHERE id = ?`,
-			tocJSON, parsed.VolumeCount, parsed.ChapterCount, now, id)
+			tocJSON, parsed.VolumeCount, parsed.ChapterCount, parsed.PageCount, parsed.PageCount,
+			parsed.WordCount, indexStatus, now, id)
 	}
 	if err != nil {
 		return nil, err
 	}
-	return s.getBookWith(ctx, s.db, id, "", true)
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM book_chapters WHERE book_id = ?`, id); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM book_fts WHERE book_id = ?`, id); err != nil {
+		return nil, err
+	}
+	if err := insertBookChaptersTx(ctx, tx, id, parsed.Chapters, syncFTS); err != nil {
+		return nil, err
+	}
+
+	bk, err := s.getBookWith(ctx, tx, id, "", true)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	if newCoverRel != "" && oldCoverPath.Valid && oldCoverPath.String != "" && oldCoverPath.String != newCoverRel {
+		if p := s.CoverFilePath(oldCoverPath.String); p != "" {
+			_ = os.Remove(p)
+		}
+	}
+	if len(parsed.Chapters) > 0 && !syncFTS {
+		s.enqueueFTSIndex(id)
+	}
+	return bk, nil
 }
 
 func (s *Store) TrashBook(ctx context.Context, id, scope string) (*Book, error) {

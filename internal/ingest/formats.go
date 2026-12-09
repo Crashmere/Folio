@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"unicode/utf8"
@@ -220,58 +218,6 @@ func parseTextFile(filePath, format, fallbackTitle string) (*BookData, error) {
 		Chapters:     chapters,
 		CoverPalette: DefaultPalette(fallbackTitle),
 	}, nil
-}
-
-var (
-	rePDFPages  = regexp.MustCompile(`/Type\s*/Page\b`)
-	rePDFTitle  = regexp.MustCompile(`/Title\s*\(([^()\\]{1,200})\)`)
-	rePDFAuthor = regexp.MustCompile(`/Author\s*\(([^()\\]{1,200})\)`)
-)
-
-func parsePDF(filePath, fallbackTitle string) (*BookData, error) {
-	out := &BookData{
-		Title:        fallbackTitle,
-		Author:       "未知作者",
-		CoverPalette: DefaultPalette(fallbackTitle),
-	}
-
-	// Best-effort scan of header/tail for page count and metadata without loading giant PDFs fully.
-	if st, err := os.Stat(filePath); err == nil && st.Size() <= 40<<20 {
-		if raw, err := os.ReadFile(filePath); err == nil {
-			pages := len(rePDFPages.FindAllIndex(raw, -1))
-			if pages > 0 {
-				out.PageCount = pages
-			}
-			if m := rePDFTitle.FindSubmatch(raw); len(m) == 2 && utf8.Valid(m[1]) {
-				if t := strings.TrimSpace(string(m[1])); t != "" {
-					out.Title = t
-				}
-			}
-			if m := rePDFAuthor.FindSubmatch(raw); len(m) == 2 && utf8.Valid(m[1]) {
-				if a := strings.TrimSpace(string(m[1])); a != "" {
-					out.Author = a
-				}
-			}
-		}
-	}
-
-	// Optional first-page JPEG cover via pdftoppm if installed on host.
-	if pdftoppm, err := exec.LookPath("pdftoppm"); err == nil {
-		if tmpDir, err := os.MkdirTemp("", "folio-pdfcover-*"); err == nil {
-			defer os.RemoveAll(tmpDir)
-			prefix := filepath.Join(tmpDir, "page")
-			cmd := exec.Command(pdftoppm, "-jpeg", "-f", "1", "-l", "1", "-singlefile", "-scale-to", "900", filePath, prefix)
-			if err := cmd.Run(); err == nil {
-				if raw, err := os.ReadFile(prefix + ".jpg"); err == nil {
-					if jpg, pal, err := NormalizeCoverJPEG(raw, 900); err == nil {
-						out.CoverJPEG = jpg
-						out.CoverPalette = pal
-					}
-				}
-			}
-		}
-	}
-	return out, nil
 }
 
 // parseMOBI parses standard PalmDOC / MOBI / AZW3 PDB headers and EXTH metadata records.
