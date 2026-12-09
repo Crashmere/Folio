@@ -227,19 +227,54 @@ func (s *Store) Ping(ctx context.Context) error {
 	return s.rdb.QueryRowContext(ctx, "SELECT 1").Scan(&v)
 }
 
-func Check(ctx context.Context, dataDir string) (map[string]any, error) {
+func Check(ctx context.Context, dataDir string, full bool) (map[string]any, error) {
 	st, err := openStore(dataDir, "/folio/", false)
 	if err != nil {
 		return nil, err
 	}
 	defer st.Close()
 
-	var integrity string
-	if err := st.db.QueryRowContext(ctx, "PRAGMA quick_check").Scan(&integrity); err != nil {
-		return nil, err
-	}
-	if integrity != "ok" {
-		return nil, fmt.Errorf("sqlite quick_check failed: %s", integrity)
+	if full {
+		var integrity string
+		if err := st.db.QueryRowContext(ctx, "PRAGMA quick_check").Scan(&integrity); err != nil {
+			return nil, err
+		}
+		if integrity != "ok" {
+			return nil, fmt.Errorf("sqlite quick_check failed: %s", integrity)
+		}
+	} else {
+		// Verify B-tree integrity for every authoritative business table during
+		// release preflight without full-scanning multi-gigabyte regenerable
+		// FTS5 trigram shadow tables under the 60s deployment check timeout.
+		coreTables := []string{
+			"books",
+			"tags",
+			"book_tags",
+			"reading_progress",
+			"bookmarks",
+			"highlights",
+			"book_notes",
+			"reading_sessions",
+			"uploads",
+			"kv_settings",
+		}
+		for _, table := range coreTables {
+			var integrity string
+			if err := st.db.QueryRowContext(ctx, "PRAGMA quick_check("+table+")").Scan(&integrity); err != nil {
+				return nil, fmt.Errorf("sqlite quick_check(%s): %w", table, err)
+			}
+			if integrity != "ok" {
+				return nil, fmt.Errorf("sqlite quick_check(%s) failed: %s", table, integrity)
+			}
+		}
+		// Lightweight readability probes for regenerable chapter & FTS5 tables.
+		var probe int
+		if err := st.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM book_chapters").Scan(&probe); err != nil {
+			return nil, fmt.Errorf("probe book_chapters: %w", err)
+		}
+		if err := st.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM book_fts_docsize").Scan(&probe); err != nil {
+			return nil, fmt.Errorf("probe book_fts: %w", err)
+		}
 	}
 	rows, err := st.db.QueryContext(ctx, "PRAGMA foreign_key_check")
 	if err != nil {
@@ -248,6 +283,9 @@ func Check(ctx context.Context, dataDir string) (map[string]any, error) {
 	defer rows.Close()
 	if rows.Next() {
 		return nil, fmt.Errorf("sqlite foreign_key_check failed")
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	var bookCount int
 	if err := st.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM books").Scan(&bookCount); err != nil {

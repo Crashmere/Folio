@@ -46,6 +46,7 @@ func run() error {
 	data := flags.String("data", env("FOLIO_DATA_DIR", "./data"), "Application-owned data directory")
 	addr := flags.String("addr", env("FOLIO_ADDR", "127.0.0.1:18090"), "HTTP listen address")
 	prefix := flags.String("prefix", env("FOLIO_PREFIX", "/folio/"), "Application URL prefix")
+	full := flags.Bool("full", false, "Run full-database PRAGMA quick_check including large FTS5 shadow tables")
 	if err := flags.Parse(os.Args[2:]); err != nil {
 		return err
 	}
@@ -54,9 +55,13 @@ func run() error {
 	}
 
 	if command == "check" {
-		ctx, cancel := context.WithTimeout(context.Background(), 55*time.Second)
+		timeout := 55 * time.Second
+		if *full {
+			timeout = 15 * time.Minute
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
-		result, err := store.Check(ctx, *data)
+		result, err := store.Check(ctx, *data, *full)
 		if err != nil {
 			return err
 		}
