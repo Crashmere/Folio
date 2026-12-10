@@ -1,9 +1,9 @@
 {
   "app": "folio",
-  "build": ["make", "linux"],
-  "binary": "bin/folio-linux-amd64",
-  "portal": true,
-  "restricted": true,
-  "gzip": false,
-  "database_backups": []
+  "port": 18090,
+  "build": [
+    "make",
+    "linux"
+  ],
+  "binary": "bin/folio-linux-amd64"
 }

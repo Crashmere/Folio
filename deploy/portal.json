@@ -7,8 +7,10 @@
   "repo": "https://github.com/Crashmere/Folio",
   "root": "/opt/folio",
   "port": 18090,
-  "user": "folio",
-  "units": ["folio.service"],
+  "user": "root",
+  "units": [
+    "folio.service"
+  ],
   "database": "/opt/folio/data/folio.sqlite",
   "resources": [
     {
@@ -73,53 +75,188 @@
       "kind": "binaries",
       "browse": false,
       "cleanup": false
-    },
-    {
-      "id": "docs",
-      "name": "维护文档",
-      "path": "/opt/folio/docs",
-      "purpose": "架构、API、原件存储、上传、部署和恢复契约。",
-      "kind": "documents",
-      "browse": true,
-      "cleanup": false
     }
   ],
   "apis": [
-    {"method": "GET", "path": "/healthz", "description": "直连数据库健康状态"},
-    {"method": "GET", "path": "/folio/healthz", "description": "前缀健康状态，公开入口仍需设备授权"},
-    {"method": "GET", "path": "/folio/api/library", "description": "按可见性模式（normal/hidden）读取藏书目录、书签、划线批注、自由读书笔记、标签、系列汇总、近 7 天阅读统计与年度目标"},
-    {"method": "GET", "path": "/folio/api/books", "description": "按可见性模式、关键词、状态、格式、标签、系列或回收站查询书籍"},
-    {"method": "GET", "path": "/folio/api/books/{id}", "description": "读取单本书详情、书签、划线批注、自由读书笔记与章节目录（受当前可见性模式校验）"},
-    {"method": "PATCH", "path": "/folio/api/books/{id}", "description": "修改书名、作者、系列、卷号、出版信息、简介、标签、阅读状态与隐藏状态，不改写原件"},
-    {"method": "POST", "path": "/folio/api/books/{id}/reindex-toc", "description": "从不可变原件只读重刷目录树、分卷扉页插图与统计（PDF 同步刷新页数、非自定义封面与全文索引），保留原件、自定义封面、元数据、进度与批注"},
-    {"method": "POST", "path": "/folio/api/books/{id}/cover", "description": "上传自定义封面图片，规范化生成安全展示 JPEG 并刷新调色板"},
-    {"method": "DELETE", "path": "/folio/api/books/{id}", "description": "将书籍移入可恢复回收站，保留原件"},
-    {"method": "POST", "path": "/folio/api/books/{id}/restore", "description": "从回收站恢复书籍"},
-    {"method": "POST", "path": "/folio/api/books/purge", "description": "彻底删除回收站书籍记录，无其它引用时同时清理原件与封面"},
-    {"method": "GET", "path": "/folio/api/books/{id}/file", "description": "流式读取原件用于浏览器阅读器，支持 Range"},
-    {"method": "GET", "path": "/folio/api/books/{id}/epub/init", "description": "单次返回 EPUB 归档清单、包元数据、样式表与目标起始章节，支持按需流式打开"},
-    {"method": "GET", "path": "/folio/api/books/{id}/epub/entry/{path}", "description": "按需读取 EPUB 归档内单个章节或媒体资源，附带不可变版本缓存"},
-    {"method": "GET", "path": "/folio/api/books/{id}/download", "description": "以原始文件名下载电子书原件"},
-    {"method": "GET", "path": "/folio/api/books/{id}/cover", "description": "读取展示封面 JPEG"},
-    {"method": "GET", "path": "/folio/api/books/{id}/chapters", "description": "读取 TXT/MD 解析后的全部章节文本"},
-    {"method": "GET", "path": "/folio/api/books/{id}/chapters/{index}", "description": "读取单个章节结构化段落内容"},
-    {"method": "PUT", "path": "/folio/api/books/{id}/progress", "description": "保存阅读定位（CFI / 章节 / 进度百分比）并按时间戳防覆盖"},
-    {"method": "POST", "path": "/folio/api/books/{id}/bookmarks", "description": "新增阅读书签"},
-    {"method": "DELETE", "path": "/folio/api/books/{id}/bookmarks/{bid}", "description": "删除指定书签"},
-    {"method": "POST", "path": "/folio/api/books/{id}/highlights", "description": "新增或更新划线与批注（支持 6 色、3 种样式、独立标签、精选与进度百分比）"},
-    {"method": "PATCH", "path": "/folio/api/books/{id}/highlights/{hid}", "description": "局部修改指定划线的笔记内容、颜色、样式、标签或精选状态"},
-    {"method": "DELETE", "path": "/folio/api/books/{id}/highlights/{hid}", "description": "删除指定划线批注"},
-    {"method": "POST", "path": "/folio/api/books/{id}/notes", "description": "新增整书总结或章节随笔自由笔记"},
-    {"method": "PATCH", "path": "/folio/api/books/{id}/notes/{nid}", "description": "局部修改指定自由笔记的标题、正文、关联章节、标签或精选状态"},
-    {"method": "DELETE", "path": "/folio/api/books/{id}/notes/{nid}", "description": "删除指定自由笔记"},
-    {"method": "GET", "path": "/folio/api/books/{id}/search", "description": "书内全文检索（SQLite FTS5 trigram + 短词回退，支持按分卷或已读章节范围筛选）"},
-    {"method": "POST", "path": "/folio/api/stats/sessions", "description": "按会话 ID 幂等累计有效阅读时长并返回对应可见性模式统计"},
-    {"method": "GET", "path": "/folio/api/stats", "description": "读取对应可见性模式的近 7 天阅读统计、年度目标与书库汇总"},
-    {"method": "PUT", "path": "/folio/api/settings/goal", "description": "更新年度阅读目标本数"},
-    {"method": "GET", "path": "/folio/api/uploads", "description": "按可见性模式读取可断点续传的未完成上传会话"},
-    {"method": "POST", "path": "/folio/api/uploads", "description": "初始化电子书上传并执行全库 SHA-256 秒传去重检查（返回既有可见性与回收站状态）"},
-    {"method": "PATCH", "path": "/folio/api/uploads/{id}", "description": "写入最多 32 MiB 原始分段，持久落盘后返回确认偏移"},
-    {"method": "POST", "path": "/folio/api/uploads/{id}/complete", "description": "校验完整 SHA-256、提取元数据与封面、构建全文索引并按上传模式入库（可选传入 replaceBookId 原地升级既有书籍原件）"},
-    {"method": "DELETE", "path": "/folio/api/uploads/{id}", "description": "取消未完成上传会话并清理暂存"}
+    {
+      "method": "GET",
+      "path": "/healthz",
+      "description": "直连数据库健康状态"
+    },
+    {
+      "method": "GET",
+      "path": "/folio/healthz",
+      "description": "前缀健康状态，公开入口仍需设备授权"
+    },
+    {
+      "method": "GET",
+      "path": "/folio/api/library",
+      "description": "按可见性模式（normal/hidden）读取藏书目录、书签、划线批注、自由读书笔记、标签、系列汇总、近 7 天阅读统计与年度目标"
+    },
+    {
+      "method": "GET",
+      "path": "/folio/api/books",
+      "description": "按可见性模式、关键词、状态、格式、标签、系列或回收站查询书籍"
+    },
+    {
+      "method": "GET",
+      "path": "/folio/api/books/{id}",
+      "description": "读取单本书详情、书签、划线批注、自由读书笔记与章节目录（受当前可见性模式校验）"
+    },
+    {
+      "method": "PATCH",
+      "path": "/folio/api/books/{id}",
+      "description": "修改书名、作者、系列、卷号、出版信息、简介、标签、阅读状态与隐藏状态，不改写原件"
+    },
+    {
+      "method": "POST",
+      "path": "/folio/api/books/{id}/reindex-toc",
+      "description": "从不可变原件只读重刷目录树、分卷扉页插图与统计（PDF 同步刷新页数、非自定义封面与全文索引），保留原件、自定义封面、元数据、进度与批注"
+    },
+    {
+      "method": "POST",
+      "path": "/folio/api/books/{id}/cover",
+      "description": "上传自定义封面图片，规范化生成安全展示 JPEG 并刷新调色板"
+    },
+    {
+      "method": "DELETE",
+      "path": "/folio/api/books/{id}",
+      "description": "将书籍移入可恢复回收站，保留原件"
+    },
+    {
+      "method": "POST",
+      "path": "/folio/api/books/{id}/restore",
+      "description": "从回收站恢复书籍"
+    },
+    {
+      "method": "POST",
+      "path": "/folio/api/books/purge",
+      "description": "彻底删除回收站书籍记录，无其它引用时同时清理原件与封面"
+    },
+    {
+      "method": "GET",
+      "path": "/folio/api/books/{id}/file",
+      "description": "流式读取原件用于浏览器阅读器，支持 Range"
+    },
+    {
+      "method": "GET",
+      "path": "/folio/api/books/{id}/epub/init",
+      "description": "单次返回 EPUB 归档清单、包元数据、样式表与目标起始章节，支持按需流式打开"
+    },
+    {
+      "method": "GET",
+      "path": "/folio/api/books/{id}/epub/entry/{path}",
+      "description": "按需读取 EPUB 归档内单个章节或媒体资源，附带不可变版本缓存"
+    },
+    {
+      "method": "GET",
+      "path": "/folio/api/books/{id}/download",
+      "description": "以原始文件名下载电子书原件"
+    },
+    {
+      "method": "GET",
+      "path": "/folio/api/books/{id}/cover",
+      "description": "读取展示封面 JPEG"
+    },
+    {
+      "method": "GET",
+      "path": "/folio/api/books/{id}/chapters",
+      "description": "读取 TXT/MD 解析后的全部章节文本"
+    },
+    {
+      "method": "GET",
+      "path": "/folio/api/books/{id}/chapters/{index}",
+      "description": "读取单个章节结构化段落内容"
+    },
+    {
+      "method": "PUT",
+      "path": "/folio/api/books/{id}/progress",
+      "description": "保存阅读定位（CFI / 章节 / 进度百分比）并按时间戳防覆盖"
+    },
+    {
+      "method": "POST",
+      "path": "/folio/api/books/{id}/bookmarks",
+      "description": "新增阅读书签"
+    },
+    {
+      "method": "DELETE",
+      "path": "/folio/api/books/{id}/bookmarks/{bid}",
+      "description": "删除指定书签"
+    },
+    {
+      "method": "POST",
+      "path": "/folio/api/books/{id}/highlights",
+      "description": "新增或更新划线与批注（支持 6 色、3 种样式、独立标签、精选与进度百分比）"
+    },
+    {
+      "method": "PATCH",
+      "path": "/folio/api/books/{id}/highlights/{hid}",
+      "description": "局部修改指定划线的笔记内容、颜色、样式、标签或精选状态"
+    },
+    {
+      "method": "DELETE",
+      "path": "/folio/api/books/{id}/highlights/{hid}",
+      "description": "删除指定划线批注"
+    },
+    {
+      "method": "POST",
+      "path": "/folio/api/books/{id}/notes",
+      "description": "新增整书总结或章节随笔自由笔记"
+    },
+    {
+      "method": "PATCH",
+      "path": "/folio/api/books/{id}/notes/{nid}",
+      "description": "局部修改指定自由笔记的标题、正文、关联章节、标签或精选状态"
+    },
+    {
+      "method": "DELETE",
+      "path": "/folio/api/books/{id}/notes/{nid}",
+      "description": "删除指定自由笔记"
+    },
+    {
+      "method": "GET",
+      "path": "/folio/api/books/{id}/search",
+      "description": "书内全文检索（SQLite FTS5 trigram + 短词回退，支持按分卷或已读章节范围筛选）"
+    },
+    {
+      "method": "POST",
+      "path": "/folio/api/stats/sessions",
+      "description": "按会话 ID 幂等累计有效阅读时长并返回对应可见性模式统计"
+    },
+    {
+      "method": "GET",
+      "path": "/folio/api/stats",
+      "description": "读取对应可见性模式的近 7 天阅读统计、年度目标与书库汇总"
+    },
+    {
+      "method": "PUT",
+      "path": "/folio/api/settings/goal",
+      "description": "更新年度阅读目标本数"
+    },
+    {
+      "method": "GET",
+      "path": "/folio/api/uploads",
+      "description": "按可见性模式读取可断点续传的未完成上传会话"
+    },
+    {
+      "method": "POST",
+      "path": "/folio/api/uploads",
+      "description": "初始化电子书上传并执行全库 SHA-256 秒传去重检查（返回既有可见性与回收站状态）"
+    },
+    {
+      "method": "PATCH",
+      "path": "/folio/api/uploads/{id}",
+      "description": "写入最多 32 MiB 原始分段，持久落盘后返回确认偏移"
+    },
+    {
+      "method": "POST",
+      "path": "/folio/api/uploads/{id}/complete",
+      "description": "校验完整 SHA-256、提取元数据与封面、构建全文索引并按上传模式入库（可选传入 replaceBookId 原地升级既有书籍原件）"
+    },
+    {
+      "method": "DELETE",
+      "path": "/folio/api/uploads/{id}",
+      "description": "取消未完成上传会话并清理暂存"
+    }
   ]
 }

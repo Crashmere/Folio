@@ -4,8 +4,6 @@ After=network.target
 
 [Service]
 Type=simple
-User=folio
-Group=folio
 WorkingDirectory=/opt/folio
 ExecStart=/opt/folio/bin/folio serve --addr 127.0.0.1:18090 --data /opt/folio/data --prefix /folio/
 EnvironmentFile=/opt/folio/config/folio.env
@@ -14,12 +12,6 @@ Environment=GOMEMLIMIT=384MiB
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=30
-UMask=0077
-NoNewPrivileges=true
-PrivateTmp=true
-ProtectHome=true
-ProtectSystem=strict
-ReadWritePaths=/opt/folio/data
 Nice=5
 MemoryMax=512M
 TasksMax=128
