@@ -1378,6 +1378,19 @@ export const App: React.FC = () => {
 
   const readerBook = reader ? books.find((b) => b.id === reader.bookId) : null;
   const readerBookId = readerBook?.id ?? null;
+  const isReaderOpen = Boolean(readerBook);
+
+  useLayoutEffect(() => {
+    const root = document.documentElement;
+    if (!isReaderOpen) {
+      root.classList.remove('folio-reader-open');
+      return;
+    }
+    root.classList.add('folio-reader-open');
+    return () => {
+      root.classList.remove('folio-reader-open');
+    };
+  }, [isReaderOpen]);
   const readerBookmarks = useMemo(
     () => (readerBookId ? bookmarks.filter((bm) => bm.bookId === readerBookId) : []),
     [bookmarks, readerBookId]

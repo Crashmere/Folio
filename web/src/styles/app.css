@@ -52,6 +52,12 @@ html {
   scrollbar-gutter: stable;
 }
 
+html.folio-reader-open {
+  overflow: hidden;
+  scrollbar-gutter: auto;
+  overscroll-behavior: none;
+}
+
 html,
 body,
 #root {
