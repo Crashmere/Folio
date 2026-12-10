@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
   BookMarked,
@@ -175,6 +175,10 @@ function bookBackLabel(page: Page): string {
   }
 }
 
+function pageViewKey(page: Page): string {
+  return page.kind === 'book' ? `detail-${page.id}` : page.kind;
+}
+
 export const App: React.FC = () => {
   const [uiTheme, setUiTheme] = useState<'light' | 'dark'>(loadStoredUiTheme);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -188,10 +192,12 @@ export const App: React.FC = () => {
   const [{ page, bookBack }, setNavigation] = useState(readNavigation);
   const pageRef = useRef(page);
   pageRef.current = page;
+  const viewKey = pageViewKey(page);
   const [reader, setReader] = useState<{ bookId: string; location?: ReadingLocation } | null>(null);
   const readerRef = useRef(reader);
   readerRef.current = reader;
   const readerRequest = useRef(0);
+  const pendingScrollTopRef = useRef(false);
 
   useEffect(() => {
     // Normalize legacy /folio/series URLs to canonical /folio/library without reload
@@ -200,6 +206,7 @@ export const App: React.FC = () => {
       window.history.replaceState(window.history.state, '', canonical);
     }
     const onPopState = () => {
+      pendingScrollTopRef.current = false;
       readerRequest.current++;
       setReader(null);
       setNavigation(readNavigation());
@@ -208,9 +215,16 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
+  useLayoutEffect(() => {
+    if (!pendingScrollTopRef.current) return;
+    pendingScrollTopRef.current = false;
+    window.scrollTo(0, 0);
+  }, [viewKey]);
+
   const navigate = (next: Page, replace = false) => {
     const href = pageHref(next);
     if (href === window.location.pathname + window.location.search) return;
+    const viewChanged = pageViewKey(pageRef.current) !== pageViewKey(next);
     const state = next.kind === 'book'
       ? { folioBookBack: replace ? bookBack : bookBackLabel(page) }
       : null;
@@ -218,6 +232,9 @@ export const App: React.FC = () => {
     else window.history.pushState(state, '', href);
     readerRequest.current++;
     setReader(null);
+    if (viewChanged) {
+      pendingScrollTopRef.current = true;
+    }
     setNavigation(readNavigation());
   };
 
@@ -1633,7 +1650,7 @@ export const App: React.FC = () => {
           </div>
         )}
 
-        <div key={page.kind === 'book' ? `detail-${page.id}` : page.kind} className="view-stage">
+        <div key={viewKey} className="view-stage">
           {loading ? (
             <div className="page-container" style={{ paddingTop: 72, textAlign: 'center', color: 'var(--ui-text-secondary)' }}>
               正在加载书库...
