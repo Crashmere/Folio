@@ -1597,6 +1597,20 @@ button.stat-card:active {
   padding: 64px 20px 84px;
 }
 
+.pdf-scroll-stage.is-mode-fit-page,
+.pdf-scroll-stage.is-mode-dual {
+  padding: 40px 24px 36px;
+}
+
+.pdf-scroll-stage.is-mode-fit-page.has-thumbnails,
+.pdf-scroll-stage.is-mode-dual.has-thumbnails {
+  padding-bottom: 12px;
+}
+
+.pdf-scroll-stage.is-fit-contained {
+  overflow: hidden;
+}
+
 .pdf-continuous-column {
   display: flex;
   flex-direction: column;
@@ -2241,6 +2255,14 @@ button.stat-card:active {
   }
   .pdf-spread-row {
     flex-direction: column;
+  }
+  .pdf-scroll-stage.is-mode-fit-page,
+  .pdf-scroll-stage.is-mode-dual {
+    padding: 38px 10px 32px;
+  }
+  .pdf-scroll-stage.is-mode-fit-page.has-thumbnails,
+  .pdf-scroll-stage.is-mode-dual.has-thumbnails {
+    padding-bottom: 10px;
   }
 }
 

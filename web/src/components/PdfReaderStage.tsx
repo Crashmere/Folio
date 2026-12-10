@@ -2,6 +2,7 @@ import React, {
   forwardRef,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useImperativeHandle,
   useMemo,
   useRef,
@@ -250,6 +251,8 @@ function getSquigglySvgDataUri(strokeColor: string): string {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="8" height="4" viewBox="0 0 8 4"><path d="M0 3 Q2 0 4 3 T8 3" fill="none" stroke="${strokeColor}" stroke-width="1.35" stroke-linecap="round"/></svg>`;
   return `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
 }
+
+const PDF_SPREAD_GAP = 16;
 
 function computeSpreadIndices(
   pageIndex: number,
@@ -986,10 +989,12 @@ export const PdfReaderStage = forwardRef<PdfReaderStageHandle, PdfReaderStagePro
 
     const scrollRef = useRef<HTMLDivElement | null>(null);
     const thumbBarRef = useRef<HTMLDivElement | null>(null);
-    const [stageSize, setStageSize] = useState<{ w: number; h: number }>({
-      w: Math.max(320, viewportWidth),
-      h: 720,
-    });
+
+    const [stageSize, setStageSize] = useState<{ w: number; h: number; outerW: number }>(() => ({
+      w: Math.max(240, viewportWidth - 48),
+      h: Math.max(240, (typeof window !== 'undefined' ? window.innerHeight : 720) - 80),
+      outerW: Math.max(320, viewportWidth),
+    }));
 
     const [docHandle, setDocHandle] = useState<OpenedPdfHandle | null>(null);
     const docRef = useRef<PdfDocumentProxy | null>(null);
@@ -1032,6 +1037,10 @@ export const PdfReaderStage = forwardRef<PdfReaderStageHandle, PdfReaderStagePro
     } | null>(null);
     const [passwordInput, setPasswordInput] = useState('');
 
+    const isFitMode = viewMode === 'fit-page' || viewMode === 'dual';
+    const isFitContained = isFitMode && zoom <= 100 && !passwordPrompt;
+    const thumbnailsVisible = Boolean(showThumbnails && docHandle?.doc && pageCount > 0);
+
     // Refs for callbacks to avoid tearing down PDF document on prop churn
     const onDocumentReadyRef = useRef(onDocumentReady);
     onDocumentReadyRef.current = onDocumentReady;
@@ -1042,25 +1051,39 @@ export const PdfReaderStage = forwardRef<PdfReaderStageHandle, PdfReaderStagePro
 
     const isMobileBudget = IS_IOS_LIKE || viewportWidth < 768;
 
-    // Observe container dimensions
+    // Measure the actual scroll-stage content box (excluding CSS padding and scrollbars)
+    const measureStage = useCallback(() => {
+      const el = scrollRef.current;
+      if (!el) return;
+      const style = window.getComputedStyle(el);
+      const padL = parseFloat(style.paddingLeft) || 0;
+      const padR = parseFloat(style.paddingRight) || 0;
+      const padT = parseFloat(style.paddingTop) || 0;
+      const padB = parseFloat(style.paddingBottom) || 0;
+      const rawW = el.clientWidth || el.getBoundingClientRect().width;
+      const rawH = el.clientHeight || el.getBoundingClientRect().height;
+      if (rawW <= 0 || rawH <= 0) return;
+      const nextW = Math.max(1, Math.floor(rawW - padL - padR));
+      const nextH = Math.max(1, Math.floor(rawH - padT - padB));
+      const nextOuterW = Math.max(1, Math.floor(rawW));
+      setStageSize((prev) =>
+        prev.w !== nextW || prev.h !== nextH || prev.outerW !== nextOuterW
+          ? { w: nextW, h: nextH, outerW: nextOuterW }
+          : prev
+      );
+    }, []);
+
+    useLayoutEffect(() => {
+      measureStage();
+    }, [measureStage, viewMode, thumbnailsVisible, isFitContained]);
+
     useEffect(() => {
       const el = scrollRef.current;
       if (!el) return;
-      const update = () => {
-        const rect = el.getBoundingClientRect();
-        if (rect.width > 0 && rect.height > 0) {
-          setStageSize((prev) =>
-            Math.abs(prev.w - rect.width) > 2 || Math.abs(prev.h - rect.height) > 2
-              ? { w: rect.width, h: rect.height }
-              : prev
-          );
-        }
-      };
-      update();
-      const ro = new ResizeObserver(update);
+      const ro = new ResizeObserver(measureStage);
       ro.observe(el);
       return () => ro.disconnect();
-    }, []);
+    }, [measureStage]);
 
     // Reset auto-crop & per-page dims when rotation changes
     useEffect(() => {
@@ -1236,6 +1259,11 @@ export const PdfReaderStage = forwardRef<PdfReaderStageHandle, PdfReaderStagePro
       [marginCrop, cropPercent, autoCropMap]
     );
 
+    const spreadIndices = useMemo(
+      () => computeSpreadIndices(currentPage, pageCount, viewMode, separateCover, viewportWidth),
+      [currentPage, pageCount, viewMode, separateCover, viewportWidth]
+    );
+
     const computePageGeometry = useCallback(
       (pageIdx: number, zoomPct: number) => {
         const base = pageDimsMap[pageIdx] ?? defaultDims;
@@ -1245,40 +1273,41 @@ export const PdfReaderStage = forwardRef<PdfReaderStageHandle, PdfReaderStagePro
         const croppedBaseW = base.width * visW;
         const croppedBaseH = base.height * visH;
 
-        const padX = stageSize.w < 640 ? 12 : 44;
-        const padY = stageSize.w < 640 ? 16 : 32;
-        const availW = Math.max(240, stageSize.w - padX * 2);
-        const availH = Math.max(240, stageSize.h - padY * 2 - (showThumbnails ? 156 : 0));
+        const availW = Math.max(1, stageSize.w);
+        const availH = Math.max(1, stageSize.h);
         const zoomFactor = Math.max(0.5, Math.min(3.0, zoomPct / 100));
+        const isTwoUp = viewMode === 'dual' && spreadIndices.length > 1;
 
+        let maxFitW = availW;
+        const maxFitH = availH;
         let targetScale: number;
-        if (viewMode === 'dual' && viewportWidth >= 960) {
-          const halfW = Math.max(200, (availW - 18) / 2);
-          const fitScale = Math.min(halfW / croppedBaseW, availH / croppedBaseH);
+        if (isTwoUp) {
+          maxFitW = Math.max(1, Math.floor((availW - PDF_SPREAD_GAP) / 2));
+          const fitScale = Math.min(maxFitW / croppedBaseW, maxFitH / croppedBaseH);
           targetScale = fitScale * zoomFactor;
-        } else if (viewMode === 'fit-page') {
-          const fitScale = Math.min(availW / croppedBaseW, availH / croppedBaseH);
+        } else if (isFitMode) {
+          const fitScale = Math.min(maxFitW / croppedBaseW, maxFitH / croppedBaseH);
           targetScale = fitScale * zoomFactor;
         } else {
           // 'scroll' and 'fit-width'
-          const idealW = Math.min(availW, stageSize.w >= 1200 ? 960 : availW);
+          const idealW = Math.min(availW, stageSize.outerW >= 1200 ? 960 : availW);
           targetScale = (idealW / croppedBaseW) * zoomFactor;
         }
 
-        const fullScale = Math.max(0.2, Math.min(6, targetScale));
-        const fullW = Math.round(base.width * fullScale);
-        const fullH = Math.round(base.height * fullScale);
-        const croppedW = Math.max(120, Math.round(fullW * visW));
-        const croppedH = Math.max(120, Math.round(fullH * visH));
+        const fullScale = Math.max(0.05, Math.min(6, targetScale));
+        const fullW = Math.max(1, Math.floor(base.width * fullScale));
+        const fullH = Math.max(1, Math.floor(base.height * fullScale));
+        let croppedW = Math.max(1, Math.floor(fullW * visW));
+        let croppedH = Math.max(1, Math.floor(fullH * visH));
+
+        if (isFitMode && zoomFactor <= 1) {
+          croppedW = Math.min(croppedW, maxFitW);
+          croppedH = Math.min(croppedH, maxFitH);
+        }
 
         return { base, crop, fullScale, fullW, fullH, croppedW, croppedH };
       },
-      [pageDimsMap, defaultDims, resolvePageCrop, stageSize, showThumbnails, viewMode, viewportWidth]
-    );
-
-    const spreadIndices = useMemo(
-      () => computeSpreadIndices(currentPage, pageCount, viewMode, separateCover, viewportWidth),
-      [currentPage, pageCount, viewMode, separateCover, viewportWidth]
+      [pageDimsMap, defaultDims, resolvePageCrop, stageSize, viewMode, isFitMode, spreadIndices.length]
     );
 
     // Pre-warm next page proxy in paginated modes for crisp turns
@@ -1375,9 +1404,18 @@ export const PdfReaderStage = forwardRef<PdfReaderStageHandle, PdfReaderStagePro
           });
         } else if (scrollRef.current) {
           scrollRef.current.scrollTop = 0;
+          scrollRef.current.scrollLeft = 0;
         }
       }
     }, [viewMode, scrollToPageInScrollMode]);
+
+    // Clear any residual scroll offset once fit-page / dual fits completely inside the viewport
+    useEffect(() => {
+      if (isFitContained && scrollRef.current) {
+        scrollRef.current.scrollTop = 0;
+        scrollRef.current.scrollLeft = 0;
+      }
+    }, [isFitContained, currentPage]);
 
     // Scroll tracking in 'scroll' mode: virtualized visible range + active page + yRatio
     const scrollRafRef = useRef<number | null>(null);
@@ -1506,6 +1544,9 @@ export const PdfReaderStage = forwardRef<PdfReaderStageHandle, PdfReaderStagePro
         }
         if (viewMode === 'scroll') return;
 
+        if (isFitContained) {
+          e.preventDefault();
+        }
         // Horizontal swipe or vertical edge page turn in fit-page / dual
         const absX = Math.abs(e.deltaX);
         const absY = Math.abs(e.deltaY);
@@ -1521,8 +1562,8 @@ export const PdfReaderStage = forwardRef<PdfReaderStageHandle, PdfReaderStagePro
         }
 
         if ((viewMode === 'fit-page' || viewMode === 'dual') && absY > 24) {
-          const atTop = el.scrollTop <= 2;
-          const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 2;
+          const atTop = isFitContained || el.scrollTop <= 2;
+          const atBottom = isFitContained || el.scrollTop + el.clientHeight >= el.scrollHeight - 2;
           if (e.deltaY > 0 && atBottom) {
             e.preventDefault();
             wheelCooldownRef.current = now;
@@ -1536,7 +1577,7 @@ export const PdfReaderStage = forwardRef<PdfReaderStageHandle, PdfReaderStagePro
       };
       el.addEventListener('wheel', onWheel, { passive: false });
       return () => el.removeEventListener('wheel', onWheel);
-    }, [viewMode, onZoomChange, nextPageInternal, prevPageInternal]);
+    }, [viewMode, isFitContained, onZoomChange, nextPageInternal, prevPageInternal]);
 
     // Touch pinch-to-zoom & double-tap smart zoom
     const pinchRef = useRef<{ dist: number; startZoom: number } | null>(null);
@@ -1714,7 +1755,14 @@ export const PdfReaderStage = forwardRef<PdfReaderStageHandle, PdfReaderStagePro
       <div className="pdf-reader-root">
         <div
           ref={scrollRef}
-          className={`pdf-scroll-stage is-mode-${viewMode}`}
+          className={[
+            'pdf-scroll-stage',
+            `is-mode-${viewMode}`,
+            isFitContained ? 'is-fit-contained' : '',
+            thumbnailsVisible ? 'has-thumbnails' : '',
+          ]
+            .filter(Boolean)
+            .join(' ')}
           onScroll={handleScroll}
           onClick={handleStageClick}
           onTouchStart={handleTouchStart}

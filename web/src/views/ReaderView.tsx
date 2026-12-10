@@ -4969,7 +4969,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       key={mode}
                       type="button"
                       className={effectivePdfViewMode === mode ? 'active' : ''}
-                      onClick={() => updatePdfPref({ viewMode: mode })}
+                      onClick={() =>
+                        updatePdfPref(
+                          mode === 'fit-page' || mode === 'dual'
+                            ? { viewMode: mode, zoom: 100 }
+                            : { viewMode: mode }
+                        )
+                      }
                     >
                       {label}
                     </button>
